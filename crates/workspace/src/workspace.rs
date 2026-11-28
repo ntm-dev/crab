@@ -8,6 +8,7 @@ mod modal_layer;
 mod multi_workspace;
 #[cfg(test)]
 mod multi_workspace_tests;
+mod confirm_prompt;
 pub mod notifications;
 pub mod pane;
 pub mod pane_group;
@@ -30,6 +31,7 @@ pub mod welcome;
 pub mod workspace_error;
 mod workspace_settings;
 
+pub use confirm_prompt::confirm_prompt;
 pub use dock::Panel;
 pub use multi_workspace::{
     MultiWorkspace, MultiWorkspaceEvent, ProjectGroup, ProjectGroupKey, RemovalIntent,

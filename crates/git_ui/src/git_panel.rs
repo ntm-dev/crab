@@ -2977,7 +2977,7 @@ impl GitPanel {
             let skip_prompt = action.skip_prompt || entry.status.is_created();
 
             let prompt = if skip_prompt {
-                Task::ready(Ok(0))
+                Task::ready(Ok(true))
             } else {
                 let display_path = entry.repo_path.display(path_style);
                 let file_name = MarkdownInlineCode(
@@ -2997,23 +2997,20 @@ impl GitPanel {
                         t!("Discard Changes"),
                     )
                 };
-                let prompt = window.prompt(
+                workspace::confirm_prompt(
                     PromptLevel::Warning,
                     &message,
                     None,
-                    &[
-                        PromptButton::new(confirm_text),
-                        PromptButton::cancel(t!("Cancel")),
-                    ],
+                    confirm_text,
+                    window,
                     cx,
-                );
-                cx.background_spawn(prompt)
+                )
             };
 
             let this = cx.weak_entity();
             window
                 .spawn(cx, async move |cx| {
-                    if prompt.await? != 0 {
+                    if !prompt.await? {
                         return anyhow::Ok(());
                     }
 
@@ -3041,7 +3038,7 @@ impl GitPanel {
         };
 
         let prompt = if skip_prompt {
-            Task::ready(Ok(0))
+            Task::ready(Ok(true))
         } else {
             let mut details = entries
                 .iter()
@@ -3059,23 +3056,20 @@ impl GitPanel {
             } else {
                 (t!("Discard changes to these files?"), t!("Discard Changes"))
             };
-            let prompt = window.prompt(
+            workspace::confirm_prompt(
                 PromptLevel::Warning,
                 &message,
                 Some(&details),
-                &[
-                    PromptButton::new(confirm_label),
-                    PromptButton::cancel(t!("Cancel")),
-                ],
+                confirm_label,
+                window,
                 cx,
-            );
-            cx.background_spawn(prompt)
+            )
         };
 
         let this = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                if prompt.await? != 0 {
+                if !prompt.await? {
                     return anyhow::Ok(());
                 }
 

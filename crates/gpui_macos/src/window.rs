@@ -125,6 +125,45 @@ unsafe extern "C" {
     #[allow(non_upper_case_globals)]
     static NSDraggingImageComponentIconKey: id;
 }
+unsafe fn find_image_view(view: id) -> id {
+    unsafe {
+        let is_image_view: BOOL = msg_send![view, isKindOfClass: class!(NSImageView)];
+        if is_image_view == YES {
+            return view;
+        }
+        let subviews: id = msg_send![view, subviews];
+        let count: usize = msg_send![subviews, count];
+        for ix in 0..count {
+            let subview: id = msg_send![subviews, objectAtIndex: ix];
+            let found = find_image_view(subview);
+            if found != nil {
+                return found;
+            }
+        }
+        nil
+    }
+}
+
+fn center_alert_icon(alert: &Retained<NSAlert>) {
+    unsafe {
+        let alert_ptr = Retained::as_ptr(alert) as *mut Object;
+        let _: () = msg_send![alert_ptr, layout];
+        let window: id = msg_send![alert_ptr, window];
+        let content: id = msg_send![window, contentView];
+        let image_view = find_image_view(content);
+        if image_view == nil {
+            return;
+        }
+        let content_frame: NSRect = msg_send![content, frame];
+        let mut frame: NSRect = msg_send![image_view, frame];
+        frame.origin.x = 0.0;
+        frame.size.width = content_frame.size.width;
+        let _: () = msg_send![image_view, setFrame: frame];
+        let _: () = msg_send![image_view, setImageAlignment: 0isize];
+        let _: () = msg_send![image_view, setImageScaling: 2isize];
+    }
+}
+
 fn set_warning_icon(alert: &Retained<NSAlert>, critical: bool) {
     unsafe {
         let alert_ptr = Retained::as_ptr(alert) as *mut Object;
@@ -158,7 +197,7 @@ fn set_warning_icon(alert: &Retained<NSAlert>, critical: bool) {
         }
         let symbol_size: NSSize = msg_send![configured, size];
         let side = 64.0f64;
-        let canvas_width = 216.0f64;
+        let canvas_width = side;
         let fit = (side * 0.9 / symbol_size.width.max(symbol_size.height)).min(1.0);
         let width = symbol_size.width * fit;
         let height = symbol_size.height * fit;
@@ -1857,6 +1896,8 @@ impl PlatformWindow for MacWindow {
             alert.window().setInitialFirstResponder(Some(&button));
         }
 
+        let has_custom_icon = !matches!(level, PromptLevel::Info);
+
         let (done_tx, done_rx) = oneshot::channel();
         let done_tx = Cell::new(Some(done_tx));
 
@@ -1890,6 +1931,9 @@ impl PlatformWindow for MacWindow {
                         unsafe { &*(native_window as *const Objc2NSWindow) };
 
                     alert.beginSheetModalForWindow_completionHandler(sheet_window, Some(&block));
+                    if has_custom_icon {
+                        center_alert_icon(&alert);
+                    }
                 }
             })
             .detach();

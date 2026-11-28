@@ -1528,16 +1528,22 @@ async fn prompt_session_failure(
     } else {
         "debug.json"
     };
-    let response = cx.prompt(
-        gpui::PromptLevel::Warning,
-        message,
-        None,
-        &[
-            PromptButton::new(t!("Open '{file}'", file = file_name)),
-            PromptButton::cancel(t!("Cancel")),
-        ],
-    );
-    if response.await != Ok(0) {
+    let confirmed = cx
+        .update(|window, cx| {
+            workspace::confirm_prompt(
+                gpui::PromptLevel::Warning,
+                message,
+                None,
+                t!("Open '{file}'", file = file_name),
+                window,
+                cx,
+            )
+        })
+        .ok();
+    let Some(confirmed) = confirmed else {
+        return;
+    };
+    if confirmed.await != Ok(true) {
         return;
     }
     match launch_file {
