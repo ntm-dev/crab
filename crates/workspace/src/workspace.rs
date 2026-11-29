@@ -9400,6 +9400,46 @@ pub fn open_paths(
         )
         .await;
 
+        if let (Some((existing_window, _)), Some(requesting_window)) =
+            (existing.as_ref(), open_options.requesting_window)
+            && *existing_window != requesting_window
+        {
+            let names = abs_paths
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let answer = requesting_window
+                .update(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Info,
+                        &t!("{name} is already open in another window", name = names),
+                        Some(&t!(
+                            "Do you want to switch to the window where it is open?"
+                        )),
+                        &[
+                            PromptButton::new(t!("Switch to Window")),
+                            PromptButton::cancel(t!("Cancel")),
+                        ],
+                        cx,
+                    )
+                })
+                .ok();
+            if let Some(answer) = answer
+                && !matches!(answer.await, Ok(0))
+            {
+                let workspace = requesting_window.update(cx, |multi_workspace, _, _| {
+                    multi_workspace.workspace().clone()
+                })?;
+                return Ok(OpenResult {
+                    window: requesting_window,
+                    workspace,
+                    opened_items: Vec::new(),
+                });
+            }
+        }
+
         // Fallback: if no workspace contains the paths and all paths are files,
         // prefer an existing local workspace window (active window first).
         if open_options.should_reuse_existing_window() && existing.is_none() {

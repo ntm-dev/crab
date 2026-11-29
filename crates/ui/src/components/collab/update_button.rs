@@ -158,15 +158,15 @@ impl RenderOnce for UpdateButton {
 
         let icon_element = if let Some(progress) = self.progress {
             let progress = progress.clamp(0.0, 1.0);
-            let icon_box = px(18.);
+            let icon_box = px(12.);
             let progress_color = Color::Accent.color(cx);
             h_flex()
                 .gap_1()
                 .items_center()
                 .child(
                     CircularProgress::new(progress, 1.0, icon_box, cx)
-                        .stroke_width(px(2.5))
-                        .radius(px(7.))
+                        .stroke_width(px(1.5))
+                        .radius(px(5.))
                         .bg_color(progress_color.opacity(0.25))
                         .progress_color(progress_color),
                 )

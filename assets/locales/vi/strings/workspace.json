@@ -50,8 +50,10 @@
   "Discard Edits": "Bỏ thay đổi",
   "Discard all": "Bỏ tất cả",
   "Dismiss": "Bỏ qua",
+  "Do you want to switch to the window where it is open?": "Bạn có muốn chuyển đến cửa sổ đang mở nó không?",
   "Do you want to save all changes in the following files?": "Bạn có muốn lưu tất cả thay đổi trong các tệp sau không?",
   "Do you want to save changes to the following files?": "Bạn có muốn lưu thay đổi của các tệp sau không?",
+  "Switch to Window": "Chuyển đến cửa sổ",
   "Dock Bottom": "Dock xuống dưới",
   "Dock Left": "Dock sang trái",
   "Dock Right": "Dock sang phải",
@@ -148,6 +150,7 @@
   "pane|Zoom In": "Phóng to ngăn",
   "pane|Zoom Out": "Khôi phục ngăn",
   "untitled": "chưa đặt tên",
+  "{name} is already open in another window": "{name} đã được mở ở một cửa sổ khác",
   "{path} contains unsaved edits. Do you want to save it?": "{path} có thay đổi chưa lưu. Bạn có muốn lưu không?",
   "{path} is inside a WSL filesystem, some features may not work unless you open it with WSL remote": "{path} nằm trong hệ thống tệp WSL, một số tính năng có thể không hoạt động trừ khi bạn mở bằng WSL từ xa"
 }
