@@ -225,5 +225,10 @@
   "Unstash Change": "Bỏ stage thay đổi",
   "Stage Changes": "Stage thay đổi",
   "Discard Change": "Hủy thay đổi",
-  "All conflicts resolved. Commit to complete the merge.": "Đã giải quyết hết xung đột. Hãy commit để hoàn tất merge."
+  "All conflicts resolved. Commit to complete the merge.": "Đã giải quyết hết xung đột. Hãy commit để hoàn tất merge.",
+  "Compare Working Tree with {base}": "So sánh Working Tree với {base}",
+  "on {branch}": "trên {branch}",
+  "{count} behind": "{count} commit phía sau",
+  "{count} ahead": "{count} commit phía trước",
+  "{count} files changed": "{count} tệp thay đổi"
 }

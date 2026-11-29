@@ -234,6 +234,7 @@ pub struct MergeCommit {
     pub sha: SharedString,
     pub status: SharedString,
     pub author: SharedString,
+    pub author_email: SharedString,
     pub timestamp: i64,
     pub subject: SharedString,
 }
@@ -244,15 +245,23 @@ pub struct MergeCommits {
     pub incoming: Vec<MergeCommit>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaseCompare {
+    pub ahead: usize,
+    pub behind: usize,
+    pub files_changed: usize,
+}
+
 fn parse_merge_commits(output: &str) -> Vec<MergeCommit> {
     output
         .split('\u{1e}')
         .filter_map(|record| {
             let mut lines = record.lines();
             let header = lines.next()?;
-            let mut fields = header.splitn(4, '\u{1f}');
+            let mut fields = header.splitn(5, '\u{1f}');
             let sha = fields.next()?.to_string();
             let author = fields.next()?.to_string();
+            let author_email = fields.next()?.to_string();
             let timestamp = fields.next()?.parse().ok()?;
             let subject = fields.next()?.to_string();
             let status = lines
@@ -263,6 +272,7 @@ fn parse_merge_commits(output: &str) -> Vec<MergeCommit> {
                 sha: sha.into(),
                 status: status.into(),
                 author: author.into(),
+                author_email: author_email.into(),
                 timestamp,
                 subject: subject.into(),
             })
@@ -1053,6 +1063,12 @@ pub trait GitRepository: Send + Sync {
     ) -> BoxFuture<'_, Result<()>>;
 
     fn merge_abort(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
+
+    fn base_compare(
+        &self,
+        base: String,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<BaseCompare>>;
 
     fn merge_commits(
         &self,
@@ -2812,6 +2828,51 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn base_compare(
+        &self,
+        base: String,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<BaseCompare>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let range = format!("{base}...HEAD");
+                let counts = git
+                    .build_command(&["rev-list", "--left-right", "--count", range.as_str()])
+                    .envs(env.iter())
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    counts.status.success(),
+                    "Failed to compare with {base}:\n{}",
+                    String::from_utf8_lossy(&counts.stderr)
+                );
+                let counts = String::from_utf8_lossy(&counts.stdout);
+                let mut parts = counts
+                    .split_whitespace()
+                    .map(|part| part.parse::<usize>().unwrap_or(0));
+                let behind = parts.next().unwrap_or(0);
+                let ahead = parts.next().unwrap_or(0);
+                let files = git
+                    .build_command(&["diff", "--name-only", base.as_str()])
+                    .envs(env.iter())
+                    .output()
+                    .await?;
+                let files_changed = if files.status.success() {
+                    String::from_utf8_lossy(&files.stdout).lines().count()
+                } else {
+                    0
+                };
+                Ok(BaseCompare {
+                    ahead,
+                    behind,
+                    files_changed,
+                })
+            })
+            .boxed()
+    }
+
     fn merge_commits(
         &self,
         path: String,
@@ -2827,7 +2888,7 @@ impl GitRepository for RealGitRepository {
                             "log",
                             "-n",
                             "50",
-                            "--format=%x1e%H%x1f%an%x1f%ct%x1f%s",
+                            "--format=%x1e%H%x1f%an%x1f%ae%x1f%ct%x1f%s",
                             "--name-status",
                             range,
                             "--",

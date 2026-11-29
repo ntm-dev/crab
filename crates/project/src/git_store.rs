@@ -7099,6 +7099,23 @@ impl Repository {
         )
     }
 
+    pub fn base_compare(
+        &mut self,
+        base: String,
+        _cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<git::repository::BaseCompare>> {
+        self.send_job("base compare", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => backend.base_compare(base, environment).await,
+                RepositoryState::Remote(_) => Ok(git::repository::BaseCompare::default()),
+            }
+        })
+    }
+
     pub fn merge_commits(
         &mut self,
         path: String,

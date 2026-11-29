@@ -1189,6 +1189,14 @@ impl GitRepository for FakeGitRepository {
         unimplemented!()
     }
 
+    fn base_compare(
+        &self,
+        _base: String,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<git::repository::BaseCompare>> {
+        async { Ok(git::repository::BaseCompare::default()) }.boxed()
+    }
+
     fn merge_commits(
         &self,
         _path: String,
