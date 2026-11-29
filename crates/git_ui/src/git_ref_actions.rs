@@ -300,7 +300,7 @@ fn create_tag(
                 .ok()?
                 .await?;
             let result = repo
-                .update(cx, |repo, _| repo.create_tag(name, None))
+                .update(cx, |repo, _| repo.create_tag(name, None, None))
                 .await;
             let result = match result {
                 Ok(result) => result,
@@ -401,6 +401,126 @@ fn push_tags(
                 Err(error) => Err(anyhow::anyhow!(error)),
             };
             report(&weak, "push --tags", result, cx);
+            Some(())
+        })
+        .detach();
+}
+
+pub(crate) fn create_branch_at_commit(
+    sha: String,
+    repository: WeakEntity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            let name = cx
+                .update(|window, cx| {
+                    text_prompt(
+                        t!("Create branch"),
+                        t!("Branch name…"),
+                        String::new(),
+                        workspace.clone(),
+                        window,
+                        cx,
+                    )
+                })
+                .ok()?
+                .await?;
+            let repository = repository.upgrade()?;
+            let result = repository
+                .update(cx, |repository, _| repository.create_branch(name, Some(sha)))
+                .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => Err(anyhow::anyhow!(error)),
+            };
+            report(&workspace, "branch", result, cx);
+            Some(())
+        })
+        .detach();
+}
+
+pub(crate) fn create_tag_at_commit(
+    sha: String,
+    repository: WeakEntity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            let name = cx
+                .update(|window, cx| {
+                    text_prompt(
+                        t!("Create tag"),
+                        t!("Tag name…"),
+                        String::new(),
+                        workspace.clone(),
+                        window,
+                        cx,
+                    )
+                })
+                .ok()?
+                .await?;
+            let repository = repository.upgrade()?;
+            let result = repository
+                .update(cx, |repository, _| {
+                    repository.create_tag(name, None, Some(sha))
+                })
+                .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => Err(anyhow::anyhow!(error)),
+            };
+            report(&workspace, "tag", result, cx);
+            Some(())
+        })
+        .detach();
+}
+
+pub(crate) fn checkout_commit(
+    sha: String,
+    repository: WeakEntity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            let repository = repository.upgrade()?;
+            let result = repository
+                .update(cx, |repository, _| repository.checkout_commit(sha))
+                .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => Err(anyhow::anyhow!(error)),
+            };
+            report(&workspace, "checkout", result, cx);
+            Some(())
+        })
+        .detach();
+}
+
+pub(crate) fn cherry_pick_commit(
+    sha: String,
+    repository: WeakEntity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            let repository = repository.upgrade()?;
+            let result = repository
+                .update(cx, |repository, _| repository.cherry_pick(sha))
+                .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => Err(anyhow::anyhow!(error)),
+            };
+            report(&workspace, "cherry-pick", result, cx);
             Some(())
         })
         .detach();

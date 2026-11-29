@@ -1123,7 +1123,16 @@ pub trait GitRepository: Send + Sync {
 
     fn create_remote(&self, name: String, url: String) -> BoxFuture<'_, Result<()>>;
 
-    fn create_tag(&self, name: String, message: Option<String>) -> BoxFuture<'_, Result<()>>;
+    fn create_tag(
+        &self,
+        name: String,
+        message: Option<String>,
+        target: Option<String>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    fn checkout_commit(&self, sha: String) -> BoxFuture<'_, Result<()>>;
+
+    fn cherry_pick(&self, sha: String) -> BoxFuture<'_, Result<()>>;
 
     fn delete_tag(&self, name: String) -> BoxFuture<'_, Result<()>>;
 
@@ -3221,20 +3230,45 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
-    fn create_tag(&self, name: String, message: Option<String>) -> BoxFuture<'_, Result<()>> {
+    fn create_tag(
+        &self,
+        name: String,
+        message: Option<String>,
+        target: Option<String>,
+    ) -> BoxFuture<'_, Result<()>> {
         let git_binary = self.git_binary();
         self.executor
             .spawn(async move {
+                let mut args = vec!["tag".to_string()];
                 match message {
                     Some(message) if !message.is_empty() => {
-                        git_binary
-                            .run(&["tag", "-a", &name, "-m", &message])
-                            .await?;
+                        args.extend(["-a".to_string(), name, "-m".to_string(), message]);
                     }
-                    _ => {
-                        git_binary.run(&["tag", &name]).await?;
-                    }
+                    _ => args.push(name),
                 }
+                args.extend(target);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                git_binary.run(&args).await?;
+                Ok(())
+            })
+            .boxed()
+    }
+
+    fn checkout_commit(&self, sha: String) -> BoxFuture<'_, Result<()>> {
+        let git_binary = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                git_binary?.run(&["checkout", "--detach", &sha]).await?;
+                Ok(())
+            })
+            .boxed()
+    }
+
+    fn cherry_pick(&self, sha: String) -> BoxFuture<'_, Result<()>> {
+        let git_binary = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                git_binary?.run(&["cherry-pick", &sha]).await?;
                 Ok(())
             })
             .boxed()

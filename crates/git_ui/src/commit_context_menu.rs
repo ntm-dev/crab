@@ -85,6 +85,72 @@ pub(crate) fn commit_context_menu(
                     cx.write_to_clipboard(ClipboardItem::new_string(sha.to_string()));
                 },
             )
+            .separator()
+            .entry(t!("Checkout (Detached)"), None, {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                move |window, cx| {
+                    let Some(repository) = repository.clone() else {
+                        return;
+                    };
+                    crate::git_ref_actions::checkout_commit(
+                        sha.to_string(),
+                        repository,
+                        workspace.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .entry(t!("Create Branch…"), None, {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                move |window, cx| {
+                    let Some(repository) = repository.clone() else {
+                        return;
+                    };
+                    crate::git_ref_actions::create_branch_at_commit(
+                        sha.to_string(),
+                        repository,
+                        workspace.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .entry(t!("Create Tag…"), None, {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                move |window, cx| {
+                    let Some(repository) = repository.clone() else {
+                        return;
+                    };
+                    crate::git_ref_actions::create_tag_at_commit(
+                        sha.to_string(),
+                        repository,
+                        workspace.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .entry(t!("Cherry Pick"), None, {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                move |window, cx| {
+                    let Some(repository) = repository.clone() else {
+                        return;
+                    };
+                    crate::git_ref_actions::cherry_pick_commit(
+                        sha.to_string(),
+                        repository,
+                        workspace.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .separator()
             .when_some(ref_name.clone(), |menu, ref_name| {
                 menu.entry(t!("Copy Ref Name"), None, move |_window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));

@@ -316,6 +316,7 @@ fn git_panel_context_menu(
     has_stash_items: bool,
     group_by: GitPanelGroupBy,
     include_copy_paths: bool,
+    publish_label: Option<SharedString>,
     focus_handle: FocusHandle,
     window: &mut Window,
     cx: &mut App,
@@ -323,11 +324,18 @@ fn git_panel_context_menu(
     ContextMenu::build(window, cx, |context_menu, _, _| {
         context_menu
             .context(focus_handle.clone())
-            .action(t!("Pull"), git::Pull.boxed_clone())
-            .action(t!("Pull (Rebase)"), git::PullRebase.boxed_clone())
-            .action(t!("Push"), git::Push.boxed_clone())
-            .action(t!("Force Push"), git::ForcePush.boxed_clone())
+            .when_some(publish_label, |menu, label| {
+                menu.action(label, git::Push.boxed_clone()).separator()
+            })
             .action(t!("Fetch"), git::Fetch.boxed_clone())
+            .action(t!("Fetch From"), git::FetchFrom.boxed_clone())
+            .action(t!("Pull"), git::Pull.boxed_clone())
+            .action(t!("Pull From"), git::PullFrom.boxed_clone())
+            .action(t!("Pull (Rebase)"), git::PullRebase.boxed_clone())
+            .separator()
+            .action(t!("Push"), git::Push.boxed_clone())
+            .action(t!("Push To"), git::PushTo.boxed_clone())
+            .action(t!("Force Push"), git::ForcePush.boxed_clone())
             .separator()
             .action(
                 t!("Checkout to…"),
@@ -669,13 +677,11 @@ fn push_history_tree_rows(
         let mut span = 1;
         let mut current = child;
         let mut path = join(parent_path, name);
-        if depth >= 1 {
-            while current.files.is_empty() && current.dirs.len() == 1 {
-                if let Some((next_name, next)) = current.dirs.iter().next() {
-                    path = join(&path, next_name);
-                    current = next;
-                    span += 1;
-                }
+        while current.files.is_empty() && current.dirs.len() == 1 {
+            if let Some((next_name, next)) = current.dirs.iter().next() {
+                path = join(&path, next_name);
+                current = next;
+                span += 1;
             }
         }
         rows.push(HistoryRow::Dir {
@@ -6474,6 +6480,7 @@ impl GitPanel {
         let has_stash_items = self.stash_entries.entries.len() > 0;
         let group_by = GitPanelSettings::get_global(cx).group_by;
 
+        let publish_label = self.publish_menu_label(cx);
         let focus_handle = self.focus_handle.clone();
         let menu_open = self.changes_actions_menu_handle.is_deployed();
 
@@ -6494,6 +6501,7 @@ impl GitPanel {
                     has_stash_items,
                     group_by,
                     false,
+                    publish_label.clone(),
                     focus_handle.clone(),
                     window,
                     cx,
@@ -6604,22 +6612,18 @@ impl GitPanel {
         )
     }
 
-    fn render_publish_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let upstream_is_missing = self
-            .active_repository
-            .as_ref()?
-            .read(cx)
-            .branch
-            .as_ref()
-            .is_some_and(|branch| {
-                branch.upstream.as_ref().is_none_or(|upstream| {
-                    matches!(upstream.tracking, UpstreamTracking::Gone)
-                })
-            });
-        if !upstream_is_missing {
+    fn publish_menu_label(&self, cx: &App) -> Option<SharedString> {
+        if !self.can_push_and_pull(cx) {
             return None;
         }
-        self.render_remote_button(cx)
+        let branch = self.active_repository.as_ref()?.read(cx).branch.clone()?;
+        match branch.upstream.as_ref() {
+            None => Some(t!("Publish")),
+            Some(upstream) if matches!(upstream.tracking, UpstreamTracking::Gone) => {
+                Some(t!("Republish"))
+            }
+            Some(_) => None,
+        }
     }
 
     pub(crate) fn render_remote_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -6742,19 +6746,13 @@ impl GitPanel {
                             .id("commit-footer")
                             .w_full()
                             .justify_between()
-                            .child(h_flex().flex_1().gap_0p5().children(enable_coauthors).map(
-                                |this| {
-                                    let nothing_to_commit =
-                                        self.entry_count == 0 && !self.amend_pending;
-                                    match nothing_to_commit
-                                        .then(|| self.render_publish_button(cx))
-                                        .flatten()
-                                    {
-                                        Some(remote) => this.child(remote),
-                                        None => this.child(self.render_commit_button(cx)),
-                                    }
-                                },
-                            )),
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .gap_0p5()
+                                    .children(enable_coauthors)
+                                    .child(self.render_commit_button(cx)),
+                            ),
                     ),
             );
 
@@ -7974,6 +7972,18 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let behavior = Self::entry_click_action(secondary, cx);
+        self.open_history_file_with(commit, file, behavior, window, cx);
+    }
+
+    fn open_history_file_with(
+        &self,
+        commit: usize,
+        file: usize,
+        behavior: GitPanelClickBehavior,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(sha) = self
             .commit_history_entries()
             .get(commit)
@@ -7989,7 +7999,7 @@ impl GitPanel {
         };
         let path = file.path.clone();
         let workspace = self.workspace.clone();
-        match Self::entry_click_action(secondary, cx) {
+        match behavior {
             GitPanelClickBehavior::ProjectDiff => {
                 CommitView::open_at_file(sha, repository.downgrade(), workspace, path, window, cx)
             }
@@ -8175,6 +8185,141 @@ impl GitPanel {
             .unwrap_or(0);
         self.focused_history_entry = (count > 0).then(|| focused.min(count - 1));
         cx.notify();
+    }
+
+    fn copy_history_path(&self, relative_path: &str, absolute: bool, cx: &mut App) {
+        let text = if absolute {
+            let Some(repository) = self.active_repository.as_ref() else {
+                return;
+            };
+            let path = RepoPath::new(relative_path).ok();
+            let Some(path) = path else {
+                return;
+            };
+            repository
+                .read(cx)
+                .repo_path_to_abs_path(&path)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            relative_path.to_string()
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn deploy_history_file_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        row_index: usize,
+        commit: usize,
+        file: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(history_file) = self.history_commit_file(commit, file) else {
+            return;
+        };
+        let relative_path = history_file.path.as_unix_str().to_string();
+        let is_deleted = history_file.status == StatusCode::Deleted;
+        let panel = cx.entity();
+        let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+            menu.context(self.focus_handle.clone())
+                .entry(t!("Open Changes"), None, {
+                    let panel = panel.clone();
+                    move |window, cx| {
+                        panel.update(cx, |this, cx| {
+                            this.open_history_file_with(
+                                commit,
+                                file,
+                                GitPanelClickBehavior::FileDiff,
+                                window,
+                                cx,
+                            )
+                        })
+                    }
+                })
+                .item(
+                    ContextMenuEntry::new(t!("View File"))
+                        .disabled(is_deleted)
+                        .handler({
+                            let panel = panel.clone();
+                            move |window, cx| {
+                                panel.update(cx, |this, cx| {
+                                    this.open_history_file_with(
+                                        commit,
+                                        file,
+                                        GitPanelClickBehavior::ViewFile,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            }
+                        }),
+                )
+                .separator()
+                .entry(t!("Copy Path"), None, {
+                    let panel = panel.clone();
+                    let relative_path = relative_path.clone();
+                    move |_, cx| {
+                        panel.update(cx, |this, cx| {
+                            this.copy_history_path(&relative_path, true, cx)
+                        })
+                    }
+                })
+                .entry(t!("Copy Relative Path"), None, {
+                    let panel = panel.clone();
+                    let relative_path = relative_path.clone();
+                    move |_, cx| {
+                        panel.update(cx, |this, cx| {
+                            this.copy_history_path(&relative_path, false, cx)
+                        })
+                    }
+                })
+        });
+        self.focused_history_entry = Some(row_index);
+        self.history_keyboard_nav = false;
+        self.set_context_menu(context_menu, position, None, window, cx);
+    }
+
+    fn deploy_history_dir_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        row_index: usize,
+        commit: usize,
+        file: usize,
+        start: usize,
+        span: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, relative_path)) = self.history_dir_info(commit, file, start, span) else {
+            return;
+        };
+        let panel = cx.entity();
+        let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+            menu.context(self.focus_handle.clone())
+                .entry(t!("Copy Path"), None, {
+                    let panel = panel.clone();
+                    let relative_path = relative_path.clone();
+                    move |_, cx| {
+                        panel.update(cx, |this, cx| {
+                            this.copy_history_path(&relative_path, true, cx)
+                        })
+                    }
+                })
+                .entry(t!("Copy Relative Path"), None, {
+                    let panel = panel.clone();
+                    let relative_path = relative_path.clone();
+                    move |_, cx| {
+                        panel.update(cx, |this, cx| {
+                            this.copy_history_path(&relative_path, false, cx)
+                        })
+                    }
+                })
+        });
+        self.focused_history_entry = Some(row_index);
+        self.history_keyboard_nav = false;
+        self.set_context_menu(context_menu, position, None, window, cx);
     }
 
     fn deploy_history_context_menu(
@@ -8628,10 +8773,31 @@ impl GitPanel {
                     }),
             )
             .child(
-                div()
+                h_flex()
                     .flex_none()
                     .invisible()
                     .group_hover(row_group, |style| style.visible())
+                    .child(
+                        IconButton::new(("commit-history-diff", row_index), IconName::Diff)
+                            .icon_size(IconSize::XSmall)
+                            .tooltip(Tooltip::text(t!("View Diff")))
+                            .on_click({
+                                let repository = repository.downgrade();
+                                let workspace = self.workspace.clone();
+                                move |_, window, cx| {
+                                    CommitView::open(
+                                        sha.to_string(),
+                                        repository.clone(),
+                                        workspace.clone(),
+                                        None,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }
+                            }),
+                    )
                     .child(
                         IconButton::new(("commit-history-copy", row_index), IconName::Copy)
                             .icon_size(IconSize::XSmall)
@@ -8730,9 +8896,13 @@ impl GitPanel {
         };
         let file_icon =
             self.history_file_icon(file.path.as_unix_str(), file.status, tree_view, cx);
+        let row_group: SharedString = format!("history_file_row_{}", row_index).into();
+        let can_open_file = file.status != StatusCode::Deleted;
+        let open_path = file.path.clone();
 
         h_flex()
             .id(("commit-history-file", row_index))
+            .group(row_group.clone())
             .relative()
             .children(history_indent_guides(if tree_view { depth } else { 0 }, cx))
             .cursor_pointer()
@@ -8776,6 +8946,63 @@ impl GitPanel {
                     }),
             )
             .child(
+                h_flex()
+                    .flex_none()
+                    .invisible()
+                    .group_hover(row_group, |style| style.visible())
+                    .when(can_open_file, |this| {
+                        this.child(
+                            IconButton::new(("commit-history-file-open", row_index), IconName::File)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text(t!("Open File")))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let Some(repository) = this.active_repository.clone() else {
+                                        return;
+                                    };
+                                    let Some(project_path) = repository
+                                        .read(cx)
+                                        .repo_path_to_project_path(&open_path, cx)
+                                    else {
+                                        return;
+                                    };
+                                    this.workspace
+                                        .update(cx, |workspace, cx| {
+                                            workspace
+                                                .open_path_preview(
+                                                    project_path,
+                                                    None,
+                                                    false,
+                                                    false,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                )
+                                                .detach_and_log_err(cx);
+                                        })
+                                        .ok();
+                                    cx.stop_propagation();
+                                })),
+                        )
+                    })
+                    .child(
+                        IconButton::new(("commit-history-file-diff", row_index), IconName::Diff)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text(t!("Open Changes")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(commit) = this.history_commit_index(sha) {
+                                    this.open_history_file_with(
+                                        commit,
+                                        file_index,
+                                        GitPanelClickBehavior::FileDiff,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                cx.stop_propagation();
+                            })),
+                    ),
+            )
+            .child(
                 div().w_4().flex_none().flex().justify_center().child(
                     Label::new(status_letter)
                         .size(LabelSize::Small)
@@ -8789,6 +9016,20 @@ impl GitPanel {
                     this.focused_history_entry = Some(row_index);
                     this.history_keyboard_nav = false;
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.deploy_history_file_context_menu(
+                        event.position,
+                        row_index,
+                        commit,
+                        file_index,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
                 }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -8927,6 +9168,22 @@ impl GitPanel {
                     this.focused_history_entry = Some(row_index);
                     this.history_keyboard_nav = false;
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.deploy_history_dir_context_menu(
+                        event.position,
+                        row_index,
+                        commit,
+                        file,
+                        start,
+                        span,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
                 }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -10420,6 +10677,7 @@ impl GitPanel {
             has_stash_items,
             GitPanelSettings::get_global(cx).group_by,
             include_copy_paths,
+            self.publish_menu_label(cx),
             self.focus_handle.clone(),
             window,
             cx,

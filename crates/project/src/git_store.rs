@@ -9029,6 +9029,7 @@ impl Repository {
         &mut self,
         name: String,
         message: Option<String>,
+        target: Option<String>,
     ) -> oneshot::Receiver<Result<()>> {
         self.send_job(
             "create_tag",
@@ -9036,10 +9037,44 @@ impl Repository {
             move |repo, _cx| async move {
                 match repo {
                     RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
-                        backend.create_tag(name, message).await
+                        backend.create_tag(name, message, target).await
                     }
                     RepositoryState::Remote(_) => {
                         anyhow::bail!("tags are not supported over collab")
+                    }
+                }
+            },
+        )
+    }
+
+    pub fn checkout_commit(&mut self, sha: String) -> oneshot::Receiver<Result<()>> {
+        self.send_job(
+            "checkout_commit",
+            Some(format!("git checkout --detach {sha}").into()),
+            move |repo, _cx| async move {
+                match repo {
+                    RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                        backend.checkout_commit(sha).await
+                    }
+                    RepositoryState::Remote(_) => {
+                        anyhow::bail!("checkout is not supported over collab")
+                    }
+                }
+            },
+        )
+    }
+
+    pub fn cherry_pick(&mut self, sha: String) -> oneshot::Receiver<Result<()>> {
+        self.send_job(
+            "cherry_pick",
+            Some(format!("git cherry-pick {sha}").into()),
+            move |repo, _cx| async move {
+                match repo {
+                    RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                        backend.cherry_pick(sha).await
+                    }
+                    RepositoryState::Remote(_) => {
+                        anyhow::bail!("cherry-pick is not supported over collab")
                     }
                 }
             },

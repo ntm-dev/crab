@@ -1636,13 +1636,26 @@ impl GitRepository for FakeGitRepository {
         })
     }
 
-    fn create_tag(&self, name: String, _message: Option<String>) -> BoxFuture<'_, Result<()>> {
+    fn create_tag(
+        &self,
+        name: String,
+        _message: Option<String>,
+        target: Option<String>,
+    ) -> BoxFuture<'_, Result<()>> {
         self.with_state_async(true, move |state| {
             let key = format!("refs/tags/{name}");
             anyhow::ensure!(!state.refs.contains_key(&key), "tag '{name}' already exists");
-            state.refs.insert(key, "HEAD".to_string());
+            state.refs.insert(key, target.unwrap_or_else(|| "HEAD".to_string()));
             Ok(())
         })
+    }
+
+    fn checkout_commit(&self, _sha: String) -> BoxFuture<'_, Result<()>> {
+        async { anyhow::bail!("checkout_commit is not supported by the fake repository") }.boxed()
+    }
+
+    fn cherry_pick(&self, _sha: String) -> BoxFuture<'_, Result<()>> {
+        async { anyhow::bail!("cherry_pick is not supported by the fake repository") }.boxed()
     }
 
     fn delete_tag(&self, name: String) -> BoxFuture<'_, Result<()>> {
