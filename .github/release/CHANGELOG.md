@@ -4,6 +4,13 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+## 1.0.4 - 2026-11-30
+
+- Source Control shows a conflict and merge tree with a yellow "Merging X into Y" row, commit avatars, and an expandable "Compare Working Tree with base" row with ahead, behind and files-changed counts.
+- The Changes menu gains Publish and remote options. Hovered and keyboard-focused rows use the same color.
+- The download progress ring in the title bar is round and matches the size of the other update status icons.
+- Opening a folder that is already open in another Crab window asks before switching to that window.
+
 ## 1.0.3 - 2026-11-26
 
 - Git panel, Source Control, diff views and Search follow the VS Code layout.
