@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+
+# Blocks pushing a v* tag until script/pre-release passes.
+# Install: git config core.hooksPath script/git-hooks
+
+set -euo pipefail
+
+while read -r local_ref _ _ _; do
+    case "${local_ref}" in
+        refs/tags/v*)
+            tag="${local_ref#refs/tags/}"
+            echo "Running pre-release checks for ${tag}..." >&2
+            "$(git rev-parse --show-toplevel)/script/pre-release" "${tag}" >&2
+            ;;
+    esac
+done
