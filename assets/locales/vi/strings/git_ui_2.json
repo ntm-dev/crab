@@ -224,5 +224,6 @@
   "Unstash All Changes": "Bỏ stage tất cả thay đổi",
   "Unstash Change": "Bỏ stage thay đổi",
   "Stage Changes": "Stage thay đổi",
-  "Discard Change": "Hủy thay đổi"
+  "Discard Change": "Hủy thay đổi",
+  "All conflicts resolved. Commit to complete the merge.": "Đã giải quyết hết xung đột. Hãy commit để hoàn tất merge."
 }

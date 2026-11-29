@@ -7110,8 +7110,9 @@ impl GitPanel {
             .cached_status()
             .filter(|entry| entry.status.is_conflicted())
             .count();
-        let merge_row = (conflict_count > 0)
+        let merge_row = (conflict_count > 0 || repo.read(cx).merge.message.is_some())
             .then(|| {
+                let resolved = conflict_count == 0;
                 let state = repo.read(cx);
                 let message = state.merge.message.clone()?;
                 let first_line = message.lines().next().unwrap_or_default();
@@ -7124,12 +7125,18 @@ impl GitPanel {
                 let current: SharedString = branch_name
                     .clone()
                     .unwrap_or_else(|| SharedString::from("HEAD"));
-                let text: SharedString =
+                let text: SharedString = if resolved {
+                    t!("Merging {incoming} into {current}")
+                } else {
                     t!("Resolve conflicts to continue merging {incoming} into {current}")
-                        .replace("{incoming}", &incoming)
-                        .replace("{current}", &current)
-                        .into();
-                let count_text: SharedString = if conflict_count == 1 {
+                }
+                .replace("{incoming}", &incoming)
+                .replace("{current}", &current)
+                .into();
+                let row_color = if resolved { Color::Warning } else { Color::Error };
+                let count_text: SharedString = if resolved {
+                    SharedString::default()
+                } else if conflict_count == 1 {
                     t!("1 conflict").to_string().into()
                 } else {
                     t!("{count} conflicts")
@@ -7140,7 +7147,11 @@ impl GitPanel {
                     .replace("{incoming}", &incoming)
                     .replace("{current}", &current)
                     .into();
-                let tooltip_detail: SharedString = if conflict_count == 1 {
+                let tooltip_detail: SharedString = if resolved {
+                    t!("All conflicts resolved. Commit to complete the merge.")
+                        .to_string()
+                        .into()
+                } else if conflict_count == 1 {
                     t!("Resolve 1 conflict before continuing").to_string().into()
                 } else {
                     t!("Resolve {count} conflicts before continuing")
@@ -7160,20 +7171,22 @@ impl GitPanel {
                         .child(
                             Icon::new(IconName::Warning)
                                 .size(IconSize::Small)
-                                .color(Color::Error),
+                                .color(row_color),
                         )
                         .child(
                             Label::new(text)
-                                .color(Color::Error)
+                                .color(row_color)
                                 .single_line()
                                 .truncate(),
                         )
-                        .child(
-                            Label::new(count_text)
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                                .single_line(),
-                        )
+                        .when(!resolved, |this| {
+                            this.child(
+                                Label::new(count_text)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .single_line(),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .ml_auto()
@@ -7221,7 +7234,7 @@ impl GitPanel {
             })
             .flatten();
 
-        let merge_children = merge_row.is_some().then(|| {
+        let merge_children = (merge_row.is_some() && conflict_count > 0).then(|| {
             let path_style = self.project.read(cx).path_style(cx);
             let incoming: SharedString = repo
                 .read(cx)
