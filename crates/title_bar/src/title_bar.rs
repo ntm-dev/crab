@@ -153,6 +153,7 @@ pub struct TitleBar {
     workspace: WeakEntity<Workspace>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     application_menu: Option<Entity<ApplicationMenu>>,
+    auxiliary: bool,
     _subscriptions: Vec<Subscription>,
     banner: Option<Entity<OnboardingBanner>>,
     update_version: Entity<UpdateVersion>,
@@ -179,7 +180,7 @@ impl Render for TitleBar {
         let button_layout = title_bar_settings.button_layout;
         let is_git_enabled = ProjectSettings::get_global(cx).git.enabled.status;
 
-        let show_menus = show_menus(cx);
+        let show_menus = show_menus(cx) && !self.auxiliary;
 
         let mut children = <ArrayVec<_, 5>>::new();
 
@@ -259,8 +260,9 @@ impl Render for TitleBar {
                 .overflow_hidden()
                 .gap_0p5()
                 .map(|title_bar| {
-                    let mut render_project_items = title_bar_settings.show_branch_name
-                        || title_bar_settings.show_project_items;
+                    let mut render_project_items = !self.auxiliary
+                        && (title_bar_settings.show_branch_name
+                            || title_bar_settings.show_project_items);
                     title_bar
                         .when_some(
                             self.application_menu.clone().filter(|_| !show_menus),
@@ -275,7 +277,9 @@ impl Render for TitleBar {
                                 title_bar.child(menu)
                             },
                         )
-                        .children(self.render_restricted_mode(cx))
+                        .when(!self.auxiliary, |title_bar| {
+                            title_bar.children(self.render_restricted_mode(cx))
+                        })
                         .when(render_project_items, |title_bar| {
                             title_bar
                                 .when(title_bar_settings.show_project_items, |title_bar| {
@@ -299,7 +303,7 @@ impl Render for TitleBar {
                 .into_any_element(),
         );
 
-        if title_bar_settings.show_onboarding_banner {
+        if title_bar_settings.show_onboarding_banner && !self.auxiliary {
             if let Some(banner) = &self.banner {
                 children.push(banner.clone().into_any_element())
             }
@@ -380,13 +384,15 @@ impl Render for TitleBar {
                 .flex_1()
                 .justify_end()
                 .pr_1()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(self.update_version.clone())
-                        .child(self.render_layout_controls(window, cx)),
-                )
+                .when(!self.auxiliary, |this| {
+                    this.child(
+                        h_flex()
+                            .gap_1()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.update_version.clone())
+                            .child(self.render_layout_controls(window, cx)),
+                    )
+                })
                 .into_any_element(),
         );
 
@@ -500,9 +506,11 @@ impl TitleBar {
 
         let banner = None;
 
+        let auxiliary = workspace.is_auxiliary();
         let mut this = Self {
             platform_titlebar,
-            application_menu,
+            application_menu: application_menu.filter(|_| !auxiliary),
+            auxiliary,
             workspace: workspace.weak_handle(),
             multi_workspace: multi_workspace.clone(),
             project,

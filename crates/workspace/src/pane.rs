@@ -1461,7 +1461,7 @@ impl Pane {
         self.index_for_item_id(item.item_id())
     }
 
-    fn index_for_item_id(&self, item_id: EntityId) -> Option<usize> {
+    pub(crate) fn index_for_item_id(&self, item_id: EntityId) -> Option<usize> {
         self.items.iter().position(|i| i.item_id() == item_id)
     }
 
@@ -2763,65 +2763,28 @@ impl Pane {
         })
     }
 
-    fn new_window_paths(&self, item_id: EntityId, cx: &App) -> Option<Vec<PathBuf>> {
-        let project = self.project.upgrade()?;
-        let project = project.read(cx);
-        if !project.is_local() {
-            return None;
-        }
-        let item = self.items.iter().find(|item| item.item_id() == item_id)?;
-        if item.buffer_kind(cx) != ItemBufferKind::Singleton || item.is_dirty(cx) {
-            return None;
-        }
-        let project_path = item.project_path(cx)?;
-        let file_path = project.absolute_path(&project_path, cx)?;
-        let root_path = project
-            .worktree_for_id(project_path.worktree_id, cx)
-            .filter(|worktree| {
-                worktree
-                    .read(cx)
-                    .root_entry()
-                    .is_some_and(|entry| entry.is_dir())
-            })
-            .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
-        Some(root_path.into_iter().chain([file_path]).collect())
-    }
-
     fn open_item_in_new_window(
         &mut self,
         item_id: EntityId,
-        close_original: bool,
+        move_item: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(paths) = self.new_window_paths(item_id, cx) else {
+        let Some(item) = self
+            .items
+            .iter()
+            .find(|item| item.item_id() == item_id)
+            .map(|item| item.boxed_clone())
+        else {
             return;
         };
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let app_state = workspace.read(cx).app_state().clone();
-        let open_task = crate::open_paths(
-            &paths,
-            app_state,
-            OpenOptions {
-                open_mode: crate::OpenMode::NewWindow,
-                workspace_matching: crate::WorkspaceMatching::None,
-                ..Default::default()
-            },
-            cx,
-        );
-        cx.spawn_in(window, async move |pane, cx| {
-            open_task.await?;
-            if close_original {
-                pane.update_in(cx, |pane, window, cx| {
-                    pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
-                })?
-                .await?;
-            }
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+        let pane = cx.entity();
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_item_in_auxiliary_window(item, pane, move_item, window, cx);
+        });
     }
 
     pub fn icon_color(selected: bool) -> Color {
@@ -3681,8 +3644,11 @@ impl Pane {
                                 )
                             }
                         };
-                        let can_open_in_new_window =
-                            pane.read(cx).new_window_paths(item_id, cx).is_some();
+                        let can_open_in_new_window = pane
+                            .read(cx)
+                            .items()
+                            .find(|item| item.item_id() == item_id)
+                            .is_some_and(|item| item.can_split(cx));
 
                         menu = split_entry(
                             menu.separator(),

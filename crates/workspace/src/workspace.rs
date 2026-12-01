@@ -1,5 +1,6 @@
 pub mod active_file_name;
 pub mod activity_bar;
+mod auxiliary_window;
 pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;
@@ -32,6 +33,7 @@ pub mod workspace_error;
 mod workspace_settings;
 
 pub use confirm_prompt::confirm_prompt;
+pub use auxiliary_window::{AuxiliaryMain, AuxiliaryWindow};
 pub use dock::Panel;
 pub use multi_workspace::{
     MultiWorkspace, MultiWorkspaceEvent, ProjectGroup, ProjectGroupKey, RemovalIntent,
@@ -1517,6 +1519,8 @@ pub struct Workspace {
     removing: bool,
     _panels_task: Option<Task<Result<()>>>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
+    auxiliary_main: Option<AuxiliaryMain>,
+    auxiliary_windows: Vec<WindowHandle<AuxiliaryWindow>>,
     /// Shared with the parent `MultiWorkspace` and any sibling workspaces: holds
     /// the id of the single workspace currently presented in this OS window.
     /// `MultiWorkspace` is the only writer; workspaces only read it to decide
@@ -1955,6 +1959,8 @@ impl Workspace {
             last_open_dock_positions: Vec::new(),
             removing: false,
             multi_workspace,
+            auxiliary_main: None,
+            auxiliary_windows: Vec::new(),
             active_workspace_id: None,
             active_worktree_creation: ActiveWorktreeCreation::default(),
             deferred_save_items: Vec::new(),
@@ -2687,7 +2693,7 @@ impl Workspace {
     }
 
     pub fn activity_bar_visible(&self, cx: &App) -> bool {
-        ActivityBarSettings::get_global(cx).show
+        !self.is_auxiliary() && ActivityBarSettings::get_global(cx).show
     }
 
     pub fn status_bar_visible(&self, cx: &App) -> bool {
@@ -3425,7 +3431,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
+        let restore_auxiliary_windows = self.restore_all_auxiliary_windows(window, cx);
         cx.spawn_in(window, async move |this, cx| {
+            restore_auxiliary_windows.await;
             this.update(cx, |this, _| {
                 if close_intent == CloseIntent::CloseWindow {
                     this.removing = true;
@@ -6299,6 +6307,9 @@ impl Workspace {
     }
 
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.is_auxiliary() {
+            return Task::ready(());
+        }
         let Some(display) = window.display(cx) else {
             return Task::ready(());
         };
@@ -7421,7 +7432,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
-        if self.zoomed_position == Some(position) {
+        if self.is_auxiliary() || self.zoomed_position == Some(position) {
             return None;
         }
 
@@ -7748,6 +7759,7 @@ impl Workspace {
             .root::<MultiWorkspace>()
             .flatten()
             .map(|multi_workspace| multi_workspace.read(cx).workspace().clone())
+            .or_else(|| auxiliary_window::auxiliary_workspace_for_window(window, cx))
     }
 
     pub fn zoomed_item(&self) -> Option<&AnyWeakView> {

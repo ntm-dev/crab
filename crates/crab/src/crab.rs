@@ -475,10 +475,6 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             show_software_emulation_warning_if_needed(specs, window, cx);
         }
 
-        let diagnostic_summary =
-            cx.new(|cx| diagnostics::items::DiagnosticIndicator::new(workspace, cx));
-        let active_file_name = cx.new(|_| workspace::active_file_name::ActiveFileName::new());
-        let activity_indicator = activity_indicator::ActivityIndicator::new(workspace, window, cx);
         let active_buffer_encoding =
             cx.new(|_| encoding_selector::ActiveBufferEncoding::new(workspace));
         let active_buffer_language =
@@ -486,6 +482,30 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let active_toolchain_language =
             cx.new(|cx| toolchain_selector::ActiveToolchain::new(workspace, window, cx));
         let image_info = cx.new(|_cx| ImageInfo::new(workspace));
+        let cursor_position =
+            cx.new(|_| go_to_line::cursor_position::CursorPosition::new(workspace));
+        let line_ending_indicator =
+            cx.new(|_| line_ending_selector::LineEndingIndicator::default());
+        let indent_indicator = cx.new(|_| line_ending_selector::IndentIndicator::default());
+
+        if workspace.is_auxiliary() {
+            workspace.status_bar().update(cx, |status_bar, cx| {
+                status_bar.add_right_item(active_buffer_language, window, cx);
+                status_bar.add_right_item(active_toolchain_language, window, cx);
+                status_bar.add_right_item(line_ending_indicator, window, cx);
+                status_bar.add_right_item(active_buffer_encoding, window, cx);
+                status_bar.add_right_item(indent_indicator, window, cx);
+                status_bar.add_right_item(cursor_position, window, cx);
+                status_bar.add_right_item(image_info, window, cx);
+            });
+            register_actions(app_state.clone(), workspace, window, cx);
+            return;
+        }
+
+        let diagnostic_summary =
+            cx.new(|cx| diagnostics::items::DiagnosticIndicator::new(workspace, cx));
+        let active_file_name = cx.new(|_| workspace::active_file_name::ActiveFileName::new());
+        let activity_indicator = activity_indicator::ActivityIndicator::new(workspace, window, cx);
 
         let lsp_button_menu_handle = PopoverMenuHandle::default();
         let lsp_button =
@@ -496,11 +516,6 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             }
         });
 
-        let cursor_position =
-            cx.new(|_| go_to_line::cursor_position::CursorPosition::new(workspace));
-        let line_ending_indicator =
-            cx.new(|_| line_ending_selector::LineEndingIndicator::default());
-        let indent_indicator = cx.new(|_| line_ending_selector::IndentIndicator::default());
         let zoom_status = cx.new(|_| workspace::ZoomStatus::default());
         let workspace_entity = cx.entity();
         let notifications_status =
