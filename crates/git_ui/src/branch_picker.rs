@@ -1789,6 +1789,7 @@ impl PickerDelegate for BranchListDelegate {
         });
 
         let list_item = ListItem::new(format!("vcs-menu-{ix}"))
+            .picker_highlight(true)
             .inset(true)
             .spacing(ListItemSpacing::Sparse)
             .toggle_state(selected)

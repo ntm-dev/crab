@@ -513,6 +513,7 @@ impl PickerDelegate for ThemeSelectorDelegate {
 
         Some(
             ListItem::new(ix)
+                .picker_highlight(true)
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)

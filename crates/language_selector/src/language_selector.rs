@@ -340,6 +340,7 @@ impl PickerDelegate for LanguageSelectorDelegate {
         let (label, language_icon) = self.language_data_for_match(mat, cx);
         Some(
             ListItem::new(ix)
+                .picker_highlight(true)
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)

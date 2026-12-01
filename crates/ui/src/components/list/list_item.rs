@@ -54,6 +54,7 @@ pub struct ListItem {
     selectable: bool,
     always_show_disclosure_icon: bool,
     outlined: bool,
+    picker_highlight: bool,
     rounded: bool,
     overflow_x: bool,
     focused: Option<bool>,
@@ -90,6 +91,7 @@ impl ListItem {
             selectable: true,
             always_show_disclosure_icon: false,
             outlined: false,
+            picker_highlight: false,
             rounded: false,
             overflow_x: false,
             focused: None,
@@ -244,6 +246,11 @@ impl ListItem {
         self
     }
 
+    pub fn picker_highlight(mut self, picker_highlight: bool) -> Self {
+        self.picker_highlight = picker_highlight;
+        self
+    }
+
     pub fn outlined(mut self) -> Self {
         self.outlined = true;
         self
@@ -297,6 +304,20 @@ impl ParentElement for ListItem {
 
 impl RenderOnce for ListItem {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let (hover_bg, active_bg, selected_bg) = if self.picker_highlight {
+            (
+                colors.text.opacity(0.1),
+                colors.text.opacity(0.16),
+                colors.text.opacity(0.1),
+            )
+        } else {
+            (
+                colors.ghost_element_hover,
+                colors.ghost_element_active,
+                colors.ghost_element_selected,
+            )
+        };
         h_flex()
             .id(self.id)
             .when_some(self.group_name, |this, group| this.group(group))
@@ -320,12 +341,10 @@ impl RenderOnce for ListItem {
                         })
                 })
                 .when(self.selectable && !self.disabled, |this| {
-                    this.hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
-                        .active(|style| style.bg(cx.theme().colors().ghost_element_active))
+                    this.hover(|style| style.bg(hover_bg))
+                        .active(|style| style.bg(active_bg))
                         .when(self.outlined, |this| this.rounded_sm())
-                        .when(self.selected, |this| {
-                            this.bg(cx.theme().colors().ghost_element_selected)
-                        })
+                        .when(self.selected, |this| this.bg(selected_bg))
                 })
             })
             .when(self.rounded, |this| this.rounded_sm())
@@ -377,11 +396,9 @@ impl RenderOnce for ListItem {
                             }
                         })
                         .when(self.selectable && !self.disabled, |this| {
-                            this.hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
-                                .active(|style| style.bg(cx.theme().colors().ghost_element_active))
-                                .when(self.selected, |this| {
-                                    this.bg(cx.theme().colors().ghost_element_selected)
-                                })
+                            this.hover(|style| style.bg(hover_bg))
+                                .active(|style| style.bg(active_bg))
+                                .when(self.selected, |this| this.bg(selected_bg))
                         })
                     })
                     .when_some(

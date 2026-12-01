@@ -2134,6 +2134,7 @@ impl FileFinderDelegate {
 
         Some(
             ListItem::new(ix)
+                .picker_highlight(true)
                 .spacing(ListItemSpacing::Sparse)
                 .inset(true)
                 .toggle_state(selected)
