@@ -2321,7 +2321,7 @@ fn render_git_peek(
             div()
                 .w_full()
                 .border_t_1()
-                .border_color(colors.border_variant)
+                .border_color(border_color)
                 .child(EditorElement::new(peek_editor, peek_style)),
         );
 

@@ -1,10 +1,12 @@
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
-use imara_diff::{Algorithm, Diff, InternedInput, sources::lines};
 use language::{
     Capability, DiffOptions, Language, LanguageName, LanguageRegistry,
-    language_settings::LanguageSettings, word_diff_ranges_marking_deletions,
+    language_settings::LanguageSettings,
 };
 use rope::Rope;
+
+mod refine_diff;
+pub use refine_diff::{LineDiff, compute_line_diff, line_start_offsets};
 use std::{
     cmp::Ordering,
     iter,
@@ -16,8 +18,6 @@ use text::{
     Anchor, Bias, BufferId, Edit, OffsetRangeExt, Patch, Point, ToOffset as _, ToPoint as _,
 };
 use util::{ResultExt, debug_panic};
-
-pub const MAX_WORD_DIFF_LINE_COUNT: usize = 5;
 
 pub struct BufferDiff {
     pub buffer_id: BufferId,
@@ -1206,7 +1206,6 @@ fn build_diff_options(
         if !cx.has_global::<settings::SettingsStore>() {
             return Some(DiffOptions {
                 language_scope,
-                max_word_diff_line_count: MAX_WORD_DIFF_LINE_COUNT,
                 ..Default::default()
             });
         }
@@ -1216,7 +1215,6 @@ fn build_diff_options(
         .word_diff_enabled
         .then_some(DiffOptions {
             language_scope,
-            max_word_diff_line_count: MAX_WORD_DIFF_LINE_COUNT,
             ..Default::default()
         })
 }
@@ -1230,37 +1228,15 @@ fn compute_hunks(
 
     if let Some((diff_base, diff_base_rope)) = diff_base {
         let buffer_text = buffer.as_rope().to_string();
-
-        // A common case in Zed is that the empty buffer is represented as just a newline,
-        // but if we just compute a naive diff you get a "preserved" line in the middle,
-        // which is a bit odd.
-        if buffer_text == "\n" && diff_base.ends_with("\n") && diff_base.len() > 1 {
-            tree.push(
-                InternalDiffHunk {
-                    buffer_range: buffer.anchor_before(0)..buffer.anchor_before(0),
-                    diff_base_byte_range: 0..diff_base.len() - 1,
-                    diff_base_point_range: Point::new(0, 0)
-                        ..diff_base_rope.offset_to_point(diff_base.len() - 1),
-                    base_word_diffs: Vec::default(),
-                    buffer_word_diffs: Vec::default(),
-                },
-                buffer,
-            );
-            return tree;
-        }
-
-        let input = InternedInput::new(lines(diff_base.as_ref()), lines(buffer_text.as_str()));
-        let mut diff = Diff::compute(Algorithm::Histogram, &input);
-        // Canonicalize the placement of ambiguous hunks (git's slider/indent
-        // heuristic). Without this, diffs of the same buffer against different
-        // base texts (e.g. HEAD vs index) can anchor the same logical change at
-        // different rows, and code that correlates hunks across those diffs
-        // misbehaves: hunks render as staged when they aren't, and staging or
-        // unstaging them corrupts the index.
-        diff.postprocess_lines(&input);
-        let mut sink = HunkSink::new(&diff_base, &diff_base_rope, buffer, diff_options.as_ref());
-        for hunk in diff.hunks() {
-            sink.process_change(hunk.before, hunk.after);
+        let mut sink = HunkSink::new(
+            &diff_base,
+            &diff_base_rope,
+            &buffer_text,
+            buffer,
+            diff_options.as_ref(),
+        );
+        for change in refine_diff::compute_line_diff(&diff_base, &buffer_text) {
+            sink.process_change(change);
         }
         for hunk in sink.finish() {
             tree.push(hunk, buffer);
@@ -1280,110 +1256,13 @@ fn compute_hunks(
 
     tree
 }
-fn paired_line_word_diffs(
-    base_text: &str,
-    buffer_text: &str,
-    options: &DiffOptions,
-) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-    const MIN_LINE_SIMILARITY: f32 = 0.5;
 
-    fn line_ranges(text: &str) -> Vec<Range<usize>> {
-        let mut offset = 0;
-        text.split_inclusive('\n')
-            .map(|line| {
-                let start = offset;
-                offset += line.len();
-                start..start + line.trim_end_matches('\n').len()
-            })
-            .collect()
-    }
-
-    let base_lines = line_ranges(base_text);
-    let mut base_word_diffs = Vec::new();
-    let mut buffer_word_diffs = Vec::new();
-    let mut next_base_line = 0;
-
-    let buffer_lines = line_ranges(buffer_text);
-    let mut is_base_line_paired = vec![false; base_lines.len()];
-    let mut is_buffer_line_paired = vec![false; buffer_lines.len()];
-
-    for (buffer_index, buffer_line) in buffer_lines.iter().enumerate() {
-        let Some(buffer_line_text) = buffer_text.get(buffer_line.clone()) else {
-            continue;
-        };
-        let mut best_match: Option<(usize, f32, Vec<Range<usize>>, Vec<Range<usize>>)> = None;
-        for (base_index, base_line) in base_lines.iter().enumerate().skip(next_base_line) {
-            let Some(base_line_text) = base_text.get(base_line.clone()) else {
-                continue;
-            };
-            let total_len = base_line_text.len() + buffer_line_text.len();
-            if total_len == 0 {
-                continue;
-            }
-            let (base_ranges, buffer_ranges) = word_diff_ranges_marking_deletions(
-                base_line_text,
-                buffer_line_text,
-                DiffOptions {
-                    language_scope: options.language_scope.clone(),
-                    ..*options
-                },
-            );
-            let changed_len: usize = base_ranges
-                .iter()
-                .chain(&buffer_ranges)
-                .map(|range| range.len())
-                .sum();
-            let similarity = 1.0 - changed_len as f32 / total_len as f32;
-            if similarity >= MIN_LINE_SIMILARITY
-                && best_match
-                    .as_ref()
-                    .is_none_or(|(_, best_similarity, _, _)| similarity > *best_similarity)
-            {
-                best_match = Some((base_index, similarity, base_ranges, buffer_ranges));
-            }
-        }
-
-        let Some((base_index, _, base_ranges, buffer_ranges)) = best_match else {
-            continue;
-        };
-        let Some(base_line) = base_lines.get(base_index) else {
-            continue;
-        };
-        base_word_diffs.extend(
-            base_ranges
-                .into_iter()
-                .map(|range| base_line.start + range.start..base_line.start + range.end),
-        );
-        buffer_word_diffs.extend(
-            buffer_ranges
-                .into_iter()
-                .map(|range| buffer_line.start + range.start..buffer_line.start + range.end),
-        );
-        next_base_line = base_index + 1;
-        if let Some(is_paired) = is_base_line_paired.get_mut(base_index) {
-            *is_paired = true;
-        }
-        if let Some(is_paired) = is_buffer_line_paired.get_mut(buffer_index) {
-            *is_paired = true;
-        }
-    }
-
-    if is_base_line_paired.contains(&true) {
-        let unpaired_ranges = |lines: &[Range<usize>], is_paired: &[bool]| {
-            lines
-                .iter()
-                .zip(is_paired)
-                .filter(|(line, is_paired)| !**is_paired && !line.is_empty())
-                .map(|(line, _)| line.clone())
-                .collect::<Vec<_>>()
-        };
-        base_word_diffs.extend(unpaired_ranges(&base_lines, &is_base_line_paired));
-        buffer_word_diffs.extend(unpaired_ranges(&buffer_lines, &is_buffer_line_paired));
-        base_word_diffs.sort_by_key(|range| range.start);
-        buffer_word_diffs.sort_by_key(|range| range.start);
-    }
-
-    (base_word_diffs, buffer_word_diffs)
+#[cfg(test)]
+fn hunk_word_diffs(base_text: &str, buffer_text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    refine_diff::compute_line_diff(base_text, buffer_text)
+        .into_iter()
+        .flat_map(|change| change.inner_changes)
+        .unzip()
 }
 
 struct HunkSink<'a> {
@@ -1391,6 +1270,9 @@ struct HunkSink<'a> {
     buffer: &'a text::BufferSnapshot,
     diff_options: Option<&'a DiffOptions>,
     old_line_offsets: Vec<usize>,
+    old_len: usize,
+    new_line_offsets: Vec<usize>,
+    new_len: usize,
     hunks: Vec<InternalDiffHunk>,
 }
 
@@ -1398,84 +1280,51 @@ impl<'a> HunkSink<'a> {
     fn new(
         diff_base: &'a str,
         diff_base_rope: &'a Rope,
+        buffer_text: &str,
         buffer: &'a text::BufferSnapshot,
         diff_options: Option<&'a DiffOptions>,
     ) -> Self {
-        let old_line_offsets = Self::compute_line_offsets(diff_base);
         Self {
             diff_base_rope,
             buffer,
             diff_options,
-            old_line_offsets,
+            old_line_offsets: refine_diff::line_start_offsets(diff_base),
+            old_len: diff_base.len(),
+            new_line_offsets: refine_diff::line_start_offsets(buffer_text),
+            new_len: buffer_text.len(),
             hunks: Vec::new(),
         }
-    }
-
-    fn compute_line_offsets(text: &str) -> Vec<usize> {
-        let mut offsets = vec![0];
-        let mut offset = 0;
-        for line in lines(text) {
-            offset += line.len();
-            offsets.push(offset);
-        }
-        offsets
     }
 }
 
 impl HunkSink<'_> {
-    fn process_change(&mut self, before: Range<u32>, after: Range<u32>) {
-        let old_start = before.start as usize;
-        let old_end = before.end as usize;
-        let new_start = after.start as usize;
-        let new_end = after.end as usize;
+    fn process_change(&mut self, change: refine_diff::LineDiff) {
+        let row_offset = |offsets: &[usize], len: usize, row: usize| {
+            offsets.get(row).copied().unwrap_or(len)
+        };
+        let diff_base_byte_range = row_offset(&self.old_line_offsets, self.old_len, change.base_rows.start)
+            ..row_offset(&self.old_line_offsets, self.old_len, change.base_rows.end);
+        let buffer_offset_range = row_offset(&self.new_line_offsets, self.new_len, change.buffer_rows.start)
+            ..row_offset(&self.new_line_offsets, self.new_len, change.buffer_rows.end);
+        let buffer_range = self.buffer.anchor_before(buffer_offset_range.start)
+            ..self.buffer.anchor_before(buffer_offset_range.end);
 
-        let diff_base_byte_range = self.old_line_offsets[old_start]..self.old_line_offsets[old_end];
-
-        let buffer_row_range = (new_start as u32)..(new_end as u32);
-
-        let start = Point::new(buffer_row_range.start, 0);
-        let end = Point::new(buffer_row_range.end, 0);
-        let buffer_range = self.buffer.anchor_before(start)..self.buffer.anchor_before(end);
-
-        let base_line_count = old_end - old_start;
-        let buffer_line_count = new_end - new_start;
-
-        let (base_word_diffs, buffer_word_diffs) = if let Some(diff_options) = self.diff_options
-            && !buffer_row_range.is_empty()
-            && base_line_count > 0
-            && diff_options.max_word_diff_line_count >= base_line_count.max(buffer_line_count)
-        {
-            let base_text: String = self
-                .diff_base_rope
-                .chunks_in_range(diff_base_byte_range.clone())
-                .collect();
-            let buffer_text: String = self.buffer.text_for_range(buffer_range.clone()).collect();
-
-            let (base_word_diffs, buffer_word_diffs_relative) =
-                if base_line_count == buffer_line_count {
-                    word_diff_ranges_marking_deletions(
-                        &base_text,
-                        &buffer_text,
-                        DiffOptions {
-                            language_scope: diff_options.language_scope.clone(),
-                            ..*diff_options
-                        },
-                    )
-                } else {
-                    paired_line_word_diffs(&base_text, &buffer_text, diff_options)
-                };
-
-            let buffer_start_offset = buffer_range.start.to_offset(self.buffer);
-            let buffer_word_diffs = buffer_word_diffs_relative
+        let (base_word_diffs, buffer_word_diffs) = if self.diff_options.is_some() {
+            change
+                .inner_changes
                 .into_iter()
-                .map(|range| {
-                    let start = self.buffer.anchor_after(buffer_start_offset + range.start);
-                    let end = self.buffer.anchor_after(buffer_start_offset + range.end);
-                    start..end
+                .map(|(base_change, buffer_change)| {
+                    let clamp = |offset: usize| {
+                        offset.clamp(diff_base_byte_range.start, diff_base_byte_range.end)
+                            - diff_base_byte_range.start
+                    };
+                    (
+                        clamp(base_change.start)..clamp(base_change.end),
+                        self.buffer.anchor_after(buffer_change.start)
+                            ..self.buffer.anchor_after(buffer_change.end),
+                    )
                 })
-                .collect();
-
-            (base_word_diffs, buffer_word_diffs)
+                .unzip()
         } else {
             (Vec::default(), Vec::default())
         };
@@ -2584,6 +2433,77 @@ mod tests {
     #[ctor::ctor(unsafe)]
     fn init_logger() {
         zlog::init_test();
+    }
+
+    #[test]
+    fn test_hunk_word_diffs_keep_shared_words_unhighlighted() {
+        let base = "            // Use combination of name and type as key for matching\n";
+        let buffer = "            // Match by name only, so a same-named attribute of another type (e.g. select vs string) is kept\n";
+        let (base_ranges, buffer_ranges) = hunk_word_diffs(base, buffer);
+        let covers = |text: &str, ranges: &[Range<usize>], needle: &str| {
+            let start = text.find(needle).unwrap();
+            ranges
+                .iter()
+                .any(|range| range.start < start + needle.len() && start < range.end)
+        };
+        assert!(!covers(base, &base_ranges, " name "));
+        assert!(!covers(base, &base_ranges, " type "));
+        assert!(!covers(buffer, &buffer_ranges, " name "));
+        assert!(!covers(buffer, &buffer_ranges, " type "));
+    }
+
+    #[test]
+    fn test_hunk_word_diffs_match_words_across_lines() {
+        let base = "        // Create new customer and link to store\n";
+        let buffer = concat!(
+            "        return $this->createBlankCustomerWithStore($lineId, $storeId, $lineAtId);\n",
+            "    }\n",
+            "\n",
+            "    /**\n",
+            "     * A customer_store the store deleted: disabled after the customer had registered (member_info set).\n",
+            "     */\n",
+            "    private function isDeletedByStore(?Model $customerStore): bool\n",
+            "    {\n",
+            "        return $customerStore !== null\n",
+            "            && (int) $customerStore->disable === CustomerConstants::DISABLE\n",
+            "            && ! empty($customerStore->member_info);\n",
+            "    }\n",
+            "\n",
+            "    /**\n",
+            "     * Create a blank customer (line_id only) linked to the store.\n",
+            "     */\n",
+            "    private function createBlankCustomerWithStore(string $lineId, int $storeId, int $lineAtId): Model\n",
+            "    {\n",
+        );
+        let (base_ranges, buffer_ranges) = hunk_word_diffs(base, buffer);
+        let and_end = base.find(" link").unwrap();
+        let link_end = base.find(" to").unwrap();
+        let to_end = base.find(" store").unwrap();
+        let store_end = base.len() - 1;
+        assert_eq!(
+            base_ranges,
+            vec![
+                0..and_end,
+                link_end..link_end,
+                to_end..to_end,
+                store_end..base.len()
+            ]
+        );
+        let line_start = buffer.find("linked to the store.").unwrap();
+        let unhighlighted = |range_in_line: Range<usize>| {
+            let start = line_start + range_in_line.start;
+            let end = line_start + range_in_line.end;
+            !buffer_ranges
+                .iter()
+                .any(|range| range.start < end && start < range.end)
+        };
+        assert!(unhighlighted(0..4));
+        assert!(unhighlighted(7..9));
+        assert!(unhighlighted(14..19));
+        assert!(buffer_ranges.iter().any(|range| {
+            range.start <= buffer.find("return $this").unwrap()
+                && range.end >= buffer.find("(member_info set).").unwrap()
+        }));
     }
 
     #[gpui::test]

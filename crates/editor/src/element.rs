@@ -4585,6 +4585,7 @@ impl EditorElement {
         snapshot: &EditorSnapshot,
         highlighted_ranges: &mut Vec<(Range<DisplayPoint>, Hsla)>,
         word_diff_markers: &mut Vec<(DisplayPoint, Hsla)>,
+        word_diff_full_rows: &mut Vec<(DisplayPoint, Hsla)>,
         cx: &mut App,
     ) {
         let colors = cx.theme().colors();
@@ -4601,9 +4602,7 @@ impl EditorElement {
         let mut visible_word_diffs: Vec<&Range<MultiBufferOffset>> = display_hunks
             .iter()
             .filter_map(|(hunk, _)| match hunk {
-                DisplayDiffHunk::Unfolded {
-                    word_diffs, status, ..
-                } if status.is_modified() => Some(word_diffs),
+                DisplayDiffHunk::Unfolded { word_diffs, .. } => Some(word_diffs),
                 _ => None,
             })
             .flatten()
@@ -4659,7 +4658,22 @@ impl EditorElement {
                 if is_marker {
                     word_diff_markers.push((range.start, background_color));
                 } else {
-                    highlighted_ranges.push((range, background_color));
+                    let (start, end) = (range.start, range.end);
+                    if end.row() == start.row() {
+                        highlighted_ranges.push((range, background_color));
+                        continue;
+                    }
+                    word_diff_full_rows.push((start, background_color));
+                    for row in start.row().0 + 1..end.row().0 {
+                        word_diff_full_rows
+                            .push((DisplayPoint::new(DisplayRow(row), 0), background_color));
+                    }
+                    if end.column() > 0 {
+                        highlighted_ranges.push((
+                            DisplayPoint::new(end.row(), 0)..end,
+                            background_color,
+                        ));
+                    }
                 }
             }
         }
@@ -5826,6 +5840,52 @@ impl EditorElement {
                     layout,
                     window,
                 );
+            }
+
+            let full_row_start = layout.visible_display_row_range.start;
+            let full_row_end = layout.visible_display_row_range.end;
+            let text_bounds = layout.position_map.text_hitbox.bounds;
+            for (position, color) in &layout.word_diff_full_rows {
+                let row = position.row();
+                if row < full_row_start || row >= full_row_end {
+                    continue;
+                }
+                let x = if position.column() == 0 {
+                    text_bounds.origin.x
+                } else {
+                    let Some(line_layout) = layout
+                        .position_map
+                        .line_layouts
+                        .get(row.minus(full_row_start) as usize)
+                    else {
+                        continue;
+                    };
+                    let alignment_offset =
+                        line_layout.alignment_offset(layout.text_align, layout.content_width);
+                    layout.content_origin.x
+                        + Pixels::from(
+                            ScrollPixelOffset::from(
+                                line_layout.x_for_index(position.column() as usize)
+                                    + alignment_offset,
+                            ) - layout.position_map.scroll_pixel_position.x,
+                        )
+                };
+                let y = layout.content_origin.y
+                    + Pixels::from(
+                        (row.as_f64() - layout.position_map.scroll_position.y)
+                            * ScrollOffset::from(layout.position_map.line_height),
+                    );
+                let right = text_bounds.origin.x + text_bounds.size.width;
+                if x >= right {
+                    continue;
+                }
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(x, y),
+                        size(right - x, layout.position_map.line_height),
+                    ),
+                    *color,
+                ));
             }
 
             for (position, color) in &layout.word_diff_markers {
@@ -9005,6 +9065,7 @@ impl Element for EditorElement {
                     );
 
                     let mut word_diff_markers = Vec::new();
+                    let mut word_diff_full_rows = Vec::new();
                     Self::layout_word_diff_highlights(
                         &display_hunks,
                         &row_infos,
@@ -9012,6 +9073,7 @@ impl Element for EditorElement {
                         &snapshot,
                         &mut highlighted_ranges,
                         &mut word_diff_markers,
+                        &mut word_diff_full_rows,
                         cx,
                     );
 
@@ -9846,6 +9908,7 @@ impl Element for EditorElement {
                         highlighted_rows,
                         highlighted_ranges,
                         word_diff_markers,
+                        word_diff_full_rows,
                         highlighted_gutter_ranges,
                         redacted_ranges,
                         document_colors,
@@ -10074,6 +10137,7 @@ pub struct EditorLayout {
     spacer_blocks: Vec<BlockLayout>,
     highlighted_ranges: Vec<(Range<DisplayPoint>, Hsla)>,
     word_diff_markers: Vec<(DisplayPoint, Hsla)>,
+    word_diff_full_rows: Vec<(DisplayPoint, Hsla)>,
     highlighted_gutter_ranges: Vec<(Range<DisplayPoint>, Hsla)>,
     redacted_ranges: Vec<Range<DisplayPoint>>,
     cursors: Vec<(DisplayPoint, Hsla)>,

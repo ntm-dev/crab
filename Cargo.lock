@@ -1246,7 +1246,6 @@ dependencies = [
  "clock",
  "ctor",
  "gpui",
- "imara-diff",
  "language",
  "log",
  "pretty_assertions",
