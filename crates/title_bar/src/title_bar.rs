@@ -248,14 +248,54 @@ impl Render for TitleBar {
         let command_center_label = project_name
             .clone()
             .unwrap_or_else(|| SharedString::from("Crab"));
+        let (can_go_back, can_go_forward) = self
+            .workspace
+            .upgrade()
+            .map(|workspace| {
+                let pane = workspace.read(cx).active_pane().read(cx);
+                (pane.can_navigate_backward(), pane.can_navigate_forward())
+            })
+            .unwrap_or((false, false));
+        let navigation_controls = h_flex()
+            .flex_none()
+            .gap_1()
+            .child(
+                IconButton::new("title-bar-go-back", IconName::ArrowLeft)
+                    .icon_size(IconSize::Small)
+                    .disabled(!can_go_back)
+                    .on_click(|_, window, cx| {
+                        if let Ok(action) = cx.build_action("pane::GoBack", None) {
+                            window.dispatch_action(action, cx);
+                        }
+                    }),
+            )
+            .child(
+                IconButton::new("title-bar-go-forward", IconName::ArrowRight)
+                    .icon_size(IconSize::Small)
+                    .disabled(!can_go_forward)
+                    .on_click(|_, window, cx| {
+                        if let Ok(action) = cx.build_action("pane::GoForward", None) {
+                            window.dispatch_action(action, cx);
+                        }
+                    }),
+            );
+        let leading_inset = if window.is_fullscreen() || window.is_simple_fullscreen() {
+            rems(0.5).into()
+        } else if PlatformStyle::platform() == PlatformStyle::Mac && !show_menus {
+            DefiniteLength::from(px(ui::utils::TRAFFIC_LIGHT_PADDING))
+        } else {
+            rems(0.5).into()
+        };
         children.push(
             h_flex()
                 .h_full()
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
+                .pr_1()
                 .child(h_flex()
                 .h_full()
+                .flex_1()
                 .min_w_0()
                 .overflow_hidden()
                 .gap_0p5()
@@ -300,6 +340,7 @@ impl Render for TitleBar {
                         })
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
+                .child(navigation_controls)
                 .into_any_element(),
         );
 
@@ -310,39 +351,10 @@ impl Render for TitleBar {
         }
 
         let command_center_colors = cx.theme().colors().clone();
-        let (can_go_back, can_go_forward) = self
-            .workspace
-            .upgrade()
-            .map(|workspace| {
-                let pane = workspace.read(cx).active_pane().read(cx);
-                (pane.can_navigate_backward(), pane.can_navigate_forward())
-            })
-            .unwrap_or((false, false));
         children.push(
             h_flex()
                 .flex_none()
                 .justify_center()
-                .gap_1()
-                .child(
-                    IconButton::new("title-bar-go-back", IconName::ArrowLeft)
-                        .icon_size(IconSize::Small)
-                        .disabled(!can_go_back)
-                        .on_click(|_, window, cx| {
-                            if let Ok(action) = cx.build_action("pane::GoBack", None) {
-                                window.dispatch_action(action, cx);
-                            }
-                        }),
-                )
-                .child(
-                    IconButton::new("title-bar-go-forward", IconName::ArrowRight)
-                        .icon_size(IconSize::Small)
-                        .disabled(!can_go_forward)
-                        .on_click(|_, window, cx| {
-                            if let Ok(action) = cx.build_action("pane::GoForward", None) {
-                                window.dispatch_action(action, cx);
-                            }
-                        }),
-                )
                 .child(
                     h_flex()
                         .id("command-center")
@@ -383,6 +395,7 @@ impl Render for TitleBar {
             h_flex()
                 .flex_1()
                 .justify_end()
+                .pl(leading_inset)
                 .pr_1()
                 .when(!self.auxiliary, |this| {
                     this.child(
