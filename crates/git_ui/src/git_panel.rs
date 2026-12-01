@@ -27,16 +27,14 @@ use file_icons::FileIcons;
 use futures::channel::oneshot::Canceled;
 use git::Oid;
 use git::commit::ParsedCommitMessage;
+use git::repository::Worktree as GitWorktree;
 use git::repository::{
     Branch, CommitDetails, CommitOptions, CommitSummary, DiffType, FetchOptions, GitCommitTemplate,
     InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote, RemoteCommandOutput,
     ResetMode, Upstream, UpstreamTracking, UpstreamTrackingStatus,
 };
-use git::repository::Worktree as GitWorktree;
 use git::stash::GitStash;
-use git::status::{
-    DiffStat, DiffTreeType, StageStatus, StatusCode, TreeDiff, TreeDiffStatus,
-};
+use git::status::{DiffStat, DiffTreeType, StageStatus, StatusCode, TreeDiff, TreeDiffStatus};
 use git::{
     Amend, Commit, Signoff, SkipHooks, ToggleStaged, repository::RepoPath, status::FileStatus,
 };
@@ -46,11 +44,12 @@ use git::{
     TrashUntrackedFiles, UnstageAll, ViewFile, parse_git_remote_url,
 };
 use gpui::{
-    AbsoluteLength, Action, Anchor, Bounds, DragMoveEvent, AnyElement, AsyncWindowContext, ClickEvent, ClipboardItem,
-    DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point, PromptButton, PromptLevel,
-    ScrollStrategy, Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity,
-    actions, anchored, canvas, deferred, list, uniform_list,
+    AbsoluteLength, Action, Anchor, AnyElement, AsyncWindowContext, Bounds, ClickEvent,
+    ClipboardItem, DismissEvent, DragMoveEvent, Empty, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyContext, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    Pixels, Point, PromptButton, PromptLevel, ScrollStrategy, Subscription, Task, TaskExt,
+    TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored, canvas, deferred, list,
+    uniform_list,
 };
 use i18n::{n, t};
 use itertools::Itertools;
@@ -90,10 +89,9 @@ use strum::IntoEnumIterator;
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{
-    ButtonLike, Checkbox, ContextMenu, ContextMenuEntry, DocumentationSide,
-    ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle,
-    ProjectEmptyState, ScrollAxes, Scrollbars, Tab, Tooltip, WithScrollbar,
-    prelude::*,
+    ButtonLike, Checkbox, ContextMenu, ContextMenuEntry, DocumentationSide, ElevationIndex,
+    IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle, ProjectEmptyState, ScrollAxes,
+    Scrollbars, Tab, Tooltip, WithScrollbar, prelude::*,
 };
 mod commit;
 mod commit_message_prompt;
@@ -108,7 +106,9 @@ mod stash;
 mod visible_entries;
 mod worktrees;
 
-use commit_message_prompt::{MAX_COMMIT_DIFF_BYTES, build_commit_message_prompt, compress_commit_diff};
+use commit_message_prompt::{
+    MAX_COMMIT_DIFF_BYTES, build_commit_message_prompt, compress_commit_diff,
+};
 
 use util::paths::PathStyle;
 #[cfg(test)]
@@ -166,6 +166,10 @@ actions!(
         SetGroupByStaging,
         /// Toggles showing entries in tree vs flat view.
         ToggleTreeView,
+        /// Toggles showing commit files in tree vs flat view.
+        ToggleCommitsTreeView,
+        /// Toggles showing author avatars next to commits.
+        ToggleCommitsAvatars,
         /// Expands the selected entry to show its children.
         ExpandSelectedEntry,
         /// Collapses the selected entry to hide its children.
@@ -342,6 +346,12 @@ fn git_panel_context_menu(
             .when_some(publish_label, |menu, label| {
                 menu.action(label, git::Push.boxed_clone()).separator()
             })
+            .when(!include_copy_paths, |menu| {
+                menu.submenu(t!("View & Sort"), |menu, _, cx| {
+                    git_panel_view_options_items(menu, cx)
+                })
+                .separator()
+            })
             .action(t!("Fetch"), git::Fetch.boxed_clone())
             .action(t!("Fetch From"), git::FetchFrom.boxed_clone())
             .action(t!("Pull"), git::Pull.boxed_clone())
@@ -352,10 +362,7 @@ fn git_panel_context_menu(
             .action(t!("Push To"), git::PushTo.boxed_clone())
             .action(t!("Force Push"), git::ForcePush.boxed_clone())
             .separator()
-            .action(
-                t!("Checkout to…"),
-                crab_actions::git::Switch.boxed_clone(),
-            )
+            .action(t!("Checkout to…"), crab_actions::git::Switch.boxed_clone())
             .action(t!("Branches"), crab_actions::git::Branch.boxed_clone())
             .action(t!("Worktrees"), crab_actions::git::Worktree.boxed_clone())
             .separator()
@@ -377,8 +384,14 @@ fn git_panel_context_menu(
                 crab_actions::git::RemoveRemote.boxed_clone(),
             )
             .separator()
-            .action(t!("Create Tag…"), crab_actions::git::CreateTag.boxed_clone())
-            .action(t!("Delete Tag…"), crab_actions::git::DeleteTag.boxed_clone())
+            .action(
+                t!("Create Tag…"),
+                crab_actions::git::CreateTag.boxed_clone(),
+            )
+            .action(
+                t!("Delete Tag…"),
+                crab_actions::git::DeleteTag.boxed_clone(),
+            )
             .action(t!("Push Tags…"), crab_actions::git::PushTags.boxed_clone())
             .separator()
             .action_disabled_when(
@@ -440,22 +453,66 @@ fn git_panel_context_menu(
     })
 }
 
-fn git_panel_view_options_menu(
+fn git_panel_commits_menu(
     focus_handle: FocusHandle,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<ContextMenu> {
+    let commits_tree_view = GitPanelSettings::get_global(cx).commits_tree_view;
+    let show_avatars = GitPanelSettings::get_global(cx).commits_show_avatars;
+    ContextMenu::build(window, cx, move |context_menu, _, _| {
+        context_menu
+            .context(focus_handle.clone())
+            .action(t!("Refresh"), git::Fetch.boxed_clone())
+            .action(t!("Pull"), git::Pull.boxed_clone())
+            .action(t!("Push"), git::Push.boxed_clone())
+            .separator()
+            .item(
+                ContextMenuEntry::new(t!("View Files as List"))
+                    .toggle(IconPosition::End, !commits_tree_view)
+                    .handler(move |window, cx| {
+                        if commits_tree_view {
+                            window.dispatch_action(Box::new(ToggleCommitsTreeView), cx);
+                        }
+                    }),
+            )
+            .item(
+                ContextMenuEntry::new(t!("View Files as Tree"))
+                    .toggle(IconPosition::End, commits_tree_view)
+                    .handler(move |window, cx| {
+                        if !commits_tree_view {
+                            window.dispatch_action(Box::new(ToggleCommitsTreeView), cx);
+                        }
+                    }),
+            )
+            .separator()
+            .action(
+                if show_avatars {
+                    t!("Hide Avatars")
+                } else {
+                    t!("Show Avatars")
+                },
+                ToggleCommitsAvatars.boxed_clone(),
+            )
+            .separator()
+            .action(
+                t!("Show Commit Graph"),
+                crate::git_graph::Open.boxed_clone(),
+            )
+    })
+}
+
+fn git_panel_view_options_items(context_menu: ContextMenu, cx: &App) -> ContextMenu {
     let view_options_menu_state = Rc::new(Cell::new(GitPanelViewOptionsMenuState {
         sort_by: GitPanelSettings::get_global(cx).sort_by,
         group_by: GitPanelSettings::get_global(cx).group_by,
         tree_view: GitPanelSettings::get_global(cx).tree_view,
     }));
 
-    ContextMenu::build_persistent(window, cx, move |context_menu, _, _| {
+    {
         let state = view_options_menu_state.get();
 
         context_menu
-            .context(focus_handle.clone())
             .header(t!("View"))
             .item({
                 let view_options_menu_state = view_options_menu_state.clone();
@@ -564,7 +621,7 @@ fn git_panel_view_options_menu(
                         }
                     })
             })
-    })
+    }
 }
 
 // We only allow a single remote operation at a time to avoid concurrent
@@ -719,7 +776,11 @@ fn push_history_tree_rows(
         }
     }
     for &file in &node.files {
-        rows.push(HistoryRow::File { commit, file, depth });
+        rows.push(HistoryRow::File {
+            commit,
+            file,
+            depth,
+        });
     }
 }
 
@@ -1406,6 +1467,7 @@ pub struct GitPanel {
     commit_history: CommitHistory,
     focused_history_entry: Option<usize>,
     history_keyboard_nav: bool,
+    pending_history_reveal: Option<Oid>,
     _commit_message_buffer_subscription: Option<Subscription>,
     _repo_subscriptions: Vec<Subscription>,
     git_access: Option<GitAccess>,
@@ -1544,6 +1606,7 @@ impl GitPanel {
             let mut was_sort_by = GitPanelSettings::get_global(cx).sort_by;
             let mut was_group_by = GitPanelSettings::get_global(cx).group_by;
             let mut was_tree_view = GitPanelSettings::get_global(cx).tree_view;
+            let mut was_commits_tree_view = GitPanelSettings::get_global(cx).commits_tree_view;
             let mut was_file_icons = GitPanelSettings::get_global(cx).file_icons;
             let mut was_folder_indicator = GitPanelSettings::get_global(cx).folder_indicator;
             let mut was_diff_stats = GitPanelSettings::get_global(cx).diff_stats;
@@ -1552,6 +1615,7 @@ impl GitPanel {
                 let sort_by = settings.sort_by;
                 let group_by = settings.group_by;
                 let tree_view = settings.tree_view;
+                let commits_tree_view = settings.commits_tree_view;
                 let file_icons = settings.file_icons;
                 let folder_indicator = settings.folder_indicator;
                 let diff_stats = settings.diff_stats;
@@ -1577,7 +1641,7 @@ impl GitPanel {
                     this.bulk_staging.take();
                     update_entries = true;
                 }
-                if tree_view != was_tree_view {
+                if commits_tree_view != was_commits_tree_view {
                     let anchor = this.history_anchor();
                     this.rebuild_history_rows(anchor, cx);
                 }
@@ -1590,6 +1654,7 @@ impl GitPanel {
                 was_sort_by = sort_by;
                 was_group_by = group_by;
                 was_tree_view = tree_view;
+                was_commits_tree_view = commits_tree_view;
                 was_file_icons = file_icons;
                 was_folder_indicator = folder_indicator;
                 was_diff_stats = diff_stats;
@@ -1660,7 +1725,7 @@ impl GitPanel {
                 section_bounds: Rc::new(Cell::new([Bounds::default(); 4])),
                 sash_drag: None,
                 expanded_stashes: HashMap::default(),
-            collapsed_history_dirs: HashSet::default(),
+                collapsed_history_dirs: HashSet::default(),
                 commits_collapsed: false,
                 changes_collapsed: false,
                 view_mode: GitPanelViewMode::from_settings(cx),
@@ -1722,6 +1787,7 @@ impl GitPanel {
                 commit_history: CommitHistory::Loading,
                 focused_history_entry: None,
                 history_keyboard_nav: false,
+                pending_history_reveal: None,
                 _commit_message_buffer_subscription: None,
                 _repo_subscriptions: Vec::new(),
                 git_access: None,
@@ -2102,6 +2168,46 @@ impl GitPanel {
         }
     }
 
+    fn toggle_commits_tree_view(
+        &mut self,
+        _: &ToggleCommitsTreeView,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_setting = GitPanelSettings::get_global(cx).commits_tree_view;
+        if let Some(workspace) = self.workspace.upgrade() {
+            let workspace = workspace.read(cx);
+            let fs = workspace.app_state().fs.clone();
+            cx.update_global::<SettingsStore, _>(|store, _cx| {
+                store.update_settings_file(fs, move |settings, _cx| {
+                    settings.git_panel.get_or_insert_default().commits_tree_view =
+                        Some(!current_setting);
+                });
+            })
+        }
+    }
+
+    fn toggle_commits_avatars(
+        &mut self,
+        _: &ToggleCommitsAvatars,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_setting = GitPanelSettings::get_global(cx).commits_show_avatars;
+        if let Some(workspace) = self.workspace.upgrade() {
+            let workspace = workspace.read(cx);
+            let fs = workspace.app_state().fs.clone();
+            cx.update_global::<SettingsStore, _>(|store, _cx| {
+                store.update_settings_file(fs, move |settings, _cx| {
+                    settings
+                        .git_panel
+                        .get_or_insert_default()
+                        .commits_show_avatars = Some(!current_setting);
+                });
+            })
+        }
+    }
+
     pub(crate) fn increase_font_size(
         &mut self,
         action: &IncreaseBufferFontSize,
@@ -2467,16 +2573,18 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::set_group_by_status))
             .on_action(cx.listener(Self::set_group_by_staging))
             .on_action(cx.listener(Self::toggle_tree_view))
+            .on_action(cx.listener(Self::toggle_commits_tree_view))
+            .on_action(cx.listener(Self::toggle_commits_avatars))
             .on_action(cx.listener(Self::increase_font_size))
             .on_action(cx.listener(Self::decrease_font_size))
             .on_action(cx.listener(Self::reset_font_size))
             .on_action(cx.listener(Self::activate_changes_tab))
             .on_action(cx.listener(Self::activate_history_tab))
-            .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<DraggedSash>, _, cx| {
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<DraggedSash>, _, cx| {
                     this.resize_sections(event.event.position.y, cx);
-                },
-            ))
+                }),
+            )
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().colors().panel_background)
@@ -2493,23 +2601,25 @@ impl Render for GitPanel {
                             .when(
                                 !self.commit_editor_expanded && !self.changes_collapsed,
                                 |this| {
-                                this.map(|this| {
-                                    if let Some(repo) = self.active_repository.clone()
-                                        && has_entries
-                                    {
-                                        this.child(self.render_entries(
-                                            has_write_access,
-                                            repo,
-                                            window,
-                                            cx,
-                                        ))
-                                    } else {
-                                        this.child(self.render_empty_state(cx).into_any_element())
-                                    }
-                                })
-                            });
-                        this
-                            .child(changes_section)
+                                    this.map(|this| {
+                                        if let Some(repo) = self.active_repository.clone()
+                                            && has_entries
+                                        {
+                                            this.child(self.render_entries(
+                                                has_write_access,
+                                                repo,
+                                                window,
+                                                cx,
+                                            ))
+                                        } else {
+                                            this.child(
+                                                self.render_empty_state(cx).into_any_element(),
+                                            )
+                                        }
+                                    })
+                                },
+                            );
+                        this.child(changes_section)
                             .when(!self.commit_editor_expanded, |this| {
                                 this.children(self.render_commits_section(window, cx))
                             })
@@ -3170,4 +3280,3 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 
 #[cfg(test)]
 mod tests;
-

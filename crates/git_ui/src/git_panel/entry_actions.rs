@@ -1,7 +1,12 @@
 use super::*;
 
 impl GitPanel {
-    pub(super) fn open_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_diff(
+        &mut self,
+        _: &menu::Confirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_tab == GitPanelTab::History {
             self.confirm_history_row(window, cx);
             return;
@@ -156,7 +161,12 @@ impl GitPanel {
         }
     }
 
-    pub(super) fn copy_relative_path(&mut self, _: &CopyRelativePath, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn copy_relative_path(
+        &mut self,
+        _: &CopyRelativePath,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(repo_path) = self.get_selected_entry().and_then(GitListEntry::repo_path) {
             let path_style = self.project.read(cx).path_style(cx);
             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -618,7 +628,12 @@ impl GitPanel {
         .detach();
     }
 
-    pub(super) fn clean_all(&mut self, _: &TrashUntrackedFiles, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn clean_all(
+        &mut self,
+        _: &TrashUntrackedFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let workspace = self.workspace.clone();
         let Some(active_repo) = self.active_repository.clone() else {
             return;
@@ -1005,5 +1020,4 @@ impl GitPanel {
     pub fn total_staged_count(&self) -> usize {
         self.tracked_staged_count + self.new_staged_count + self.conflicted_staged_count
     }
-
 }

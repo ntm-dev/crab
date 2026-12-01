@@ -600,7 +600,7 @@ pub struct InlineBlameSettings {
     pub min_column: Option<u32>,
     /// Whether to show commit summary as part of the inline blame.
     ///
-    /// Default: false
+    /// Default: true
     pub show_commit_summary: Option<bool>,
 }
 

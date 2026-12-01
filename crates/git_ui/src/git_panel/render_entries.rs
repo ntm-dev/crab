@@ -482,8 +482,8 @@ impl GitPanel {
                     .take_while(|entry| !matches!(entry, GitListEntry::Header(_)))
                     .filter_map(|entry| entry.status_entry().cloned())
                     .collect();
-                let stash_button = matches!(section, Section::Staged | Section::Unstaged)
-                    .then(|| {
+                let stash_button =
+                    matches!(section, Section::Staged | Section::Unstaged).then(|| {
                         let stash_weak = weak.clone();
                         IconButton::new(
                             ElementId::Name(format!("header_{}_stash", ix).into()),
@@ -1213,21 +1213,24 @@ impl GitPanel {
                     .gap_0p5()
                     .invisible()
                     .group_hover(row_group.clone(), |style| style.visible())
-                    .when(has_write_access && stage_intent == StageIntent::Stage, |this| {
-                        this.child(
-                            IconButton::new(discard_id, IconName::Undo)
-                                .icon_size(IconSize::Small)
-                                .tooltip(Tooltip::text(t!("Discard Changes")))
-                                .on_click({
-                                    let key = entry.key.clone();
-                                    cx.listener(move |this, _, window, cx| {
-                                        let entries = this.directory_status_entries(&key);
-                                        this.revert_entries(entries, false, window, cx);
-                                        cx.stop_propagation();
-                                    })
-                                }),
-                        )
-                    })
+                    .when(
+                        has_write_access && stage_intent == StageIntent::Stage,
+                        |this| {
+                            this.child(
+                                IconButton::new(discard_id, IconName::Undo)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text(t!("Discard Changes")))
+                                    .on_click({
+                                        let key = entry.key.clone();
+                                        cx.listener(move |this, _, window, cx| {
+                                            let entries = this.directory_status_entries(&key);
+                                            this.revert_entries(entries, false, window, cx);
+                                            cx.stop_propagation();
+                                        })
+                                    }),
+                            )
+                        },
+                    )
                     .child(
                         IconButton::new(
                             checkbox_id,
@@ -1335,5 +1338,4 @@ impl GitPanel {
                 )
             })
     }
-
 }

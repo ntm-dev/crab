@@ -144,5 +144,4 @@ impl GitPanel {
                 .into_any_element(),
         )
     }
-
 }

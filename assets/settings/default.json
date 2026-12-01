@@ -1109,6 +1109,14 @@
     ///
     /// Default: true
     "tree_view": true,
+    /// Whether to show the files of each commit with tree or flat view in the Commits section
+    ///
+    /// Default: true
+    "commits_tree_view": true,
+    /// Whether to show author avatars next to commits in the Commits section
+    ///
+    /// Default: true
+    "commits_show_avatars": true,
     // Whether the git panel should open on startup.
     //
     // Default: false
@@ -1536,7 +1544,7 @@
       // of the inline blame in units of em widths.
       "padding": 7,
       // Whether or not to display the git commit summary on the same line.
-      "show_commit_summary": false,
+      "show_commit_summary": true,
       // The minimum column number to show the inline blame information at
       "min_column": 0,
     },

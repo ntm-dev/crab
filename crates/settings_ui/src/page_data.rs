@@ -5741,7 +5741,7 @@ fn panels_page() -> SettingsPage {
         ]
     }
 
-    fn git_panel_section() -> [SettingsPageItem; 18] {
+    fn git_panel_section() -> [SettingsPageItem; 20] {
         [
             SettingsPageItem::SectionHeader(n!("Git Panel")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5908,6 +5908,52 @@ fn panels_page() -> SettingsPage {
                     },
                     write: |settings_content, value, _| {
                         settings_content.git_panel.get_or_insert_default().tree_view = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Commits Tree View"),
+                description: n!(
+                    "Enable to show the files of each commit in tree view list, disable to show in flat view list."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("git_panel.commits_tree_view"),
+                    pick: |settings_content| {
+                        settings_content
+                            .git_panel
+                            .as_ref()?
+                            .commits_tree_view
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .git_panel
+                            .get_or_insert_default()
+                            .commits_tree_view = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Commit Avatars"),
+                description: n!("Show author avatars next to commits in the Commits section."),
+                field: Box::new(SettingField {
+                    json_path: Some("git_panel.commits_show_avatars"),
+                    pick: |settings_content| {
+                        settings_content
+                            .git_panel
+                            .as_ref()?
+                            .commits_show_avatars
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .git_panel
+                            .get_or_insert_default()
+                            .commits_show_avatars = value;
                     },
                 }),
                 metadata: None,

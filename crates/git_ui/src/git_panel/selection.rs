@@ -212,7 +212,11 @@ impl GitPanel {
     }
 
     /// Finds the nearest expanded directory at or above the given path.
-    pub(super) fn nearest_expanded_directory_key(&self, section: Section, path: &RepoPath) -> Option<TreeKey> {
+    pub(super) fn nearest_expanded_directory_key(
+        &self,
+        section: Section,
+        path: &RepoPath,
+    ) -> Option<TreeKey> {
         let tree_state = self.view_mode.tree_state()?;
         let mut candidate_path = Some(path.clone());
 
@@ -394,7 +398,12 @@ impl GitPanel {
         self.scroll_to_selected_entry(cx);
     }
 
-    pub(super) fn select_next(&mut self, _: &menu::SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_next(
+        &mut self,
+        _: &menu::SelectNext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_tab == GitPanelTab::History {
             self.select_next_history_entry(cx);
             return;
@@ -478,7 +487,12 @@ impl GitPanel {
         self.scroll_to_selected_entry(cx);
     }
 
-    pub(super) fn select_last(&mut self, _: &menu::SelectLast, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_last(
+        &mut self,
+        _: &menu::SelectLast,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.entries.last().is_some() {
             self.mark_range_gesture = None;
             self.selected_entry = Some(self.entries.len() - 1);
@@ -539,27 +553,52 @@ impl GitPanel {
         });
     }
 
-    pub(super) fn first_entry(&mut self, _: &FirstEntry, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn first_entry(
+        &mut self,
+        _: &FirstEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_first(&menu::SelectFirst, window, cx);
         self.move_diff_to_entry(window, cx);
     }
 
-    pub(super) fn last_entry(&mut self, _: &LastEntry, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn last_entry(
+        &mut self,
+        _: &LastEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_last(&menu::SelectLast, window, cx);
         self.move_diff_to_entry(window, cx);
     }
 
-    pub(super) fn next_entry(&mut self, _: &NextEntry, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn next_entry(
+        &mut self,
+        _: &NextEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_next(&menu::SelectNext, window, cx);
         self.move_diff_to_entry(window, cx);
     }
 
-    pub(super) fn previous_entry(&mut self, _: &PreviousEntry, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn previous_entry(
+        &mut self,
+        _: &PreviousEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_previous(&menu::SelectPrevious, window, cx);
         self.move_diff_to_entry(window, cx);
     }
 
-    pub(super) fn focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_editor(
+        &mut self,
+        _: &FocusEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_editor.update(cx, |editor, cx| {
             window.focus(&editor.focus_handle(cx), cx);
         });
@@ -576,7 +615,11 @@ impl GitPanel {
         cx.notify();
     }
 
-    pub(super) fn select_first_entry_if_none(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_first_entry_if_none(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let have_entries = self
             .active_repository
             .as_ref()
@@ -586,7 +629,11 @@ impl GitPanel {
         }
     }
 
-    pub(super) fn select_last_entry_if_out_of_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_last_entry_if_out_of_bounds(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(idx) = self.selected_entry
             && idx >= self.entries.len()
         {
@@ -654,5 +701,4 @@ impl GitPanel {
             .cloned()
             .collect()
     }
-
 }

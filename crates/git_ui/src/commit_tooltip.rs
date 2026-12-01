@@ -4,8 +4,8 @@ use askpass::AskPassDelegate;
 use editor::hover_markdown_style;
 use futures::Future;
 use git::blame::BlameEntry;
-use git::repository::CommitSummary;
-use git::{GitRemote, commit::ParsedCommitMessage};
+use git::repository::{LogSource, RepoPath};
+use git::{GitRemote, Oid, commit::ParsedCommitMessage};
 use git_ui_core::askpass_modal::AskPassModal;
 use git_ui_core::notifications::show_error_toast;
 use gpui::{
@@ -13,7 +13,6 @@ use gpui::{
     ScrollHandle, StatefulInteractiveElement, Task, WeakEntity, Window, prelude::*,
 };
 use i18n::t;
-use language::{DiffOptions, word_diff_ranges};
 use markdown::{Markdown, MarkdownElement};
 use notifications::status_toast::StatusToast;
 use project::git_store::{Repository, UnshallowState};
@@ -259,10 +258,40 @@ fn shown_whitespace_offsets(
     }
 }
 
+type ChangedLine = (SharedString, Vec<std::ops::Range<usize>>);
+
 #[derive(Default, Clone)]
 pub struct LineChange {
-    removed: Vec<SharedString>,
-    added: Vec<SharedString>,
+    removed: Vec<ChangedLine>,
+    added: Vec<ChangedLine>,
+}
+
+fn changed_lines(
+    text: &str,
+    starts: &[usize],
+    rows: impl IntoIterator<Item = usize>,
+    inner_changes: &[std::ops::Range<usize>],
+) -> Vec<ChangedLine> {
+    rows.into_iter()
+        .filter_map(|row| {
+            let start = *starts.get(row)?;
+            let end = starts
+                .get(row + 1)
+                .map_or(text.len(), |next_start| next_start - 1);
+            let line = &text[start..end];
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let line_end = start + line.len();
+            let ranges = inner_changes
+                .iter()
+                .filter_map(|range| {
+                    let range_start = range.start.max(start);
+                    let range_end = range.end.min(line_end);
+                    (range_start < range_end).then(|| range_start - start..range_end - start)
+                })
+                .collect();
+            Some((SharedString::from(line.to_string()), ranges))
+        })
+        .collect()
 }
 
 pub struct LineChangeState {
@@ -304,40 +333,45 @@ impl LineChangeState {
                 }
                 let old_text = file.old_text.unwrap_or_default();
                 let new_text = file.new_text.unwrap_or_default();
-                let old_lines: Vec<&str> = old_text.lines().collect();
-                let new_lines: Vec<&str> = new_text.lines().collect();
-                let target_start = line_start.saturating_sub(1);
-                let target_end = target_start + line_count.max(1);
+                let old_starts = buffer_diff::line_start_offsets(&old_text);
+                let new_starts = buffer_diff::line_start_offsets(&new_text);
+                let target_start = line_start.saturating_sub(1) as usize;
+                let target_end = target_start + line_count.max(1) as usize;
 
                 let mut change = LineChange::default();
-                for (old_rows, new_rows) in language::line_diff(&old_text, &new_text) {
+                for line_diff in buffer_diff::compute_line_diff(&old_text, &new_text) {
+                    let old_rows = line_diff.base_rows;
+                    let new_rows = line_diff.buffer_rows;
                     if new_rows.is_empty()
                         || new_rows.start >= target_end
                         || new_rows.end <= target_start
                     {
                         continue;
                     }
+                    let (old_inner, new_inner): (Vec<_>, Vec<_>) =
+                        line_diff.inner_changes.into_iter().unzip();
                     let overlapping_rows =
                         new_rows.start.max(target_start)..new_rows.end.min(target_end);
-                    let is_one_to_one = old_rows.len() == new_rows.len();
-                    if !is_one_to_one {
-                        for row in old_rows.clone() {
-                            if let Some(line) = old_lines.get(row as usize) {
-                                change.removed.push(SharedString::from(line.to_string()));
-                            }
-                        }
-                    }
-                    for row in overlapping_rows {
-                        if is_one_to_one
-                            && let Some(line) =
-                                old_lines.get((old_rows.start + row - new_rows.start) as usize)
-                        {
-                            change.removed.push(SharedString::from(line.to_string()));
-                        }
-                        if let Some(line) = new_lines.get(row as usize) {
-                            change.added.push(SharedString::from(line.to_string()));
-                        }
-                    }
+                    let removed_rows = if old_rows.len() == new_rows.len() {
+                        overlapping_rows
+                            .clone()
+                            .map(|row| old_rows.start + row - new_rows.start)
+                            .collect::<Vec<_>>()
+                    } else {
+                        old_rows.collect()
+                    };
+                    change.removed.extend(changed_lines(
+                        &old_text,
+                        &old_starts,
+                        removed_rows,
+                        &old_inner,
+                    ));
+                    change.added.extend(changed_lines(
+                        &new_text,
+                        &new_starts,
+                        overlapping_rows,
+                        &new_inner,
+                    ));
                 }
                 if change.removed.is_empty() && change.added.is_empty() {
                     return None;
@@ -383,42 +417,7 @@ impl LineChangeState {
         let theme_settings = ThemeSettings::get_global(cx);
         let buffer_font = theme_settings.buffer_font.clone();
 
-        let mut removed_highlights = vec![Vec::new(); change.removed.len()];
-        let mut added_highlights = vec![Vec::new(); change.added.len()];
-        let mut used_removed = vec![false; change.removed.len()];
-        for (added_index, added) in change.added.iter().enumerate() {
-            let mut best: Option<(usize, usize, Vec<_>, Vec<_>)> = None;
-            for (removed_index, removed) in change.removed.iter().enumerate() {
-                if used_removed[removed_index] || removed.trim().is_empty() {
-                    continue;
-                }
-                let (removed_ranges, added_ranges) =
-                    word_diff_ranges(removed, added, DiffOptions::default());
-                let changed: usize = removed_ranges
-                    .iter()
-                    .map(|range| range.len())
-                    .sum::<usize>()
-                    + added_ranges.iter().map(|range| range.len()).sum::<usize>();
-                if best.as_ref().is_none_or(|(_, cost, _, _)| changed < *cost) {
-                    best = Some((removed_index, changed, removed_ranges, added_ranges));
-                }
-            }
-            if let Some((removed_index, _, removed_ranges, added_ranges)) = best {
-                used_removed[removed_index] = true;
-                removed_highlights[removed_index] = removed_ranges;
-                added_highlights[added_index] = added_ranges;
-            } else {
-                added_highlights[added_index] = vec![0..added.len()];
-            }
-        }
-        if change.added.is_empty() {
-            for (index, removed) in change.removed.iter().enumerate() {
-                used_removed[index] = true;
-                removed_highlights[index] = vec![0..removed.len()];
-            }
-        }
-
-        let font_size = rems(0.75).to_pixels(window.rem_size());
+        let font_size = theme_settings.buffer_font_size(cx);
         let cell_width = {
             let text_system = window.text_system();
             let font_id = text_system.resolve_font(&buffer_font);
@@ -426,7 +425,7 @@ impl LineChangeState {
                 .em_advance(font_id, font_size)
                 .unwrap_or(font_size * 0.6)
         };
-        let line_height = font_size * 1.5;
+        let line_height = font_size * theme_settings.line_height();
         let tab_size = language_settings.tab_size.get();
 
         let row = |prefix: &'static str,
@@ -494,57 +493,64 @@ impl LineChangeState {
                 .gap_1()
                 .bg(background)
                 .font(buffer_font.clone())
-                .text_xs()
+                .text_size(font_size)
                 .line_height(line_height)
                 .child(div().flex_none().child(prefix))
                 .child(h_flex().flex_none().children(segments))
         };
+        let copy_text = change
+            .removed
+            .iter()
+            .map(|(line, _)| format!("- {line}"))
+            .chain(change.added.iter().map(|(line, _)| format!("+ {line}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let scroll_area = h_flex()
+            .id("line-change-scroll")
+            .items_start()
+            .flex_1()
+            .min_w_0()
+            .py_1()
+            .custom_scrollbars(
+                Scrollbars::new(ScrollAxes::Horizontal)
+                    .id(("line-change-scrollbar", state.entity_id()))
+                    .tracked_scroll_handle(&scroll_handle),
+                window,
+                cx,
+            )
+            .overflow_x_scroll()
+            .child(
+                v_flex()
+                    .min_w_full()
+                    .flex_none()
+                    .children(change.removed.iter().take(MAX_LINE_CHANGE_ROWS).map(
+                        |(line, ranges)| {
+                            row(
+                                "-",
+                                line,
+                                removed_background,
+                                removed_word_background,
+                                ranges,
+                            )
+                        },
+                    ))
+                    .children(change.added.iter().take(MAX_LINE_CHANGE_ROWS).map(
+                        |(line, ranges)| {
+                            row("+", line, added_background, added_word_background, ranges)
+                        },
+                    )),
+            );
         Some(
             h_flex()
-                .id("line-change-scroll")
-                .items_start()
                 .w_full()
-                .py_1()
-                .custom_scrollbars(
-                    Scrollbars::new(ScrollAxes::Horizontal)
-                        .id(("line-change-scrollbar", state.entity_id()))
-                        .tracked_scroll_handle(&scroll_handle),
-                    window,
-                    cx,
-                )
-                .overflow_x_scroll()
+                .items_start()
+                .gap_1()
+                .child(scroll_area)
                 .child(
-                    v_flex()
-                        .min_w_full()
-                        .flex_none()
-                        .children(
-                            change
-                                .removed
-                                .iter()
-                                .zip(&removed_highlights)
-                                .zip(&used_removed)
-                                .filter(|(_, used)| **used)
-                                .take(MAX_LINE_CHANGE_ROWS)
-                                .map(|((line, ranges), _)| {
-                                    row(
-                                        "-",
-                                        line,
-                                        removed_background,
-                                        removed_word_background,
-                                        ranges,
-                                    )
-                                }),
-                        )
-                        .children(
-                            change
-                                .added
-                                .iter()
-                                .zip(&added_highlights)
-                                .take(MAX_LINE_CHANGE_ROWS)
-                                .map(|(line, ranges)| {
-                                    row("+", line, added_background, added_word_background, ranges)
-                                }),
-                        ),
+                    div().pt_1().child(
+                        CopyButton::new("copy-line-change", copy_text)
+                            .tooltip_label(t!("Copy Changes")),
+                    ),
                 ),
         )
     }
@@ -557,6 +563,7 @@ pub struct CommitTooltip {
     repository: Entity<Repository>,
     workspace: WeakEntity<Workspace>,
     line_change: Option<Entity<LineChangeState>>,
+    blame: Option<BlameEntry>,
 }
 
 impl CommitTooltip {
@@ -569,8 +576,7 @@ impl CommitTooltip {
         cx: &mut Context<Self>,
     ) -> Self {
         let commit_time = blame
-            .committer_time
-            .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+            .author_offset_date_time()
             .unwrap_or(OffsetDateTime::now_utc());
 
         let filename = blame.filename.clone();
@@ -595,6 +601,7 @@ impl CommitTooltip {
             workspace,
             cx,
         );
+        this.blame = Some(blame.clone());
         let sha = this.commit.sha.to_string();
         let repository = this.repository.clone();
         this.line_change = Some(cx.new(|cx| {
@@ -628,201 +635,451 @@ impl CommitTooltip {
             scroll_handle: ScrollHandle::new(),
             markdown,
             line_change: None,
+            blame: None,
         }
     }
 }
 
 impl Render for CommitTooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let avatar = CommitAvatar::from_commit_details(&self.commit).render(window, cx);
-
-        let author = self.commit.author_name.clone();
-
-        let author_email = self.commit.author_email.clone();
-
-        let short_commit_id = self
-            .commit
-            .sha
-            .get(0..git::SHORT_SHA_LENGTH)
-            .map(|sha| sha.to_string().into())
-            .unwrap_or_else(|| self.commit.sha.clone());
-        let full_sha = self.commit.sha.to_string();
-        let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-        let absolute_timestamp = time_format::format_localized_timestamp(
-            self.commit.commit_time,
-            OffsetDateTime::now_utc(),
-            local_offset,
-            time_format::TimestampFormat::MediumAbsolute,
-        );
-        let markdown_style = {
-            let style = hover_markdown_style(window, cx);
-            style
-        };
-
+        let avatar = CommitAvatar::from_commit_details(&self.commit)
+            .render(window, cx)
+            .into_any_element();
         let message = self
             .commit
             .message
             .as_ref()
             .map(|_| {
-                MarkdownElement::new(self.markdown.clone(), markdown_style)
+                MarkdownElement::new(self.markdown.clone(), hover_markdown_style(window, cx))
                     .scroll_handle(self.scroll_handle.clone())
                     .into_any()
             })
             .unwrap_or(t!("<no commit message>").into_any());
-
-        let pull_request = self
-            .commit
-            .message
-            .as_ref()
-            .and_then(|details| details.pull_request.clone());
-        let tag_names = self.commit.tag_names.clone();
-
-        let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
-        let message_max_height = window.line_height() * 12 + (ui_font_size / 0.4);
-        let repo = self.repository.clone();
-        let workspace = self.workspace.clone();
-        let commit_summary = CommitSummary {
-            sha: self.commit.sha.clone(),
-            subject: self
-                .commit
-                .message
-                .as_ref()
-                .map_or(Default::default(), |message| {
-                    message
-                        .message
-                        .split('\n')
-                        .next()
-                        .unwrap()
-                        .trim_end()
-                        .to_string()
-                        .into()
-                }),
-            commit_timestamp: self.commit.commit_time.unix_timestamp(),
-            author_name: self.commit.author_name.clone(),
-            has_parent: false,
-        };
-        let boundary_notice = self
-            .commit
-            .boundary
-            .then(|| {
-                shallow_boundary_notice(self.repository.clone(), self.workspace.clone(), window, cx)
-            })
-            .flatten();
-
         let language_settings =
             language::language_settings::LanguageSettings::resolve(None, None, cx);
         let line_change = self
             .line_change
             .as_ref()
-            .and_then(|state| LineChangeState::render(state, &language_settings, window, cx));
+            .and_then(|state| LineChangeState::render(state, &language_settings, window, cx))
+            .map(IntoElement::into_any_element);
 
-        tooltip_container(cx, move |this, cx| {
+        CommitHover {
+            sha: self.commit.sha.clone(),
+            author_name: self.commit.author_name.clone(),
+            author_email: self.commit.author_email.clone(),
+            commit_time: self.commit.commit_time,
+            details: self.commit.message.clone(),
+            tag_names: self.commit.tag_names.clone(),
+            boundary: self.commit.boundary,
+            blame: self.blame.clone(),
+            repository: self.repository.clone(),
+            workspace: self.workspace.clone(),
+        }
+        .render(
+            avatar,
+            message,
+            &self.scroll_handle,
+            line_change,
+            window,
+            cx,
+        )
+    }
+}
+
+pub(crate) struct CommitHover {
+    pub sha: SharedString,
+    pub author_name: SharedString,
+    pub author_email: SharedString,
+    pub commit_time: OffsetDateTime,
+    pub details: Option<ParsedCommitMessage>,
+    pub tag_names: Vec<SharedString>,
+    pub boundary: bool,
+    pub blame: Option<BlameEntry>,
+    pub repository: Entity<Repository>,
+    pub workspace: WeakEntity<Workspace>,
+}
+
+impl CommitHover {
+    pub(crate) fn render(
+        self,
+        avatar: AnyElement,
+        message: AnyElement,
+        scroll_handle: &ScrollHandle,
+        line_change: Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
+        let message_max_height = window.line_height() * 12 + (ui_font_size / 0.4);
+        let boundary_notice = self
+            .boundary
+            .then(|| {
+                shallow_boundary_notice(self.repository.clone(), self.workspace.clone(), window, cx)
+            })
+            .flatten();
+        let header = self.render_header(avatar, cx);
+        let actions = self.render_actions(cx);
+        let changes = self.render_changes(cx);
+        let scroll_handle = scroll_handle.clone();
+
+        tooltip_container(cx, move |this, _| {
             this.occlude()
                 .on_mouse_move(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     v_flex()
                         .w(gpui::rems(30.))
-                        .child(
-                            h_flex()
-                                .pb_1()
-                                .gap_2()
-                                .overflow_x_hidden()
-                                .flex_wrap()
-                                .child(avatar)
-                                .child(author)
-                                .when(!author_email.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .text_color(cx.theme().colors().text_muted)
-                                            .child(author_email),
-                                    )
-                                })
-                                .border_b_1()
-                                .border_color(cx.theme().colors().border_variant),
-                        )
+                        .child(header)
                         .children(boundary_notice)
                         .child(
                             div()
                                 .id("inline-blame-commit-message")
-                                .track_scroll(&self.scroll_handle)
+                                .track_scroll(&scroll_handle)
                                 .py_1p5()
                                 .max_h(message_max_height)
                                 .overflow_y_scroll()
                                 .child(message),
                         )
+                        .child(actions)
                         .children(line_change)
-                        .child(
-                            h_flex()
-                                .text_color(cx.theme().colors().text_muted)
-                                .w_full()
-                                .justify_between()
-                                .pt_1()
-                                .gap_1()
-                                .flex_wrap()
-                                .border_t_1()
-                                .border_color(cx.theme().colors().border_variant)
-                                .child(absolute_timestamp)
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .children(commit_tag_chips(&tag_names))
-                                        .when_some(pull_request, |this, pr| {
-                                            this.child(
-                                                Button::new(
-                                                    "pull-request-button",
-                                                    format!("#{}", pr.number),
-                                                )
-                                                .color(Color::Muted)
-                                                .start_icon(
-                                                    Icon::new(IconName::PullRequest)
-                                                        .size(IconSize::Small)
-                                                        .color(Color::Muted),
-                                                )
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.open_url(pr.url.as_str())
-                                                }),
-                                            )
-                                            .child(Divider::vertical())
-                                        })
-                                        .child(
-                                            Button::new(
-                                                "commit-sha-button",
-                                                short_commit_id.clone(),
-                                            )
-                                            .color(Color::Muted)
-                                            .start_icon(
-                                                Icon::new(IconName::FileGit)
-                                                    .size(IconSize::Small)
-                                                    .color(Color::Muted),
-                                            )
-                                            .on_click(
-                                                move |_, window, cx| {
-                                                    CommitView::open(
-                                                        commit_summary.sha.to_string(),
-                                                        repo.downgrade(),
-                                                        workspace.clone(),
-                                                        None,
-                                                        None,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                },
-                                            ),
-                                        )
-                                        .child(Divider::vertical())
-                                        .child(
-                                            CopyButton::new("copy-commit-sha", full_sha)
-                                                .tooltip_label(t!("Copy SHA")),
-                                        ),
-                                ),
-                        ),
+                        .children(changes),
                 )
         })
+        .into_any_element()
     }
+
+    fn render_header(&self, avatar: AnyElement, cx: &App) -> AnyElement {
+        let colors = cx.theme().colors();
+        let email: SharedString = self
+            .author_email
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .to_string()
+            .into();
+        let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+        let now = OffsetDateTime::now_utc();
+        let relative = time_format::format_localized_timestamp(
+            self.commit_time,
+            now,
+            local_offset,
+            time_format::TimestampFormat::Relative,
+        );
+        let absolute = time_format::format_localized_timestamp(
+            self.commit_time,
+            now,
+            local_offset,
+            time_format::TimestampFormat::Absolute,
+        );
+
+        h_flex()
+            .pb_1()
+            .gap_2()
+            .overflow_x_hidden()
+            .flex_wrap()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(avatar)
+            .child(
+                div()
+                    .id("commit-author")
+                    .child(self.author_name.clone())
+                    .when(!email.is_empty(), |this| {
+                        let mailto = format!("mailto:{email}");
+                        this.cursor_pointer()
+                            .text_color(colors.text_accent)
+                            .tooltip(Tooltip::text(email.clone()))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.open_url(&mailto);
+                            })
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .text_color(colors.text_muted)
+                    .child(
+                        Icon::new(IconName::Clock)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(relative)
+                    .child(div().italic().child(format!("({absolute})"))),
+            )
+            .into_any_element()
+    }
+
+    fn render_actions(&self, cx: &App) -> AnyElement {
+        let pull_request = self
+            .details
+            .as_ref()
+            .and_then(|details| details.pull_request.clone());
+        let provider = self.details.as_ref().and_then(|details| {
+            Some((
+                details.remote.as_ref()?.host.name(),
+                details.permalink.clone()?,
+            ))
+        });
+        let oid = self.sha.parse::<Oid>().ok();
+        let blame_path = self
+            .blame
+            .as_ref()
+            .and_then(|blame| RepoPath::new(&blame.filename).ok());
+        let previous = self
+            .blame
+            .as_ref()
+            .and_then(|blame| blame.previous_revision_target());
+        let has_file_actions = blame_path.is_some() || previous.is_some();
+        let sha = self.sha.clone();
+        let repository = self.repository.clone();
+        let workspace = self.workspace.clone();
+
+        h_flex()
+            .py_1()
+            .gap_1()
+            .flex_wrap()
+            .items_center()
+            .border_t_1()
+            .border_color(cx.theme().colors().border_variant)
+            .children(commit_tag_chips(&self.tag_names))
+            .when_some(pull_request, |this, pr| {
+                this.child(
+                    Button::new("pull-request-button", format!("#{}", pr.number))
+                        .color(Color::Muted)
+                        .start_icon(
+                            Icon::new(IconName::PullRequest)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(pr.url.as_str())
+                        }),
+                )
+                .child(Divider::vertical())
+            })
+            .child(commit_sha_button(
+                "commit-sha-button",
+                sha.to_string(),
+                Color::Muted,
+                repository.clone(),
+                workspace.clone(),
+            ))
+            .child(
+                CopyButton::new("copy-commit-sha", sha.to_string()).tooltip_label(t!("Copy SHA")),
+            )
+            .when(has_file_actions, |this| this.child(Divider::vertical()))
+            .when_some(blame_path, |this, path| {
+                this.child(open_changes_button(
+                    "open-changes-with-previous",
+                    t!("Open Changes with Previous Revision"),
+                    sha.to_string(),
+                    path,
+                    repository.clone(),
+                    workspace.clone(),
+                ))
+            })
+            .when_some(previous, |this, (revision, path)| {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                this.child(
+                    IconButton::new("open-blame-prior", IconName::HistoryRerun)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text(t!("Open Blame Prior to this Change")))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            crate::blame_ui::open_buffer_blame_at_revision(
+                                repository.clone(),
+                                workspace.clone(),
+                                path.clone(),
+                                revision,
+                                window,
+                                cx,
+                            );
+                        }),
+                )
+            })
+            .child(Divider::vertical())
+            .when_some(oid, |this, oid| {
+                let workspace = workspace.clone();
+                this.child(
+                    IconButton::new("reveal-in-git-panel", IconName::MagnifyingGlass)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text(t!("Reveal in Git Panel")))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            reveal_in_git_panel(oid, &workspace, window, cx);
+                        }),
+                )
+            })
+            .child({
+                let sha = sha.to_string();
+                IconButton::new("show-in-git-graph", IconName::GitGraph)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(t!("Show in Git Graph")))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        show_in_git_graph(sha.clone(), &repository, &workspace, window, cx);
+                    })
+            })
+            .when_some(provider, |this, (provider_name, url)| {
+                this.child(
+                    IconButton::new(
+                        "view-on-provider",
+                        ui::git_hosting_provider_icon(provider_name.as_str()),
+                    )
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(t!(
+                        "View on {provider}",
+                        provider = provider_name
+                    )))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(url.as_str());
+                    }),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_changes(&self, cx: &App) -> Option<AnyElement> {
+        let blame = self.blame.as_ref()?;
+        let (previous_sha, _) = blame.previous_sha_and_filename()?;
+        let path = RepoPath::new(&blame.filename).ok()?;
+        Some(
+            h_flex()
+                .pt_1()
+                .gap_1()
+                .items_center()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(Label::new(t!("Changes")).color(Color::Muted))
+                .child(commit_sha_button(
+                    "changes-previous-sha",
+                    previous_sha.to_string(),
+                    Color::Accent,
+                    self.repository.clone(),
+                    self.workspace.clone(),
+                ))
+                .child(div().text_color(cx.theme().colors().text_muted).child("⟷"))
+                .child(commit_sha_button(
+                    "changes-current-sha",
+                    self.sha.to_string(),
+                    Color::Accent,
+                    self.repository.clone(),
+                    self.workspace.clone(),
+                ))
+                .child(Divider::vertical())
+                .child(open_changes_button(
+                    "open-changes",
+                    t!("Open Changes"),
+                    self.sha.to_string(),
+                    path,
+                    self.repository.clone(),
+                    self.workspace.clone(),
+                ))
+                .into_any_element(),
+        )
+    }
+}
+
+fn commit_sha_button(
+    id: &'static str,
+    sha: String,
+    color: Color,
+    repository: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+) -> Button {
+    let short_sha = sha.get(..git::SHORT_SHA_LENGTH).unwrap_or(&sha).to_string();
+    Button::new(id, short_sha)
+        .color(color)
+        .start_icon(
+            Icon::new(IconName::FileGit)
+                .size(IconSize::Small)
+                .color(Color::Muted),
+        )
+        .tooltip(Tooltip::text(t!("View Commit")))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            CommitView::open(
+                sha.clone(),
+                repository.downgrade(),
+                workspace.clone(),
+                None,
+                None,
+                window,
+                cx,
+            );
+        })
+}
+
+fn open_changes_button(
+    id: &'static str,
+    tooltip: SharedString,
+    sha: String,
+    path: RepoPath,
+    repository: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+) -> IconButton {
+    IconButton::new(id, IconName::FileDiff)
+        .icon_size(IconSize::Small)
+        .icon_color(Color::Muted)
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            CommitView::open(
+                sha.clone(),
+                repository.downgrade(),
+                workspace.clone(),
+                None,
+                Some(path.clone()),
+                window,
+                cx,
+            );
+        })
+}
+
+fn reveal_in_git_panel(
+    sha: Oid,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    workspace
+        .update(cx, |workspace, cx| {
+            if let Some(panel) = workspace.focus_panel::<crate::git_panel::GitPanel>(window, cx) {
+                panel.update(cx, |panel, cx| panel.reveal_commit(sha, window, cx));
+            }
+        })
+        .ok();
+}
+
+fn show_in_git_graph(
+    sha: String,
+    repository: &Entity<Repository>,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let repo_id = repository.read(cx).id;
+    workspace
+        .update(cx, |workspace, cx| {
+            let git_store = workspace.project().read(cx).git_store().clone();
+            crate::git_graph::open_or_reuse_graph(
+                workspace,
+                repo_id,
+                git_store,
+                LogSource::All,
+                Some(sha),
+                window,
+                cx,
+            );
+        })
+        .ok();
 }
 
 fn blame_entry_timestamp(blame_entry: &BlameEntry, format: time_format::TimestampFormat) -> String {

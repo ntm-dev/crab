@@ -53,7 +53,11 @@ impl GitPanel {
         self.set_generate_commit_message_task(Some(task), cx);
     }
 
-    pub(super) fn set_generate_commit_message_task(&mut self, task: Option<Task<()>>, cx: &mut Context<Self>) {
+    pub(super) fn set_generate_commit_message_task(
+        &mut self,
+        task: Option<Task<()>>,
+        cx: &mut Context<Self>,
+    ) {
         let generating = task.is_some();
         self.generate_commit_message_task = task;
         self.commit_editor.update(cx, |editor, cx| {
@@ -124,7 +128,12 @@ impl GitPanel {
         self.toggle_staged_for_entry(&selected_entry, intent, window, cx);
     }
 
-    pub(super) fn stage_range(&mut self, _: &git::StageRange, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn stage_range(
+        &mut self,
+        _: &git::StageRange,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self.selected_entry else {
             return;
         };
@@ -132,7 +141,12 @@ impl GitPanel {
         self.stage_bulk(index, stage, cx);
     }
 
-    pub(super) fn stage_selected(&mut self, _: &git::StageFile, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn stage_selected(
+        &mut self,
+        _: &git::StageFile,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let to_stage = self
             .effective_status_entries()
             .into_iter()
@@ -1209,5 +1223,4 @@ impl GitPanel {
     pub(super) fn potential_co_authors(&self, _cx: &App) -> Vec<(String, String)> {
         Vec::new()
     }
-
 }

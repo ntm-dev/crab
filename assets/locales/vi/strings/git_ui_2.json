@@ -171,9 +171,15 @@
   "View Diff": "Xem diff",
   "View File": "Xem tệp",
   "View File History": "Xem lịch sử tệp",
+  "View File at Revision": "Xem tệp tại revision",
+  "View Files as List": "Xem tệp dạng danh sách",
+  "View Files as Tree": "Xem tệp dạng cây",
+  "View & Sort": "Xem và sắp xếp",
+  "Hide Avatars": "Ẩn ảnh đại diện",
+  "Show Avatars": "Hiện ảnh đại diện",
+  "Show Commit Graph": "Hiện đồ thị commit",
   "View Log": "Xem nhật ký",
   "View Merge Request": "Xem merge request",
-  "View Options": "Tùy chọn xem",
   "View Stash": "Xem stash",
   "View commit failed": "Xem commit thất bại",
   "View on {provider}": "Xem trên {provider}",
@@ -230,5 +236,9 @@
   "on {branch}": "trên {branch}",
   "{count} behind": "{count} commit phía sau",
   "{count} ahead": "{count} commit phía trước",
-  "{count} files changed": "{count} tệp thay đổi"
+  "{count} files changed": "{count} tệp thay đổi",
+  "Open Changes with Previous Revision": "Mở thay đổi so với phiên bản trước",
+  "Open Blame Prior to this Change": "Mở blame trước thay đổi này",
+  "Reveal in Git Panel": "Hiện trong bảng Git",
+  "Copy Changes": "Sao chép thay đổi"
 }

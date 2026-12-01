@@ -652,6 +652,16 @@ pub struct GitPanelSettingsContent {
     /// Default: false
     pub tree_view: Option<bool>,
 
+    /// Whether to show the files of each commit with tree or flat view in the Commits section
+    ///
+    /// Default: true
+    pub commits_tree_view: Option<bool>,
+
+    /// Whether to show author avatars next to commits in the Commits section
+    ///
+    /// Default: true
+    pub commits_show_avatars: Option<bool>,
+
     /// Whether to show the addition/deletion change count next to each file in the Git panel.
     ///
     /// Default: true

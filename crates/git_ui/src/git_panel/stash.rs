@@ -82,7 +82,12 @@ impl GitPanel {
         });
     }
 
-    pub(super) fn perform_stash(&mut self, kind: StashKind, message: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn perform_stash(
+        &mut self,
+        kind: StashKind,
+        message: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(active_repository) = self.active_repository.clone() else {
             return;
         };
@@ -183,15 +188,13 @@ impl GitPanel {
                                     let components: Vec<&str> =
                                         file.path.as_unix_str().split('/').collect();
                                     let mut node = &mut root;
-                                    for name in &components[..components.len().saturating_sub(1)]
-                                    {
-                                        node =
-                                            node.dirs.entry(name.to_string()).or_insert_with(|| {
-                                                HistoryTreeNode {
-                                                    first_file: usize::MAX,
-                                                    ..Default::default()
-                                                }
-                                            });
+                                    for name in &components[..components.len().saturating_sub(1)] {
+                                        node = node.dirs.entry(name.to_string()).or_insert_with(
+                                            || HistoryTreeNode {
+                                                first_file: usize::MAX,
+                                                ..Default::default()
+                                            },
+                                        );
                                         node.first_file = node.first_file.min(file_index);
                                     }
                                     node.files.push(file_index);
@@ -486,8 +489,7 @@ impl GitPanel {
             px(0.)
         };
         let (status_letter, status_color) = history_status_style(file.status);
-        let file_icon =
-            self.history_file_icon(file.path.as_unix_str(), file.status, tree_view, cx);
+        let file_icon = self.history_file_icon(file.path.as_unix_str(), file.status, tree_view, cx);
         let path = file.path.clone();
         let hover_bg = cx.theme().colors().ghost_element_hover;
 
@@ -583,5 +585,4 @@ impl GitPanel {
         })
         .detach_and_prompt_err(&error_title, window, cx, |e, _, _| Some(e.to_string()));
     }
-
 }

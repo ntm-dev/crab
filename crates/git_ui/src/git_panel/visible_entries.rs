@@ -715,7 +715,12 @@ impl GitPanel {
             .any(|entry| entry.status.is_conflicted() && entry.staging.has_unstaged())
     }
 
-    pub(super) fn show_error_toast(&self, action: impl Into<SharedString>, e: anyhow::Error, cx: &mut App) {
+    pub(super) fn show_error_toast(
+        &self,
+        action: impl Into<SharedString>,
+        e: anyhow::Error,
+        cx: &mut App,
+    ) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -944,5 +949,4 @@ impl GitPanel {
     pub(super) fn item_width_estimate(path: usize, file_name: usize, depth: usize) -> usize {
         path + file_name + depth * 2
     }
-
 }

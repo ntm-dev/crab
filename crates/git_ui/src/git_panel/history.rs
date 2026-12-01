@@ -1,7 +1,11 @@
 use super::*;
 
 impl GitPanel {
-    pub(super) fn render_history_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_history_tab(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         v_flex().flex_1().size_full().overflow_hidden().map(|this| {
             let has_repo = self.active_repository.is_some();
             match &self.commit_history {
@@ -317,6 +321,34 @@ impl GitPanel {
         self.open_history_file_with(commit, file, behavior, window, cx);
     }
 
+    pub(super) fn open_history_working_file(
+        &self,
+        commit: usize,
+        file: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.history_commit_file(commit, file) else {
+            return;
+        };
+        let Some(repository) = self.active_repository.clone() else {
+            return;
+        };
+        let Some(project_path) = repository
+            .read(cx)
+            .repo_path_to_project_path(&file.path, cx)
+        else {
+            return;
+        };
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_path_preview(project_path, None, false, false, true, window, cx)
+                    .detach_and_log_err(cx);
+            })
+            .ok();
+    }
+
     pub(super) fn open_history_file_with(
         &self,
         commit: usize,
@@ -428,9 +460,7 @@ impl GitPanel {
             HistoryRowKey::Commit(_) => return None,
             HistoryRowKey::File(sha, _)
             | HistoryRowKey::FilesStatus(sha)
-            | HistoryRowKey::Dir(sha, _, _) => {
-                HistoryRowKey::Commit(sha)
-            }
+            | HistoryRowKey::Dir(sha, _, _) => HistoryRowKey::Commit(sha),
         };
         self.history_rows
             .iter()
@@ -439,7 +469,7 @@ impl GitPanel {
     }
 
     pub(super) fn rebuild_history_rows(&mut self, anchor: HistoryAnchor, cx: &mut Context<Self>) {
-        let tree_view = GitPanelSettings::get_global(cx).tree_view;
+        let tree_view = GitPanelSettings::get_global(cx).commits_tree_view;
         let entries = self.commit_history_entries();
         let mut rows = Vec::with_capacity(entries.len());
         for (commit, entry) in entries.iter().enumerate() {
@@ -525,7 +555,27 @@ impl GitPanel {
             .or(self.focused_history_entry)
             .unwrap_or(0);
         self.focused_history_entry = (count > 0).then(|| focused.min(count - 1));
+        self.apply_pending_history_reveal(cx);
         cx.notify();
+    }
+
+    pub fn reveal_commit(&mut self, sha: Oid, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_active_tab(GitPanelTab::History, window, cx);
+        self.pending_history_reveal = Some(sha);
+        self.apply_pending_history_reveal(cx);
+        if self.pending_history_reveal.is_some() {
+            self.load_commit_history(cx);
+        }
+    }
+
+    fn apply_pending_history_reveal(&mut self, cx: &mut Context<Self>) {
+        let Some(sha) = self.pending_history_reveal else {
+            return;
+        };
+        if let Some((index, _)) = self.history_row_index(HistoryRowKey::Commit(sha)) {
+            self.pending_history_reveal = None;
+            self.focus_history_row(index, cx);
+        }
     }
 
     pub(super) fn copy_history_path(&self, relative_path: &str, absolute: bool, cx: &mut App) {
@@ -579,8 +629,16 @@ impl GitPanel {
                         })
                     }
                 })
+                .item(ContextMenuEntry::new(t!("View File")).handler({
+                    let panel = panel.clone();
+                    move |window, cx| {
+                        panel.update(cx, |this, cx| {
+                            this.open_history_working_file(commit, file, window, cx)
+                        })
+                    }
+                }))
                 .item(
-                    ContextMenuEntry::new(t!("View File"))
+                    ContextMenuEntry::new(t!("View File at Revision"))
                         .disabled(is_deleted)
                         .handler({
                             let panel = panel.clone();
@@ -714,7 +772,12 @@ impl GitPanel {
         self.set_active_tab(GitPanelTab::History, window, cx);
     }
 
-    pub(super) fn set_active_tab(&mut self, tab: GitPanelTab, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_active_tab(
+        &mut self,
+        tab: GitPanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_tab == tab {
             return;
         }
@@ -799,9 +862,16 @@ impl GitPanel {
             return;
         }
         self.set_commit_history(commit_history_from_response(entries, is_loading, error), cx);
+        if !is_loading {
+            self.pending_history_reveal = None;
+        }
     }
 
-    pub(super) fn set_commit_history(&mut self, commit_history: CommitHistory, cx: &mut Context<Self>) {
+    pub(super) fn set_commit_history(
+        &mut self,
+        commit_history: CommitHistory,
+        cx: &mut Context<Self>,
+    ) {
         if self.commit_history == commit_history {
             return;
         }
@@ -1009,12 +1079,17 @@ impl GitPanel {
                 .size(IconSize::XSmall)
                 .color(Color::Muted),
             )
-            .child(
-                div()
-                    .id(("commit-history-avatar", row_index))
-                    .flex_none()
-                    .child(avatar)
-                    .tooltip(Tooltip::text(avatar_tooltip)),
+            .when(
+                GitPanelSettings::get_global(cx).commits_show_avatars,
+                |this| {
+                    this.child(
+                        div()
+                            .id(("commit-history-avatar", row_index))
+                            .flex_none()
+                            .child(avatar)
+                            .tooltip(Tooltip::text(avatar_tooltip)),
+                    )
+                },
             )
             .child(
                 h_flex()
@@ -1048,12 +1123,17 @@ impl GitPanel {
                     })
                     .when(!author_name.is_empty(), |this| {
                         this.child(
-                            div().min_w_0().max_w(rems(7.)).relative().top(px(0.75)).child(
-                                Label::new(author_name.clone())
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted)
-                                    .truncate(),
-                            ),
+                            div()
+                                .min_w_0()
+                                .max_w(rems(7.))
+                                .relative()
+                                .top(px(0.75))
+                                .child(
+                                    Label::new(author_name.clone())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
                         )
                     }),
             )
@@ -1088,9 +1168,7 @@ impl GitPanel {
                             .icon_size(IconSize::XSmall)
                             .tooltip(Tooltip::text(t!("Copy Commit SHA")))
                             .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_sha.clone(),
-                                ));
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_sha.clone()));
                                 cx.stop_propagation();
                             }),
                     ),
@@ -1173,14 +1251,13 @@ impl GitPanel {
             return Empty.into_any_element();
         };
         let (status_letter, status_color) = history_status_style(file.status);
-        let tree_view = GitPanelSettings::get_global(cx).tree_view;
+        let tree_view = GitPanelSettings::get_global(cx).commits_tree_view;
         let (indent, directory) = if tree_view {
             (px(depth as f32 * TREE_INDENT), SharedString::default())
         } else {
-            (px(0.), directory)
+            (px(TREE_INDENT), directory)
         };
-        let file_icon =
-            self.history_file_icon(file.path.as_unix_str(), file.status, tree_view, cx);
+        let file_icon = self.history_file_icon(file.path.as_unix_str(), file.status, tree_view, cx);
         let row_group: SharedString = format!("history_file_row_{}", row_index).into();
         let can_open_file = file.status != StatusCode::Deleted;
         let open_path = file.path.clone();
@@ -1237,10 +1314,14 @@ impl GitPanel {
                     .group_hover(row_group, |style| style.visible())
                     .when(can_open_file, |this| {
                         this.child(
-                            IconButton::new(("commit-history-file-open", row_index), IconName::File)
-                                .icon_size(IconSize::Small)
-                                .tooltip(Tooltip::text(t!("Open File")))
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            IconButton::new(
+                                ("commit-history-file-open", row_index),
+                                IconName::File,
+                            )
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text(t!("Open File")))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     let Some(repository) = this.active_repository.clone() else {
                                         return;
                                     };
@@ -1266,7 +1347,8 @@ impl GitPanel {
                                         })
                                         .ok();
                                     cx.stop_propagation();
-                                })),
+                                },
+                            )),
                         )
                     })
                     .child(
@@ -1325,7 +1407,12 @@ impl GitPanel {
             .into_any_element()
     }
 
-    pub(super) fn history_folder_indicators(&self, path: &str, collapsed: bool, cx: &App) -> AnyElement {
+    pub(super) fn history_folder_indicators(
+        &self,
+        path: &str,
+        collapsed: bool,
+        cx: &App,
+    ) -> AnyElement {
         let folder_indicator = GitPanelSettings::get_global(cx).folder_indicator;
         let expanded = !collapsed;
         let indicators = FileIcons::get_folder_indicators(
@@ -1499,5 +1586,4 @@ impl GitPanel {
             )
             .into_any_element()
     }
-
 }

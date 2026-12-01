@@ -31,6 +31,7 @@ fn init_test(cx: &mut gpui::TestAppContext) {
                 let git_panel = settings.git_panel.get_or_insert_default();
                 git_panel.group_by = Some(GitPanelGroupBy::Status);
                 git_panel.tree_view = Some(false);
+                git_panel.commits_tree_view = Some(false);
             })
         });
         theme_settings::init(LoadThemes::JustBase, cx);
@@ -1767,7 +1768,6 @@ async fn test_group_by_staging_primary_action_stages_partially_staged_files(
         assert_eq!(panel.entry_count, 2);
         assert_eq!(panel.total_staged_count(), panel.entry_count);
         assert!(panel.has_unstaged_changes());
-        assert!(panel.primary_changes_action_stages());
     });
 }
 

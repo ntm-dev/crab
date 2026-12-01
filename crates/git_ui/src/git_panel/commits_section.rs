@@ -51,6 +51,12 @@ impl GitPanel {
                     .single_line()
                     .truncate()
             }))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .self_center()
+                    .child(self.render_commits_actions_menu()),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.commits_collapsed = !this.commits_collapsed;
                 cx.notify();
@@ -136,7 +142,11 @@ impl GitPanel {
                 .replace("{incoming}", &incoming)
                 .replace("{current}", &current)
                 .into();
-                let row_color = if resolved { Color::Warning } else { Color::Error };
+                let row_color = if resolved {
+                    Color::Warning
+                } else {
+                    Color::Error
+                };
                 let count_text: SharedString = if resolved {
                     SharedString::default()
                 } else if conflict_count == 1 {
@@ -155,7 +165,9 @@ impl GitPanel {
                         .to_string()
                         .into()
                 } else if conflict_count == 1 {
-                    t!("Resolve 1 conflict before continuing").to_string().into()
+                    t!("Resolve 1 conflict before continuing")
+                        .to_string()
+                        .into()
                 } else {
                     t!("Resolve {count} conflicts before continuing")
                         .replace("{count}", &conflict_count.to_string())
@@ -176,12 +188,7 @@ impl GitPanel {
                                 .size(IconSize::Small)
                                 .color(row_color),
                         )
-                        .child(
-                            Label::new(text)
-                                .color(row_color)
-                                .single_line()
-                                .truncate(),
-                        )
+                        .child(Label::new(text).color(row_color).single_line().truncate())
                         .when(!resolved, |this| {
                             this.child(
                                 Label::new(count_text)
@@ -213,8 +220,8 @@ impl GitPanel {
                                         .on_click({
                                             let repo = repo.clone();
                                             move |_, _, cx| {
-                                                let receiver =
-                                                    repo.update(cx, |repo, cx| repo.merge_abort(cx));
+                                                let receiver = repo
+                                                    .update(cx, |repo, cx| repo.merge_abort(cx));
                                                 cx.spawn(async move |_| {
                                                     if let Ok(Err(error)) = receiver.await {
                                                         log::error!("{error:#}");
@@ -265,8 +272,8 @@ impl GitPanel {
                     continue;
                 };
                 for commit in file_commits.current.iter().chain(&file_commits.incoming) {
-                    let email = (!commit.author_email.is_empty())
-                        .then(|| commit.author_email.clone());
+                    let email =
+                        (!commit.author_email.is_empty()).then(|| commit.author_email.clone());
                     let avatar = CommitAvatar::new(&commit.sha, email, merge_remote.as_ref())
                         .size(px(14.))
                         .render(window, cx);
@@ -317,159 +324,160 @@ impl GitPanel {
             let now = OffsetDateTime::now_utc();
             let local_offset =
                 time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-            let commit_rows = |kind: &'static str,
-                               path: &RepoPath,
-                               commits: &[git::repository::MergeCommit]| {
-                commits
-                    .iter()
-                    .map(|commit| {
-                        let path = path.clone();
-                        let when = OffsetDateTime::from_unix_timestamp(commit.timestamp)
-                            .map(|time| {
-                                time_format::format_localized_timestamp(
-                                    time,
-                                    now,
-                                    local_offset,
-                                    time_format::TimestampFormat::Relative,
-                                )
-                            })
-                            .unwrap_or_default();
-                        let meta: SharedString = format!("{}, {}", commit.author, when).into();
-                        let sha = commit.sha.to_string();
-                        let status = commit.status.clone();
-                        let repo = repo.downgrade();
-                        let workspace = self.workspace.clone();
-                        let group: SharedString = format!("merge-{kind}-{sha}").into();
-                        let open_path = path.clone();
-                        let compare_path = path.clone();
-                        let compare_sha = sha.clone();
-                        let compare_repo = repo.clone();
-                        let compare_workspace = workspace.clone();
-                        tree_row(group.clone(), 4)
-                            .group(group.clone())
-                            .child(
-                                merge_avatars
-                                    .borrow_mut()
-                                    .remove(&(path.clone(), commit.sha.clone()))
-                                    .unwrap_or_else(|| {
-                                        Icon::new(IconName::Person)
-                                            .size(IconSize::Small)
-                                            .color(Color::Muted)
-                                            .into_any_element()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_ui(cx)
-                                    .group_hover(group.clone(), move |style| {
-                                        style.text_color(accent)
-                                    })
-                                    .child(commit.subject.clone()),
-                            )
-                            .child(
-                                Label::new(meta)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .single_line()
-                                    .truncate(),
-                            )
-                            .child(
-                                h_flex()
-                                    .ml_auto()
-                                    .gap_0p5()
-                                    .child(
-                                        h_flex()
-                                            .invisible()
-                                            .group_hover(group.clone(), |style| style.visible())
-                                            .child(
-                                                IconButton::new(
-                                                    SharedString::from(format!(
-                                                        "{group}-open"
-                                                    )),
-                                                    IconName::File,
-                                                )
-                                                .icon_size(IconSize::Small)
-                                                .tooltip(Tooltip::text(t!("Open File")))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    let Some(repository) =
-                                                        this.active_repository.clone()
-                                                    else {
-                                                        return;
-                                                    };
-                                                    let Some(project_path) = repository
-                                                        .read(cx)
-                                                        .repo_path_to_project_path(&open_path, cx)
-                                                    else {
-                                                        return;
-                                                    };
-                                                    this.workspace
-                                                        .update(cx, |workspace, cx| {
-                                                            workspace
-                                                                .open_path_preview(
-                                                                    project_path,
-                                                                    None,
-                                                                    false,
-                                                                    false,
-                                                                    true,
-                                                                    window,
-                                                                    cx,
-                                                                )
-                                                                .detach_and_log_err(cx);
-                                                        })
-                                                        .ok();
-                                                })),
-                                            )
-                                            .child(
-                                                IconButton::new(
-                                                    SharedString::from(format!(
-                                                        "{group}-compare"
-                                                    )),
-                                                    IconName::Diff,
-                                                )
-                                                .icon_size(IconSize::Small)
-                                                .tooltip(Tooltip::text(t!("Open Changes")))
-                                                .on_click({
-                                                    let sha = compare_sha.clone();
-                                                    let repo = compare_repo.clone();
-                                                    let workspace = compare_workspace.clone();
-                                                    let path = compare_path.clone();
-                                                    move |_, window, cx| {
-                                                        CommitView::open_at_file(
-                                                            sha.clone(),
-                                                            repo.clone(),
-                                                            workspace.clone(),
-                                                            path.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
-                                                }),
-                                            ),
+            let commit_rows =
+                |kind: &'static str, path: &RepoPath, commits: &[git::repository::MergeCommit]| {
+                    commits
+                        .iter()
+                        .map(|commit| {
+                            let path = path.clone();
+                            let when = OffsetDateTime::from_unix_timestamp(commit.timestamp)
+                                .map(|time| {
+                                    time_format::format_localized_timestamp(
+                                        time,
+                                        now,
+                                        local_offset,
+                                        time_format::TimestampFormat::Relative,
                                     )
-                                    .child(
-                                        Label::new(status)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Modified),
-                                    ),
-                            )
-                            .on_click({
-                                let path = path.clone();
-                                move |_, window, cx| {
-                                    CommitView::open_at_file(
-                                        sha.clone(),
-                                        repo.clone(),
-                                        workspace.clone(),
-                                        path.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })
-                            .into_any_element()
-                    })
-                    .collect::<Vec<_>>()
-            };
+                                })
+                                .unwrap_or_default();
+                            let meta: SharedString = format!("{}, {}", commit.author, when).into();
+                            let sha = commit.sha.to_string();
+                            let status = commit.status.clone();
+                            let repo = repo.downgrade();
+                            let workspace = self.workspace.clone();
+                            let group: SharedString = format!("merge-{kind}-{sha}").into();
+                            let open_path = path.clone();
+                            let compare_path = path.clone();
+                            let compare_sha = sha.clone();
+                            let compare_repo = repo.clone();
+                            let compare_workspace = workspace.clone();
+                            tree_row(group.clone(), 4)
+                                .group(group.clone())
+                                .child(
+                                    merge_avatars
+                                        .borrow_mut()
+                                        .remove(&(path.clone(), commit.sha.clone()))
+                                        .unwrap_or_else(|| {
+                                            Icon::new(IconName::Person)
+                                                .size(IconSize::Small)
+                                                .color(Color::Muted)
+                                                .into_any_element()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_ui(cx)
+                                        .group_hover(group.clone(), move |style| {
+                                            style.text_color(accent)
+                                        })
+                                        .child(commit.subject.clone()),
+                                )
+                                .child(
+                                    Label::new(meta)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .single_line()
+                                        .truncate(),
+                                )
+                                .child(
+                                    h_flex()
+                                        .ml_auto()
+                                        .gap_0p5()
+                                        .child(
+                                            h_flex()
+                                                .invisible()
+                                                .group_hover(group.clone(), |style| style.visible())
+                                                .child(
+                                                    IconButton::new(
+                                                        SharedString::from(format!("{group}-open")),
+                                                        IconName::File,
+                                                    )
+                                                    .icon_size(IconSize::Small)
+                                                    .tooltip(Tooltip::text(t!("Open File")))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let Some(repository) =
+                                                                this.active_repository.clone()
+                                                            else {
+                                                                return;
+                                                            };
+                                                            let Some(project_path) = repository
+                                                                .read(cx)
+                                                                .repo_path_to_project_path(
+                                                                    &open_path, cx,
+                                                                )
+                                                            else {
+                                                                return;
+                                                            };
+                                                            this.workspace
+                                                                .update(cx, |workspace, cx| {
+                                                                    workspace
+                                                                        .open_path_preview(
+                                                                            project_path,
+                                                                            None,
+                                                                            false,
+                                                                            false,
+                                                                            true,
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                        .detach_and_log_err(cx);
+                                                                })
+                                                                .ok();
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    IconButton::new(
+                                                        SharedString::from(format!(
+                                                            "{group}-compare"
+                                                        )),
+                                                        IconName::Diff,
+                                                    )
+                                                    .icon_size(IconSize::Small)
+                                                    .tooltip(Tooltip::text(t!("Open Changes")))
+                                                    .on_click({
+                                                        let sha = compare_sha.clone();
+                                                        let repo = compare_repo.clone();
+                                                        let workspace = compare_workspace.clone();
+                                                        let path = compare_path.clone();
+                                                        move |_, window, cx| {
+                                                            CommitView::open_at_file(
+                                                                sha.clone(),
+                                                                repo.clone(),
+                                                                workspace.clone(),
+                                                                path.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            Label::new(status)
+                                                .size(LabelSize::Small)
+                                                .color(Color::Modified),
+                                        ),
+                                )
+                                .on_click({
+                                    let path = path.clone();
+                                    move |_, window, cx| {
+                                        CommitView::open_at_file(
+                                            sha.clone(),
+                                            repo.clone(),
+                                            workspace.clone(),
+                                            path.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })
+                                .into_any_element()
+                        })
+                        .collect::<Vec<_>>()
+                };
 
             let conflicts_header = tree_row("merge-conflicts-header".into(), 1)
                 .child(chevron(self.merge_conflicts_expanded))
@@ -478,19 +486,19 @@ impl GitPanel {
                     this.merge_conflicts_expanded = !this.merge_conflicts_expanded;
                     cx.notify();
                 }));
-            let conflict_file_rows = self
-                .merge_conflicts_expanded
-                .then(|| {
-                    conflict_entries
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(ix, entry)| {
-                            let file_commits = self
-                                .merge_commits
-                                .get(&entry.repo_path)
-                                .cloned()
-                                .unwrap_or_default();
-                            let section_header = |kind: &'static str,
+            let conflict_file_rows =
+                self.merge_conflicts_expanded
+                    .then(|| {
+                        conflict_entries
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(ix, entry)| {
+                                let file_commits = self
+                                    .merge_commits
+                                    .get(&entry.repo_path)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let section_header = |kind: &'static str,
                                                   label: SharedString,
                                                   name: SharedString,
                                                   expanded: bool,
@@ -520,126 +528,124 @@ impl GitPanel {
                                     }))
                                     .into_any_element()
                             };
-                            let mut rows: Vec<AnyElement> = Vec::new();
-                            let group: SharedString = format!("merge-file-{ix}").into();
-                            let name: SharedString = entry.display_name(path_style).into();
-                            let parent: Option<SharedString> =
-                                entry.parent_dir(path_style).map(Into::into);
-                            let open_entry = entry.clone();
-                            let diff_entry = entry.clone();
-                            let file_row = tree_row(group.clone(), 2)
-                                .group(group.clone())
-                                .child(chevron(true))
-                                .child(
-                                    Icon::new(IconName::File)
-                                        .size(IconSize::Small)
-                                        .color(Color::Error),
-                                )
-                                .child(Label::new(name).color(Color::Error).single_line())
-                                .children(parent.map(|parent| {
-                                    Label::new(parent)
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .single_line()
-                                        .truncate()
-                                }))
-                                .child(
-                                    h_flex()
-                                        .ml_auto()
-                                        .gap_0p5()
-                                        .invisible()
-                                        .group_hover(group.clone(), |style| style.visible())
-                                        .child(
-                                            IconButton::new(
-                                                SharedString::from(format!("merge-open-{ix}")),
-                                                IconName::File,
+                                let mut rows: Vec<AnyElement> = Vec::new();
+                                let group: SharedString = format!("merge-file-{ix}").into();
+                                let name: SharedString = entry.display_name(path_style).into();
+                                let parent: Option<SharedString> =
+                                    entry.parent_dir(path_style).map(Into::into);
+                                let open_entry = entry.clone();
+                                let diff_entry = entry.clone();
+                                let file_row = tree_row(group.clone(), 2)
+                                    .group(group.clone())
+                                    .child(chevron(true))
+                                    .child(
+                                        Icon::new(IconName::File)
+                                            .size(IconSize::Small)
+                                            .color(Color::Error),
+                                    )
+                                    .child(Label::new(name).color(Color::Error).single_line())
+                                    .children(parent.map(|parent| {
+                                        Label::new(parent)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted)
+                                            .single_line()
+                                            .truncate()
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .ml_auto()
+                                            .gap_0p5()
+                                            .invisible()
+                                            .group_hover(group.clone(), |style| style.visible())
+                                            .child(
+                                                IconButton::new(
+                                                    SharedString::from(format!("merge-open-{ix}")),
+                                                    IconName::File,
+                                                )
+                                                .icon_size(IconSize::Small)
+                                                .tooltip(Tooltip::text(t!("Open File")))
+                                                .on_click(cx.listener({
+                                                    let entry = open_entry.clone();
+                                                    move |this, _, window, cx| {
+                                                        this.open_files_for_entries(
+                                                            std::slice::from_ref(&entry),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                })),
                                             )
-                                            .icon_size(IconSize::Small)
-                                            .tooltip(Tooltip::text(t!("Open File")))
-                                            .on_click(cx.listener({
-                                                let entry = open_entry.clone();
-                                                move |this, _, window, cx| {
-                                                    this.open_files_for_entries(
-                                                        std::slice::from_ref(&entry),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
-                                        )
-                                        .child(
-                                            IconButton::new(
-                                                SharedString::from(format!("merge-diff-{ix}")),
-                                                IconName::Diff,
-                                            )
-                                            .icon_size(IconSize::Small)
-                                            .tooltip(Tooltip::text(t!("Open Changes")))
-                                            .on_click(cx.listener({
-                                                let entry = diff_entry.clone();
-                                                move |this, _, window, cx| {
-                                                    this.workspace
-                                                        .update(cx, |workspace, cx| {
-                                                            ProjectDiff::deploy_at(
-                                                                workspace,
-                                                                Some(entry.clone()),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        })
-                                                        .ok();
-                                                }
-                                            })),
-                                        ),
-                                )
-                                .child(
-                                    Label::new("!")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Error),
-                                )
-                                .on_click(cx.listener({
-                                    let entry = open_entry.clone();
-                                    move |this, _, window, cx| {
-                                        this.open_files_for_entries(
-                                            std::slice::from_ref(&entry),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }));
-                            rows.push(file_row.into_any_element());
-                            rows.push(section_header(
-                                "current",
-                                t!("Current changes").to_string().into(),
-                                branch_name.clone().unwrap_or_default(),
-                                self.merge_current_expanded,
-                                |this| &mut this.merge_current_expanded,
-                            ));
-                            if self.merge_current_expanded {
-                                rows.extend(commit_rows(
+                                            .child(
+                                                IconButton::new(
+                                                    SharedString::from(format!("merge-diff-{ix}")),
+                                                    IconName::Diff,
+                                                )
+                                                .icon_size(IconSize::Small)
+                                                .tooltip(Tooltip::text(t!("Open Changes")))
+                                                .on_click(cx.listener({
+                                                    let entry = diff_entry.clone();
+                                                    move |this, _, window, cx| {
+                                                        this.workspace
+                                                            .update(cx, |workspace, cx| {
+                                                                ProjectDiff::deploy_at(
+                                                                    workspace,
+                                                                    Some(entry.clone()),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            })
+                                                            .ok();
+                                                    }
+                                                })),
+                                            ),
+                                    )
+                                    .child(
+                                        Label::new("!").size(LabelSize::Small).color(Color::Error),
+                                    )
+                                    .on_click(cx.listener({
+                                        let entry = open_entry.clone();
+                                        move |this, _, window, cx| {
+                                            this.open_files_for_entries(
+                                                std::slice::from_ref(&entry),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }));
+                                rows.push(file_row.into_any_element());
+                                rows.push(section_header(
                                     "current",
-                                    &entry.repo_path,
-                                    &file_commits.current,
+                                    t!("Current changes").to_string().into(),
+                                    branch_name.clone().unwrap_or_default(),
+                                    self.merge_current_expanded,
+                                    |this| &mut this.merge_current_expanded,
                                 ));
-                            }
-                            rows.push(section_header(
-                                "incoming",
-                                t!("Incoming changes").to_string().into(),
-                                incoming.clone(),
-                                self.merge_incoming_expanded,
-                                |this| &mut this.merge_incoming_expanded,
-                            ));
-                            if self.merge_incoming_expanded {
-                                rows.extend(commit_rows(
+                                if self.merge_current_expanded {
+                                    rows.extend(commit_rows(
+                                        "current",
+                                        &entry.repo_path,
+                                        &file_commits.current,
+                                    ));
+                                }
+                                rows.push(section_header(
                                     "incoming",
-                                    &entry.repo_path,
-                                    &file_commits.incoming,
+                                    t!("Incoming changes").to_string().into(),
+                                    incoming.clone(),
+                                    self.merge_incoming_expanded,
+                                    |this| &mut this.merge_incoming_expanded,
                                 ));
-                            }
-                            rows
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+                                if self.merge_incoming_expanded {
+                                    rows.extend(commit_rows(
+                                        "incoming",
+                                        &entry.repo_path,
+                                        &file_commits.incoming,
+                                    ));
+                                }
+                                rows
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
 
             v_flex()
                 .w_full()
@@ -672,14 +678,12 @@ impl GitPanel {
                         (
                             "compare-behind",
                             IconName::ArrowDown,
-                            t!("{count} behind")
-                                .replace("{count}", &compare.behind.to_string()),
+                            t!("{count} behind").replace("{count}", &compare.behind.to_string()),
                         ),
                         (
                             "compare-ahead",
                             IconName::ArrowUp,
-                            t!("{count} ahead")
-                                .replace("{count}", &compare.ahead.to_string()),
+                            t!("{count} ahead").replace("{count}", &compare.ahead.to_string()),
                         ),
                         (
                             "compare-files",
@@ -700,7 +704,11 @@ impl GitPanel {
                             .cursor_pointer()
                             .hover(|style| style.bg(hover_bg))
                             .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-                            .child(Label::new(SharedString::from(text)).single_line().truncate())
+                            .child(
+                                Label::new(SharedString::from(text))
+                                    .single_line()
+                                    .truncate(),
+                            )
                             .on_click(open_compare)
                             .into_any_element()
                     })
@@ -880,5 +888,4 @@ impl GitPanel {
             .ok();
         });
     }
-
 }
