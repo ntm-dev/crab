@@ -75,6 +75,14 @@
     "name": "Bật/tắt bảng Git",
     "description": "Mở hoặc đóng bảng Git."
   },
+  "git_panel::ToggleCommitsAvatars": {
+    "name": "Bật/tắt ảnh đại diện commit",
+    "description": "Hiện hoặc ẩn ảnh đại diện tác giả bên cạnh các commit."
+  },
+  "git_panel::ToggleCommitsTreeView": {
+    "name": "Bật/tắt dạng cây cho tệp commit",
+    "description": "Chuyển cách hiển thị tệp của commit giữa dạng cây và dạng phẳng."
+  },
   "git_panel::ToggleFillCoAuthors": {
     "name": "Bật/tắt tự điền đồng tác giả",
     "description": "Bật hoặc tắt tự động gợi ý đồng tác giả."
