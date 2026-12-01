@@ -393,6 +393,13 @@ impl Render for TitleBar {
                             .child(self.render_layout_controls(window, cx)),
                     )
                 })
+                .when(self.auxiliary, |this| {
+                    this.child(
+                        h_flex()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.render_always_on_top_control(window)),
+                    )
+                })
                 .into_any_element(),
         );
 

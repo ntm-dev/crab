@@ -33,7 +33,7 @@ use git_ui::unstaged_diff::UnstagedDiffToolbar;
 use git_ui_core::file_diff_view::FileDiffStyleToolbar;
 use gpui::{
     Action, App, AppContext as _, ClipboardItem, Context, DismissEvent, Element, Entity,
-    FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement, PathPromptOptions,
+    FocusHandle, Focusable, Global, Image, ImageFormat, KeyBinding, ParentElement, PathPromptOptions,
     PromptButton, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions,
     UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
     actions, image_cache, img, point, px, retain_all,
@@ -74,6 +74,7 @@ use settings::{
 use workspace::workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError};
 
 use std::{
+    any::TypeId,
     borrow::Cow,
     path::{Path, PathBuf},
     sync::Arc,
@@ -132,8 +133,30 @@ actions!(
         ToggleFullScreen,
         /// Zooms the window.
         Zoom,
+        /// Toggles whether the focused window stays above other windows.
+        AlwaysOnTop,
     ]
 );
+
+#[derive(Default)]
+struct WindowMenuAlwaysOnTop(bool);
+
+impl Global for WindowMenuAlwaysOnTop {}
+
+fn refresh_always_on_top_menu(cx: &mut App) {
+    let always_on_top = cx
+        .active_window()
+        .and_then(|window| {
+            window
+                .update(cx, |_, window, _| window.is_window_always_on_top())
+                .ok()
+        })
+        .unwrap_or(false);
+    if cx.default_global::<WindowMenuAlwaysOnTop>().0 != always_on_top {
+        cx.set_global(WindowMenuAlwaysOnTop(always_on_top));
+        refresh_app_menus(cx);
+    }
+}
 
 actions!(
     dev,
@@ -385,6 +408,13 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
 }
 
 pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
+    command_palette_hooks::CommandPaletteFilter::update_global(cx, |filter, _| {
+        filter.hide_action_types(&[
+            TypeId::of::<AlwaysOnTop>(),
+            TypeId::of::<workspace::EnableWindowAlwaysOnTop>(),
+            TypeId::of::<workspace::DisableWindowAlwaysOnTop>(),
+        ]);
+    });
     let mut _on_close_subscription = bind_on_window_closed(cx);
     cx.observe_global::<SettingsStore>(move |cx| {
         // A 1.92 regression causes unused-assignment to trigger on this variable.
@@ -462,10 +492,20 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
                     title,
                     language,
                 } => open_bundled_file(workspace, text.clone(), title, language, window, cx),
+                workspace::Event::WindowAlwaysOnTopChanged if cfg!(target_os = "macos") => {
+                    cx.defer(refresh_always_on_top_menu);
+                }
                 _ => {}
             }
         })
         .detach();
+
+        if cfg!(target_os = "macos") {
+            cx.observe_window_activation(window, |_, _, cx| {
+                cx.defer(refresh_always_on_top_menu);
+            })
+            .detach();
+        }
 
         #[cfg(not(any(test, target_os = "macos")))]
         initialize_file_watcher(window, cx);
@@ -772,6 +812,9 @@ fn register_actions(
         })
         .register_action(|_, _: &Zoom, window, _| {
             window.zoom_window();
+        })
+        .register_action(|workspace, _: &AlwaysOnTop, window, cx| {
+            workspace.toggle_window_always_on_top(window, cx);
         })
         .register_action(|_, _: &ToggleFullScreen, window, cx| {
             let use_simple_fullscreen = PlatformStyle::platform() == PlatformStyle::Mac

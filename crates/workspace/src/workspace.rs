@@ -475,6 +475,12 @@ actions!(
         ToggleRightDock,
         /// Toggles zoom on the active pane.
         ToggleZoom,
+        /// Toggles whether the auxiliary window stays above other windows.
+        ToggleWindowAlwaysOnTop,
+        /// Keeps the auxiliary window above other windows.
+        EnableWindowAlwaysOnTop,
+        /// Stops keeping the auxiliary window above other windows.
+        DisableWindowAlwaysOnTop,
         /// Toggles maximizing the active editor pane within the center area,
         /// hiding other split panes but leaving docks/panels unaffected.
         ToggleEditorZoom,
@@ -1405,6 +1411,7 @@ pub enum Event {
     Activate,
     PanelAdded(AnyView),
     WorktreeCreationChanged,
+    WindowAlwaysOnTopChanged,
 }
 
 /// Controls which types of items should be made visible in the project panel
@@ -2142,10 +2149,20 @@ impl Workspace {
                         .as_ref()
                         .map(|w| w.centered_layout)
                         .unwrap_or(false);
+                    let always_on_top = window_bounds_override.is_none()
+                        && serialized_workspace.is_some()
+                        && db
+                            .always_on_top(workspace_id)
+                            .log_err()
+                            .flatten()
+                            .unwrap_or(false);
                     let window = cx.open_window(options, {
                         let app_state = app_state.clone();
                         let project_handle = project_handle.clone();
                         move |window, cx| {
+                            if always_on_top {
+                                window.set_window_always_on_top(true);
+                            }
                             let workspace = cx.new(|cx| {
                                 let mut workspace = Workspace::new(
                                     Some(workspace_id),
@@ -6304,6 +6321,33 @@ impl Workspace {
 
     pub fn session_id(&self) -> Option<String> {
         self.session_id.clone()
+    }
+
+    pub fn set_window_always_on_top(
+        &mut self,
+        always_on_top: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.set_window_always_on_top(always_on_top);
+        if !self.is_auxiliary()
+            && let Some(database_id) = self.database_id
+        {
+            let db = WorkspaceDb::global(cx);
+            cx.background_spawn(async move {
+                db.set_always_on_top(database_id, always_on_top)
+                    .await
+                    .log_err();
+            })
+            .detach();
+        }
+        cx.emit(Event::WindowAlwaysOnTopChanged);
+        cx.notify();
+    }
+
+    pub fn toggle_window_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let always_on_top = !window.is_window_always_on_top();
+        self.set_window_always_on_top(always_on_top, window, cx);
     }
 
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {

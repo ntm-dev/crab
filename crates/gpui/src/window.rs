@@ -6341,6 +6341,16 @@ impl Window {
         self.platform_window.toggle_fullscreen();
     }
 
+    /// Keep the window above other windows, or return it to the normal level.
+    pub fn set_window_always_on_top(&self, always_on_top: bool) {
+        self.platform_window.set_always_on_top(always_on_top);
+    }
+
+    /// Returns whether the window is kept above other windows.
+    pub fn is_window_always_on_top(&self) -> bool {
+        self.platform_window.is_always_on_top()
+    }
+
     /// Toggle simple (borderless) fullscreen, where the window covers the entire
     /// screen including the menu bar and, on notched displays, the area around the
     /// notch. Unlike [`Window::toggle_fullscreen`], this does not move the window

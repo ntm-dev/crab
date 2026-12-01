@@ -1,12 +1,12 @@
-use gpui::{Anchor, Context, IntoElement, Window};
+use gpui::{Action, Anchor, Context, IntoElement, Window};
 use i18n::t;
 use settings::{ActivityBarPosition, BottomDockLayout, Settings as _, update_settings_file};
 use ui::{
     ContextMenu, IconButton, IconName, IconPosition, IconSize, PopoverMenu, Tooltip, prelude::*,
 };
 use workspace::{
-    ActivityBarSettings, StatusBarSettings, ToggleCenteredLayout, ToggleLeftDock, Workspace,
-    WorkspaceSettings, dock::DockPosition,
+    ActivityBarSettings, DisableWindowAlwaysOnTop, EnableWindowAlwaysOnTop, StatusBarSettings,
+    ToggleCenteredLayout, ToggleLeftDock, Workspace, WorkspaceSettings, dock::DockPosition,
 };
 
 use crate::TitleBar;
@@ -87,7 +87,34 @@ fn restore_defaults(workspace: &gpui::WeakEntity<Workspace>, cx: &mut App) {
     });
 }
 
+fn layout_control_button(id: &'static str, icon: IconName) -> IconButton {
+    IconButton::new(id, icon)
+        .icon_size(IconSize::Custom(rems(16. / 13.)))
+        .width(ui::scaled_px(26.))
+        .height(ui::scaled_px(22.).into())
+}
+
 impl TitleBar {
+    pub(crate) fn render_always_on_top_control(&self, window: &mut Window) -> impl IntoElement {
+        let (icon, label, action): (_, _, Box<dyn Action>) = if window.is_window_always_on_top() {
+            (
+                IconName::Pinned,
+                t!("Turn Off Always on Top"),
+                Box::new(DisableWindowAlwaysOnTop),
+            )
+        } else {
+            (
+                IconName::Pin,
+                t!("Turn On Always on Top"),
+                Box::new(EnableWindowAlwaysOnTop),
+            )
+        };
+        let tooltip_action = action.boxed_clone();
+        layout_control_button("title-bar-always-on-top", icon)
+            .tooltip(move |_, cx| Tooltip::for_action(label.clone(), tooltip_action.as_ref(), cx))
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    }
+
     pub(crate) fn render_layout_controls(
         &self,
         _window: &mut Window,
@@ -105,12 +132,7 @@ impl TitleBar {
             })
             .unwrap_or((false, false));
 
-        let button = |id: &'static str, icon: IconName| {
-            IconButton::new(id, icon)
-                .icon_size(IconSize::Custom(rems(16. / 13.)))
-                .width(ui::scaled_px(26.))
-                .height(ui::scaled_px(22.).into())
-        };
+        let button = layout_control_button;
 
         h_flex()
             .gap_0()

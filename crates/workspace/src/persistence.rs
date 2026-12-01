@@ -1065,6 +1065,9 @@ impl Domain for WorkspaceDb {
         sql!(
             ALTER TABLE workspaces ADD COLUMN native_window_state BLOB;
         ),
+        sql!(
+            ALTER TABLE workspaces ADD COLUMN always_on_top INTEGER;
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -2461,6 +2464,22 @@ impl WorkspaceDb {
     }
 
     query! {
+        pub(crate) async fn set_always_on_top(workspace_id: WorkspaceId, always_on_top: bool) -> Result<()> {
+            UPDATE workspaces
+            SET always_on_top = ?2
+            WHERE workspace_id = ?1
+        }
+    }
+
+    query! {
+        pub(crate) fn always_on_top(workspace_id: WorkspaceId) -> Result<Option<bool>> {
+            SELECT always_on_top
+            FROM workspaces
+            WHERE workspace_id = ?
+        }
+    }
+
+    query! {
         pub(crate) async fn set_centered_layout(workspace_id: WorkspaceId, centered_layout: bool) -> Result<()> {
             UPDATE workspaces
             SET centered_layout = ?2
@@ -3273,6 +3292,43 @@ mod tests {
             db.workspace_for_roots(paths).unwrap().window_bounds,
             Some(window_bounds)
         );
+    }
+
+    #[gpui::test]
+    async fn test_always_on_top_round_trip() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_always_on_top_round_trip").await;
+        let id = db.next_id().await.unwrap();
+        db.save_workspace(SerializedWorkspace {
+            id,
+            paths: PathList::new(&["/tmp/always-on-top"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Local,
+            center_group: Default::default(),
+            window_bounds: None,
+            display: None,
+            docks: Default::default(),
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            centered_layout: false,
+            session_id: None,
+            window_id: None,
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        })
+        .await;
+        assert_eq!(db.always_on_top(id).unwrap(), Some(false));
+        assert_eq!(
+            db.always_on_top(WorkspaceId::from_i64(i64::MAX)).unwrap(),
+            None
+        );
+
+        db.set_always_on_top(id, true).await.unwrap();
+        assert_eq!(db.always_on_top(id).unwrap(), Some(true));
+
+        db.set_always_on_top(id, false).await.unwrap();
+        assert_eq!(db.always_on_top(id).unwrap(), Some(false));
     }
 
     #[gpui::test]

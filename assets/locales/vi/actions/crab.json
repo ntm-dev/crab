@@ -3,6 +3,10 @@
     "description": "Hiển thị thông tin về Crab.",
     "name": "Giới thiệu"
   },
+  "crab::AlwaysOnTop": {
+    "description": "Bật hoặc tắt việc giữ cửa sổ đang được đặt tiêu điểm luôn ở trên các cửa sổ khác.",
+    "name": "Luôn ở trên cùng"
+  },
   "crab::CopySystemSpecsIntoClipboard": {
     "description": "Sao chép thông tin hệ thống vào bộ nhớ tạm để đính kèm khi báo lỗi.",
     "name": "Sao chép thông tin hệ thống vào bộ nhớ tạm"

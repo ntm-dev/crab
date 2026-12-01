@@ -214,6 +214,7 @@ pub enum IconName {
     Pencil,
     Person,
     Pin,
+    Pinned,
     PlayFilled,
     PlayOutlined,
     Plus,

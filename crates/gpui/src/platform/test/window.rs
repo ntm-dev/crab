@@ -46,6 +46,7 @@ pub(crate) struct TestWindowState {
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     is_fullscreen: bool,
+    is_always_on_top: bool,
     appearance: WindowAppearance,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
@@ -111,6 +112,7 @@ impl TestWindow {
             input_handler: None,
             text_input_configurations: Vec::new(),
             is_fullscreen: false,
+            is_always_on_top: false,
             appearance: WindowAppearance::Light,
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
@@ -375,6 +377,14 @@ impl PlatformWindow for TestWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.0.lock().is_fullscreen
+    }
+
+    fn set_always_on_top(&self, always_on_top: bool) {
+        self.0.lock().is_always_on_top = always_on_top;
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        self.0.lock().is_always_on_top
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {

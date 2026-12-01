@@ -323,11 +323,19 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             name: t!("Window"),
             disabled: false,
             window_menu: true,
-            items: vec![
+            items: [
                 MenuItem::action(t!("Minimize"), super::Minimize),
                 MenuItem::action(t!("Zoom"), super::Zoom),
-                MenuItem::separator(),
-            ],
+            ]
+            .into_iter()
+            .chain(cfg!(target_os = "macos").then(|| {
+                MenuItem::action(t!("Always on Top"), super::AlwaysOnTop).checked(
+                    cx.try_global::<super::WindowMenuAlwaysOnTop>()
+                        .is_some_and(|always_on_top| always_on_top.0),
+                )
+            }))
+            .chain([MenuItem::separator()])
+            .collect(),
         },
         Menu {
             name: t!("Help"),

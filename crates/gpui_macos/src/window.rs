@@ -2380,6 +2380,24 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn set_always_on_top(&self, always_on_top: bool) {
+        let window = self.0.lock().native_window;
+        let level = if always_on_top {
+            NSFloatingWindowLevel
+        } else {
+            NSNormalWindowLevel
+        };
+        unsafe {
+            window.setLevel_(level);
+        }
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        let window = self.0.lock().native_window;
+        let level: NSInteger = unsafe { msg_send![window, level] };
+        level >= NSFloatingWindowLevel
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.as_ref().lock().request_frame_callback = Some(callback);
     }

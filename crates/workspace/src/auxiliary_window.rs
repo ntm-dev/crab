@@ -6,7 +6,8 @@ use ui::prelude::*;
 use util::ResultExt;
 
 use crate::{
-    CloseWindow, Event as WorkspaceEvent, ItemHandle, Pane, Workspace, client_side_decorations,
+    CloseWindow, DisableWindowAlwaysOnTop, EnableWindowAlwaysOnTop, Event as WorkspaceEvent,
+    ItemHandle, Pane, ToggleWindowAlwaysOnTop, Workspace, client_side_decorations,
 };
 
 const AUXILIARY_WINDOW_SIZE: (f32, f32) = (1024., 768.);
@@ -84,6 +85,39 @@ impl AuxiliaryWindow {
             None => window.remove_window(),
         }
     }
+
+    fn set_always_on_top(&mut self, always_on_top: bool, window: &mut Window, cx: &mut App) {
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.set_window_always_on_top(always_on_top, window, cx);
+        });
+    }
+
+    fn toggle_always_on_top(
+        &mut self,
+        _: &ToggleWindowAlwaysOnTop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_always_on_top(!window.is_window_always_on_top(), window, cx);
+    }
+
+    fn enable_always_on_top(
+        &mut self,
+        _: &EnableWindowAlwaysOnTop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_always_on_top(true, window, cx);
+    }
+
+    fn disable_always_on_top(
+        &mut self,
+        _: &DisableWindowAlwaysOnTop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_always_on_top(false, window, cx);
+    }
 }
 
 impl Render for AuxiliaryWindow {
@@ -102,6 +136,9 @@ impl Render for AuxiliaryWindow {
                 .font(ui_font)
                 .text_color(text_color)
                 .on_action(cx.listener(Self::close_window))
+                .on_action(cx.listener(Self::toggle_always_on_top))
+                .on_action(cx.listener(Self::enable_always_on_top))
+                .on_action(cx.listener(Self::disable_always_on_top))
                 .child(
                     div()
                         .flex()
@@ -170,8 +207,12 @@ impl Workspace {
         )));
         let project = self.project.clone();
         let app_state = self.app_state.clone();
+        let always_on_top = window.is_window_always_on_top();
         let Some(auxiliary) = cx
             .open_window(options, move |window, cx| {
+                if always_on_top {
+                    window.set_window_always_on_top(true);
+                }
                 let workspace = cx.new(|cx| {
                     let mut workspace = Workspace::new(None, project, app_state, window, cx);
                     workspace.make_auxiliary(main, window, cx);
@@ -467,5 +508,55 @@ mod tests {
         let auxiliary: AnyWindowHandle = auxiliary.into();
         assert!(!cx.windows().contains(&auxiliary));
         assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 1);
+    }
+
+    #[gpui::test]
+    async fn test_auxiliary_window_always_on_top(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        let item = cx.new(|cx| TestItem::new(cx).with_label("A"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+            workspace.toggle_window_always_on_top(window, cx);
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        cx.update(|window, cx| {
+            assert!(window.is_window_always_on_top());
+            assert!(!window.is_action_available(&ToggleWindowAlwaysOnTop, cx));
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_item_in_auxiliary_window(Box::new(item), pane, false, window, cx)
+        });
+        cx.run_until_parked();
+        let auxiliary = workspace.read_with(cx, |workspace, _| workspace.auxiliary_windows[0]);
+        let is_always_on_top = |cx: &mut gpui::VisualTestContext| {
+            auxiliary
+                .update(cx, |_, window, _| window.is_window_always_on_top())
+                .unwrap()
+        };
+        assert!(is_always_on_top(cx));
+
+        auxiliary
+            .update(cx, |_, window, cx| {
+                assert!(window.is_action_available(&ToggleWindowAlwaysOnTop, cx));
+                window.dispatch_action(Box::new(DisableWindowAlwaysOnTop), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!is_always_on_top(cx));
+        cx.update(|window, _| assert!(window.is_window_always_on_top()));
+
+        auxiliary
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(ToggleWindowAlwaysOnTop), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(is_always_on_top(cx));
     }
 }
