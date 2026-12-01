@@ -4,8 +4,9 @@ use crate::{
 };
 use gpui::{
     Action, Anchor, AnyElement, App, Bounds, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
-    Size, Subscription, TaskExt, anchored, canvas, prelude::*, px, relative,
+    Focusable, KeybindingKeystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NativeMenuItem, Pixels, Point, Role, Size, Subscription, TaskExt, anchored, canvas, prelude::*,
+    px, relative,
 };
 use menu::{SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious};
 use std::{
@@ -239,6 +240,14 @@ pub struct ContextMenu {
     /// on_hover(false) returns focus to the main menu and on_focus_in
     /// re-selects the first item before the next on_hover(true) clears it.
     suppress_focus_selection: bool,
+    native_menu: NativeMenuState,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NativeMenuState {
+    Pending,
+    Shown,
+    Unavailable,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -341,6 +350,7 @@ impl ContextMenu {
                 submenu_trigger_mouse_down: false,
                 ignore_blur_until: None,
                 suppress_focus_selection: false,
+                native_menu: NativeMenuState::Pending,
             },
             window,
             cx,
@@ -428,6 +438,7 @@ impl ContextMenu {
                     submenu_trigger_mouse_down: false,
                     ignore_blur_until: None,
                     suppress_focus_selection: false,
+                    native_menu: NativeMenuState::Unavailable,
                 },
                 window,
                 cx,
@@ -498,6 +509,7 @@ impl ContextMenu {
                 submenu_trigger_mouse_down: false,
                 ignore_blur_until: None,
                 suppress_focus_selection: false,
+                native_menu: NativeMenuState::Unavailable,
             },
             window,
             cx,
@@ -1335,11 +1347,59 @@ impl ContextMenu {
                 submenu_trigger_mouse_down: false,
                 ignore_blur_until: None,
                 suppress_focus_selection: false,
+                native_menu: NativeMenuState::Unavailable,
             };
 
             menu = (builder)(menu, window, cx);
             menu
         })
+    }
+
+    fn uses_native_menu(&self, window: &Window) -> bool {
+        self.main_menu.is_none()
+            && self.native_menu != NativeMenuState::Unavailable
+            && self.builder.is_none()
+            && !self.keep_open_on_confirm
+            && window.supports_native_context_menu()
+    }
+
+    fn present_native(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native_menu != NativeMenuState::Pending {
+            return;
+        }
+        let parent = cx.entity();
+        let mut handlers = Vec::new();
+        let receiver = native_menu_items(
+            &self.items,
+            self.action_context.clone(),
+            &mut handlers,
+            &parent,
+            window,
+            cx,
+        )
+        .and_then(|items| window.show_context_menu(position, items));
+        let Some(receiver) = receiver else {
+            self.native_menu = NativeMenuState::Unavailable;
+            cx.notify();
+            return;
+        };
+        self.native_menu = NativeMenuState::Shown;
+        cx.spawn_in(window, async move |this, cx| {
+            let selection = receiver.await.ok().flatten();
+            this.update_in(cx, |_, window, cx| {
+                if let Some((handler, context)) = selection.and_then(|ix| handlers.get(ix)) {
+                    handler(context.as_ref(), window, cx);
+                }
+                cx.emit(DismissEvent);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn close_submenu(&mut self, clear_selection: bool, cx: &mut Context<Self>) {
@@ -2190,8 +2250,163 @@ impl ContextMenuItem {
     }
 }
 
+type NativeMenuHandler = (
+    Rc<dyn Fn(Option<&FocusHandle>, &mut Window, &mut App)>,
+    Option<FocusHandle>,
+);
+
+fn native_menu_items(
+    items: &[ContextMenuItem],
+    action_context: Option<FocusHandle>,
+    handlers: &mut Vec<NativeMenuHandler>,
+    parent: &Entity<ContextMenu>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Vec<NativeMenuItem>> {
+    let mut native_items = Vec::with_capacity(items.len());
+    for item in items {
+        native_items.push(match item {
+            ContextMenuItem::Separator => NativeMenuItem::Separator,
+            ContextMenuItem::Header(label) | ContextMenuItem::Label(label) => {
+                NativeMenuItem::Header(label.clone())
+            }
+            ContextMenuItem::HeaderWithLink(..) | ContextMenuItem::CustomEntry { .. } => {
+                return None;
+            }
+            ContextMenuItem::Entry(entry) => {
+                if entry.documentation_aside.is_some() || entry.end_slot_handler.is_some() {
+                    return None;
+                }
+                let keystrokes = entry
+                    .action
+                    .as_ref()
+                    .and_then(|action| {
+                        action_context
+                            .as_ref()
+                            .and_then(|focus| {
+                                window.highest_precedence_binding_for_action_in(&**action, focus)
+                            })
+                            .or_else(|| window.highest_precedence_binding_for_action(&**action))
+                    })
+                    .map(|binding| binding.keystrokes().to_vec())
+                    .unwrap_or_default();
+                let (label, keystrokes) = if keystrokes.len() > 1 {
+                    (
+                        SharedString::from(format!(
+                            "{} [{}]",
+                            entry.label,
+                            native_chord_label(&keystrokes)
+                        )),
+                        Vec::new(),
+                    )
+                } else {
+                    (entry.label.clone(), keystrokes)
+                };
+                handlers.push((entry.handler.clone(), action_context.clone()));
+                NativeMenuItem::Action {
+                    id: handlers.len() - 1,
+                    label,
+                    keystrokes,
+                    checked: matches!(entry.toggle, Some((_, true))),
+                    enabled: !entry.disabled,
+                }
+            }
+            ContextMenuItem::Submenu { label, builder, .. } => {
+                let submenu =
+                    ContextMenu::build_submenu(builder.clone(), parent.clone(), window, cx);
+                let (submenu_items, submenu_context, keep_open) =
+                    submenu.update(cx, |submenu, _| {
+                        (
+                            std::mem::take(&mut submenu.items),
+                            submenu.action_context.clone(),
+                            submenu.keep_open_on_confirm,
+                        )
+                    });
+                if keep_open {
+                    return None;
+                }
+                NativeMenuItem::Submenu {
+                    label: label.clone(),
+                    items: native_menu_items(
+                        &submenu_items,
+                        submenu_context.or_else(|| action_context.clone()),
+                        handlers,
+                        parent,
+                        window,
+                        cx,
+                    )?,
+                }
+            }
+        });
+    }
+    Some(native_items)
+}
+
+fn native_chord_label(keystrokes: &[KeybindingKeystroke]) -> String {
+    keystrokes
+        .iter()
+        .map(|keystroke| {
+            let modifiers = keystroke.modifiers();
+            let mut label = String::new();
+            for (enabled, symbol) in [
+                (modifiers.control, "⌃"),
+                (modifiers.shift, "⇧"),
+                (modifiers.alt, "⌥"),
+                (modifiers.platform, "⌘"),
+            ] {
+                if enabled {
+                    label.push_str(symbol);
+                }
+            }
+            let key = keystroke.key();
+            match key {
+                "left" => label.push('←'),
+                "right" => label.push('→'),
+                "up" => label.push('↑'),
+                "down" => label.push('↓'),
+                "pageup" => label.push_str("PageUp"),
+                "pagedown" => label.push_str("PageDown"),
+                _ => {
+                    let mut chars = key.chars();
+                    if let Some(first) = chars.next() {
+                        label.extend(first.to_uppercase());
+                        label.push_str(chars.as_str());
+                    }
+                }
+            }
+            label
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Render for ContextMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.uses_native_menu(window) {
+            let menu = cx.entity().downgrade();
+            let presented = self.native_menu != NativeMenuState::Pending;
+            return div()
+                .size_0()
+                .track_focus(&self.focus_handle)
+                .child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            if presented {
+                                return;
+                            }
+                            let origin = bounds.origin;
+                            window.defer(cx, move |window, cx| {
+                                menu.update(cx, |menu, cx| menu.present_native(origin, window, cx))
+                                    .ok();
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_0(),
+                )
+                .into_any_element();
+        }
+
         let theme_settings = theme::theme_settings(cx);
         let ui_font_size = theme_settings.ui_font_size(cx);
         let ui_font_family = theme_settings.ui_font(cx).family.clone();
@@ -2418,6 +2633,7 @@ impl Render for ContextMenu {
                         )
                     },
                 )
+                .into_any_element()
         } else {
             v_flex()
                 .w_full()
@@ -2434,6 +2650,7 @@ impl Render for ContextMenu {
                         )
                     },
                 )
+                .into_any_element()
         }
     }
 }

@@ -775,6 +775,24 @@ pub enum TextInputStateChange {
 }
 
 #[expect(missing_docs)]
+#[derive(Clone, Debug)]
+pub enum NativeMenuItem {
+    Separator,
+    Header(SharedString),
+    Action {
+        id: usize,
+        label: SharedString,
+        keystrokes: Vec<KeybindingKeystroke>,
+        checked: bool,
+        enabled: bool,
+    },
+    Submenu {
+        label: SharedString,
+        items: Vec<NativeMenuItem>,
+    },
+}
+
+#[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
     fn is_maximized(&self) -> bool;
@@ -853,6 +871,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(target_os = "macos")]
     fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
     fn show_character_palette(&self) {}
+    fn supports_native_context_menu(&self) -> bool {
+        false
+    }
+    fn show_context_menu(
+        &self,
+        _position: Point<Pixels>,
+        _items: Vec<NativeMenuItem>,
+    ) -> Option<oneshot::Receiver<Option<usize>>> {
+        None
+    }
     fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
     fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
     fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}

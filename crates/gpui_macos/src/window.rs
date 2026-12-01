@@ -1,6 +1,7 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    TISGetInputSourceProperty, WindowFrameSource,
+    events::{key_to_native, platform_input_from_native},
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
 };
@@ -11,8 +12,8 @@ use block2::RcBlock;
 use cocoa::{
     appkit::{
         NSApplication, NSBackingStoreBuffered, NSColor, NSEvent, NSEventModifierFlags, NSEventType,
-        NSFilenamesPboardType, NSPasteboard, NSRequestUserAttentionType, NSScreen, NSView,
-        NSViewHeightSizable, NSViewWidthSizable, NSVisualEffectBlendingMode,
+        NSFilenamesPboardType, NSMenu, NSMenuItem, NSPasteboard, NSRequestUserAttentionType,
+        NSScreen, NSView, NSViewHeightSizable, NSViewWidthSizable, NSVisualEffectBlendingMode,
         NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
         NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
         NSWindowStyleMask, NSWindowTitleVisibility,
@@ -28,11 +29,11 @@ use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
     ExternalPaths, FileDropEvent, ForegroundExecutor, KeyDownEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, Task,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
-    WindowParams, point, px, size,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NativeMenuItem, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
+    SystemWindowTab, Task, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowKind, WindowParams, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -40,6 +41,9 @@ use image::RgbaImage;
 use core_foundation::base::{CFRelease, CFTypeRef};
 use core_foundation_sys::base::CFEqual;
 use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
+use core_foundation_sys::runloop::{
+    CFRunLoopGetMain, CFRunLoopRef, CFRunLoopWakeUp, kCFRunLoopDefaultMode,
+};
 use core_graphics::display::{CGDirectDisplayID, CGMainDisplayID, CGRect};
 use ctor::ctor;
 use futures::channel::oneshot;
@@ -87,6 +91,16 @@ static mut VIEW_CLASS: *const Class = ptr::null();
 static mut BLURRED_VIEW_CLASS: *const Class = ptr::null();
 static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const Class = ptr::null();
 static mut WINDOW_STATE_UNARCHIVER_CLASS: *const Class = ptr::null();
+static mut CONTEXT_MENU_TARGET_CLASS: *const Class = ptr::null();
+const CONTEXT_MENU_SELECTION_IVAR: &str = "selection";
+
+unsafe extern "C" {
+    fn CFRunLoopPerformBlock(
+        run_loop: CFRunLoopRef,
+        mode: CFTypeRef,
+        block: &block2::DynBlock<dyn Fn()>,
+    );
+}
 
 #[allow(non_upper_case_globals)]
 const NSWindowStyleMaskNonactivatingPanel: NSWindowStyleMask =
@@ -445,6 +459,154 @@ unsafe fn build_classes() {
             );
             decl.register()
         };
+        CONTEXT_MENU_TARGET_CLASS = {
+            let mut decl = ClassDecl::new("GPUIContextMenuTarget", class!(NSObject)).unwrap();
+            decl.add_ivar::<NSInteger>(CONTEXT_MENU_SELECTION_IVAR);
+            decl.add_method(
+                sel!(selectContextMenuItem:),
+                select_context_menu_item as extern "C" fn(&mut Object, Sel, id),
+            );
+            decl.register()
+        };
+    }
+}
+
+extern "C" fn select_context_menu_item(this: &mut Object, _: Sel, sender: id) {
+    unsafe {
+        let tag: NSInteger = msg_send![sender, tag];
+        this.set_ivar::<NSInteger>(CONTEXT_MENU_SELECTION_IVAR, tag);
+    }
+}
+
+unsafe fn perform_on_main_run_loop(block: &block2::DynBlock<dyn Fn()>) {
+    unsafe {
+        let run_loop = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(run_loop, kCFRunLoopDefaultMode as CFTypeRef, block);
+        CFRunLoopWakeUp(run_loop);
+    }
+}
+
+unsafe fn build_native_context_menu(items: &[NativeMenuItem], target: id) -> id {
+    unsafe {
+        let menu = NSMenu::new(nil).autorelease();
+        menu.setAutoenablesItems(NO);
+        for item in items {
+            let native_item = match item {
+                NativeMenuItem::Separator => NSMenuItem::separatorItem(nil),
+                NativeMenuItem::Header(label) => {
+                    let native_item = NSMenuItem::alloc(nil)
+                        .initWithTitle_action_keyEquivalent_(
+                            ns_string(label),
+                            sel!(selectContextMenuItem:),
+                            ns_string(""),
+                        )
+                        .autorelease();
+                    let _: () = msg_send![native_item, setEnabled: NO];
+                    native_item
+                }
+                NativeMenuItem::Action {
+                    id,
+                    label,
+                    keystrokes,
+                    checked,
+                    enabled,
+                } => {
+                    let keystroke = match keystrokes.as_slice() {
+                        [keystroke] => Some(keystroke),
+                        _ => None,
+                    };
+                    let key = keystroke
+                        .map(|keystroke| key_to_native(keystroke.key()).into_owned())
+                        .unwrap_or_default();
+                    let native_item = NSMenuItem::alloc(nil)
+                        .initWithTitle_action_keyEquivalent_(
+                            ns_string(label),
+                            sel!(selectContextMenuItem:),
+                            ns_string(&key),
+                        )
+                        .autorelease();
+                    if let Some(keystroke) = keystroke {
+                        let modifiers = keystroke.modifiers();
+                        let mut mask = NSEventModifierFlags::empty();
+                        for (enabled, flag) in [
+                            (modifiers.platform, NSEventModifierFlags::NSCommandKeyMask),
+                            (modifiers.control, NSEventModifierFlags::NSControlKeyMask),
+                            (modifiers.alt, NSEventModifierFlags::NSAlternateKeyMask),
+                            (modifiers.shift, NSEventModifierFlags::NSShiftKeyMask),
+                        ] {
+                            if enabled {
+                                mask |= flag;
+                            }
+                        }
+                        let can_disable_localization: BOOL = msg_send![
+                            native_item,
+                            respondsToSelector: sel!(setAllowsAutomaticKeyEquivalentLocalization:)
+                        ];
+                        if can_disable_localization == YES {
+                            let _: () = msg_send![
+                                native_item,
+                                setAllowsAutomaticKeyEquivalentLocalization: NO
+                            ];
+                        }
+                        native_item.setKeyEquivalentModifierMask_(mask);
+                    }
+                    native_item.setTarget_(target);
+                    let _: () = msg_send![native_item, setTag: *id as NSInteger];
+                    let _: () = msg_send![native_item, setEnabled: enabled.to_objc()];
+                    if *checked {
+                        let _: () = msg_send![native_item, setState: 1 as NSInteger];
+                    }
+                    native_item
+                }
+                NativeMenuItem::Submenu { label, items } => {
+                    let native_item = NSMenuItem::new(nil).autorelease();
+                    let _: () = msg_send![native_item, setTitle: ns_string(label)];
+                    native_item.setSubmenu_(build_native_context_menu(items, target));
+                    let enabled = !items.is_empty();
+                    let _: () = msg_send![native_item, setEnabled: enabled.to_objc()];
+                    native_item
+                }
+            };
+            menu.addItem_(native_item);
+        }
+        menu
+    }
+}
+
+unsafe fn pop_up_native_context_menu(
+    native_view: id,
+    position: Point<Pixels>,
+    items: &[NativeMenuItem],
+    done_tx: oneshot::Sender<Option<usize>>,
+) {
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let target: id = msg_send![CONTEXT_MENU_TARGET_CLASS, new];
+        (*target).set_ivar::<NSInteger>(CONTEXT_MENU_SELECTION_IVAR, -1);
+        let menu = build_native_context_menu(items, target);
+        let view_height = NSView::frame(native_view).size.height;
+        let location = NSPoint::new(
+            position.x.as_f32() as f64,
+            view_height - position.y.as_f32() as f64,
+        );
+        let _: BOOL = msg_send![
+            menu,
+            popUpMenuPositioningItem: nil
+            atLocation: location
+            inView: native_view
+        ];
+        pool.drain();
+
+        let done_tx = Cell::new(Some(done_tx));
+        let finish = RcBlock::new(move || {
+            let Some(done_tx) = done_tx.take() else {
+                return;
+            };
+            let selection = *(*target).get_ivar::<NSInteger>(CONTEXT_MENU_SELECTION_IVAR);
+            let _: () = msg_send![target, release];
+            done_tx.send(usize::try_from(selection).ok()).ok();
+        });
+        perform_on_main_run_loop(&finish);
     }
 }
 
@@ -2114,6 +2276,35 @@ impl PlatformWindow for MacWindow {
                 }
             })
             .detach();
+    }
+
+    fn supports_native_context_menu(&self) -> bool {
+        true
+    }
+
+    fn show_context_menu(
+        &self,
+        position: Point<Pixels>,
+        items: Vec<NativeMenuItem>,
+    ) -> Option<oneshot::Receiver<Option<usize>>> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let lock = self.0.lock();
+        let native_view = lock.native_view.as_ptr();
+        let closed = lock.closed.clone();
+        drop(lock);
+        let pending = Cell::new(Some((items, done_tx)));
+        let block = RcBlock::new(move || {
+            let Some((items, done_tx)) = pending.take() else {
+                return;
+            };
+            if closed.load(Ordering::Acquire) {
+                done_tx.send(None).ok();
+                return;
+            }
+            unsafe { pop_up_native_context_menu(native_view, position, &items, done_tx) };
+        });
+        unsafe { perform_on_main_run_loop(&block) };
+        Some(done_rx)
     }
 
     fn minimize(&self) {
