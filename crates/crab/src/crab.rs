@@ -1249,6 +1249,7 @@ fn initialize_pane(
         pane.set_render_tab_bar_leading_buttons(cx, |pane, _, cx| {
             let toolbar = pane.toolbar().read(cx);
             let conflict_navigation = toolbar.item_of_type::<git_ui::ConflictNavigationToolbar>();
+            let editor_git_toolbar = toolbar.item_of_type::<git_ui::EditorGitToolbar>();
             toolbar
                 .item_of_type::<QuickActionBar>()
                 .map(|quick_action_bar| {
@@ -1256,6 +1257,7 @@ fn initialize_pane(
                         .gap_0p5()
                         .children(conflict_navigation)
                         .child(quick_action_bar)
+                        .children(editor_git_toolbar)
                         .into_any_element()
                 })
         });
@@ -1268,6 +1270,8 @@ fn initialize_pane(
             toolbar.add_item(file_diff_style_toolbar, window, cx);
             let conflict_navigation = cx.new(git_ui::ConflictNavigationToolbar::new);
             toolbar.add_item(conflict_navigation, window, cx);
+            let editor_git_toolbar = cx.new(|cx| git_ui::EditorGitToolbar::new(workspace, cx));
+            toolbar.add_item(editor_git_toolbar, window, cx);
             let breadcrumbs = cx.new(|_| Breadcrumbs::new());
             toolbar.add_item(breadcrumbs, window, cx);
             let buffer_search_bar = cx.new(|cx| {

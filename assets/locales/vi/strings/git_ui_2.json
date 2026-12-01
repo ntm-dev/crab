@@ -240,5 +240,10 @@
   "Open Changes with Previous Revision": "Mở thay đổi so với phiên bản trước",
   "Open Blame Prior to this Change": "Mở blame trước thay đổi này",
   "Reveal in Git Panel": "Hiện trong bảng Git",
-  "Copy Changes": "Sao chép thay đổi"
+  "Copy Changes": "Sao chép thay đổi",
+  "Show Revision Commit": "Hiện commit của phiên bản",
+  "Open Changes with Next Revision": "Mở thay đổi so với phiên bản sau",
+  "Clear File Annotations": "Xóa chú thích tệp",
+  "File Annotations": "Chú thích tệp",
+  "Toggle File Blame": "Bật/tắt blame tệp"
 }

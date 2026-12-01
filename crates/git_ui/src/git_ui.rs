@@ -43,6 +43,8 @@ pub mod commit_view;
 mod conflict_view;
 pub use conflict_view::ConflictNavigationToolbar;
 mod diff_multibuffer;
+mod editor_git_toolbar;
+pub use editor_git_toolbar::EditorGitToolbar;
 pub mod git_graph;
 pub mod git_panel;
 mod git_panel_settings;
