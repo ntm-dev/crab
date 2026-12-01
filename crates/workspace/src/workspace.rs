@@ -5463,6 +5463,22 @@ impl Workspace {
         );
     }
 
+    pub(crate) fn move_pane_item_in_direction(
+        &mut self,
+        pane: &Entity<Pane>,
+        action: &MoveItemToPaneInDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.center.panes().contains(&pane) {
+            return;
+        }
+        if self.active_pane != *pane {
+            self.set_active_pane(pane, window, cx);
+        }
+        self.move_item_to_pane_in_direction(action, window, cx);
+    }
+
     pub fn bounding_box_for_pane(&self, pane: &Entity<Pane>) -> Option<Bounds<Pixels>> {
         self.center.bounding_box_for_pane(pane)
     }

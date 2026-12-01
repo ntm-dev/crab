@@ -1,6 +1,6 @@
 use crate::{
-    CloseWindow, OpenInTerminal, OpenOptions, OpenTerminal, OpenVisible, SplitDirection,
-    ToggleZoom, Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
+    CloseWindow, MoveItemToPaneInDirection, OpenInTerminal, OpenOptions, OpenTerminal, OpenVisible,
+    SplitDirection, ToggleZoom, Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
     focus_follows_mouse::FocusFollowsMouse as _,
     invalid_item_view::InvalidItemView,
     item::{
@@ -2763,6 +2763,67 @@ impl Pane {
         })
     }
 
+    fn new_window_paths(&self, item_id: EntityId, cx: &App) -> Option<Vec<PathBuf>> {
+        let project = self.project.upgrade()?;
+        let project = project.read(cx);
+        if !project.is_local() {
+            return None;
+        }
+        let item = self.items.iter().find(|item| item.item_id() == item_id)?;
+        if item.buffer_kind(cx) != ItemBufferKind::Singleton || item.is_dirty(cx) {
+            return None;
+        }
+        let project_path = item.project_path(cx)?;
+        let file_path = project.absolute_path(&project_path, cx)?;
+        let root_path = project
+            .worktree_for_id(project_path.worktree_id, cx)
+            .filter(|worktree| {
+                worktree
+                    .read(cx)
+                    .root_entry()
+                    .is_some_and(|entry| entry.is_dir())
+            })
+            .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
+        Some(root_path.into_iter().chain([file_path]).collect())
+    }
+
+    fn open_item_in_new_window(
+        &mut self,
+        item_id: EntityId,
+        close_original: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(paths) = self.new_window_paths(item_id, cx) else {
+            return;
+        };
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let app_state = workspace.read(cx).app_state().clone();
+        let open_task = crate::open_paths(
+            &paths,
+            app_state,
+            OpenOptions {
+                open_mode: crate::OpenMode::NewWindow,
+                workspace_matching: crate::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            cx,
+        );
+        cx.spawn_in(window, async move |pane, cx| {
+            open_task.await?;
+            if close_original {
+                pane.update_in(cx, |pane, window, cx| {
+                    pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
+                })?
+                .await?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     pub fn icon_color(selected: bool) -> Color {
         if selected {
             Color::Default
@@ -3567,6 +3628,142 @@ impl Pane {
                         } else {
                             menu = menu.map(pin_tab_entries);
                         }
+
+                        let split_entry = {
+                            let pane = pane.clone();
+                            move |menu: ContextMenu,
+                                  label: SharedString,
+                                  action: Box<dyn Action>,
+                                  direction: SplitDirection,
+                                  window: &mut Window| {
+                                menu.entry(
+                                    label,
+                                    Some(action),
+                                    window.handler_for(&pane, move |pane, window, cx| {
+                                        pane.activate_item(ix, true, true, window, cx);
+                                        pane.split(direction, SplitMode::ClonePane, window, cx);
+                                    }),
+                                )
+                            }
+                        };
+                        let move_entry = {
+                            let pane = pane.clone();
+                            move |menu: ContextMenu,
+                                  label: SharedString,
+                                  direction: SplitDirection,
+                                  window: &mut Window| {
+                                let action = MoveItemToPaneInDirection {
+                                    direction,
+                                    focus: true,
+                                    clone: false,
+                                };
+                                menu.entry(
+                                    label,
+                                    Some(action.boxed_clone()),
+                                    window.handler_for(&pane, move |pane, window, cx| {
+                                        pane.activate_item(ix, true, true, window, cx);
+                                        let pane_entity = cx.entity();
+                                        let workspace = pane.workspace.clone();
+                                        let action = action.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            workspace
+                                                .update(cx, |workspace, cx| {
+                                                    workspace.move_pane_item_in_direction(
+                                                        &pane_entity,
+                                                        &action,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .ok();
+                                        });
+                                    }),
+                                )
+                            }
+                        };
+                        let can_open_in_new_window =
+                            pane.read(cx).new_window_paths(item_id, cx).is_some();
+
+                        menu = split_entry(
+                            menu.separator(),
+                            t!("Split Right").into(),
+                            SplitRight::default().boxed_clone(),
+                            SplitDirection::Right,
+                            window,
+                        )
+                        .submenu(t!("Split & Move"), {
+                            let split_entry = split_entry.clone();
+                            let move_entry = move_entry.clone();
+                            move |menu, window, _| {
+                                let menu = split_entry(
+                                    menu,
+                                    t!("Split Up").into(),
+                                    SplitUp::default().boxed_clone(),
+                                    SplitDirection::Up,
+                                    window,
+                                );
+                                let menu = split_entry(
+                                    menu,
+                                    t!("Split Down").into(),
+                                    SplitDown::default().boxed_clone(),
+                                    SplitDirection::Down,
+                                    window,
+                                );
+                                let menu = split_entry(
+                                    menu,
+                                    t!("Split Left").into(),
+                                    SplitLeft::default().boxed_clone(),
+                                    SplitDirection::Left,
+                                    window,
+                                );
+                                let menu = split_entry(
+                                    menu,
+                                    t!("Split Right").into(),
+                                    SplitRight::default().boxed_clone(),
+                                    SplitDirection::Right,
+                                    window,
+                                );
+                                let menu = move_entry(
+                                    menu.separator(),
+                                    t!("Move Above").into(),
+                                    SplitDirection::Up,
+                                    window,
+                                );
+                                let menu = move_entry(
+                                    menu,
+                                    t!("Move Below").into(),
+                                    SplitDirection::Down,
+                                    window,
+                                );
+                                let menu = move_entry(
+                                    menu,
+                                    t!("Move Left").into(),
+                                    SplitDirection::Left,
+                                    window,
+                                );
+                                move_entry(
+                                    menu,
+                                    t!("Move Right").into(),
+                                    SplitDirection::Right,
+                                    window,
+                                )
+                            }
+                        })
+                        .separator()
+                        .item(ContextMenuItem::Entry(
+                            ContextMenuEntry::new(t!("Move into New Window"))
+                                .disabled(!can_open_in_new_window)
+                                .handler(window.handler_for(&pane, move |pane, window, cx| {
+                                    pane.open_item_in_new_window(item_id, true, window, cx);
+                                })),
+                        ))
+                        .item(ContextMenuItem::Entry(
+                            ContextMenuEntry::new(t!("Copy into New Window"))
+                                .disabled(!can_open_in_new_window)
+                                .handler(window.handler_for(&pane, move |pane, window, cx| {
+                                    pane.open_item_in_new_window(item_id, false, window, cx);
+                                })),
+                        ));
                     };
 
                     // Add custom item-specific actions
