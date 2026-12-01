@@ -85,6 +85,7 @@ impl RenderOnce for EnumVariantDropdown {
 
         let context_menu = window.use_keyed_state(current_value_label.clone(), cx, |window, cx| {
             ContextMenu::new(window, cx, move |mut menu, _, _| {
+                menu = menu.custom_drawn();
                 for (index, label) in self.labels.iter().enumerate() {
                     let on_change = self.on_change.clone();
                     menu = menu.toggleable_entry(

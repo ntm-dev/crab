@@ -525,6 +525,11 @@ impl ContextMenu {
         self
     }
 
+    pub fn custom_drawn(mut self) -> Self {
+        self.native_menu = NativeMenuState::Unavailable;
+        self
+    }
+
     pub fn header(mut self, title: impl Into<SharedString>) -> Self {
         self.items.push(ContextMenuItem::Header(title.into()));
         self
