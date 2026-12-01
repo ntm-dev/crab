@@ -144,7 +144,7 @@ unsafe fn find_image_view(view: id) -> id {
     }
 }
 
-fn center_alert_icon(alert: &Retained<NSAlert>) {
+fn center_alert_icon(alert: &Retained<NSAlert>, icon: id) {
     unsafe {
         let alert_ptr = Retained::as_ptr(alert) as *mut Object;
         let _: () = msg_send![alert_ptr, layout];
@@ -154,17 +154,38 @@ fn center_alert_icon(alert: &Retained<NSAlert>) {
         if image_view == nil {
             return;
         }
-        let content_frame: NSRect = msg_send![content, frame];
-        let mut frame: NSRect = msg_send![image_view, frame];
-        frame.origin.x = 0.0;
-        frame.size.width = content_frame.size.width;
-        let _: () = msg_send![image_view, setFrame: frame];
-        let _: () = msg_send![image_view, setImageAlignment: 0isize];
-        let _: () = msg_send![image_view, setImageScaling: 2isize];
+        let parent: id = msg_send![image_view, superview];
+        if parent == nil {
+            return;
+        }
+        let side = 64.0f64;
+        let centered: id = msg_send![class!(NSImageView), alloc];
+        let centered: id = msg_send![centered, initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(side, side))];
+        let _: () = msg_send![centered, setImage: icon];
+        let _: () = msg_send![centered, setImageScaling: 2isize];
+        let _: () = msg_send![centered, setTranslatesAutoresizingMaskIntoConstraints: NO];
+        let _: () = msg_send![parent, addSubview: centered];
+
+        let centered_x: id = msg_send![centered, centerXAnchor];
+        let parent_x: id = msg_send![parent, centerXAnchor];
+        let centered_y: id = msg_send![centered, centerYAnchor];
+        let original_y: id = msg_send![image_view, centerYAnchor];
+        let width: id = msg_send![centered, widthAnchor];
+        let height: id = msg_send![centered, heightAnchor];
+        let constraints: [id; 4] = [
+            msg_send![centered_x, constraintEqualToAnchor: parent_x],
+            msg_send![centered_y, constraintEqualToAnchor: original_y],
+            msg_send![width, constraintEqualToConstant: side],
+            msg_send![height, constraintEqualToConstant: side],
+        ];
+        for constraint in constraints {
+            let _: () = msg_send![constraint, setActive: YES];
+        }
+        let _: () = msg_send![centered, release];
     }
 }
 
-fn set_warning_icon(alert: &Retained<NSAlert>, critical: bool) {
+fn set_warning_icon(alert: &Retained<NSAlert>, critical: bool) -> id {
     unsafe {
         let alert_ptr = Retained::as_ptr(alert) as *mut Object;
         let symbol = if critical {
@@ -176,7 +197,7 @@ fn set_warning_icon(alert: &Retained<NSAlert>, critical: bool) {
             imageWithSystemSymbolName: ns_string(symbol)
             accessibilityDescription: nil];
         if image == nil {
-            return;
+            return nil;
         }
         let white: id = msg_send![class!(NSColor), whiteColor];
         let accent: id = if critical {
@@ -193,7 +214,7 @@ fn set_warning_icon(alert: &Retained<NSAlert>, critical: bool) {
         let combined: id = msg_send![size_config, configurationByApplyingConfiguration: palette];
         let configured: id = msg_send![image, imageWithSymbolConfiguration: combined];
         if configured == nil {
-            return;
+            return nil;
         }
         let symbol_size: NSSize = msg_send![configured, size];
         let side = 64.0f64;
@@ -210,7 +231,11 @@ fn set_warning_icon(alert: &Retained<NSAlert>, critical: bool) {
                 NSSize::new(width, height),
             )];
         let _: () = msg_send![canvas, unlockFocus];
-        let _: () = msg_send![alert_ptr, setIcon: canvas];
+        let blank: id = msg_send![class!(NSImage), alloc];
+        let blank: id = msg_send![blank, initWithSize: NSSize::new(side, side)];
+        let _: () = msg_send![alert_ptr, setIcon: blank];
+        let _: () = msg_send![blank, release];
+        canvas
     }
 }
 
@@ -1867,9 +1892,11 @@ impl PlatformWindow for MacWindow {
         });
         let message = NSString::from_str(msg);
         alert.setMessageText(message.as_ref());
-        if !matches!(level, PromptLevel::Info) {
-            set_warning_icon(&alert, matches!(level, PromptLevel::Critical));
-        }
+        let custom_icon = if matches!(level, PromptLevel::Info) {
+            0
+        } else {
+            set_warning_icon(&alert, matches!(level, PromptLevel::Critical)) as usize
+        };
 
         if let Some(detail) = detail {
             let detail_text = NSString::from_str(detail);
@@ -1896,7 +1923,6 @@ impl PlatformWindow for MacWindow {
             alert.window().setInitialFirstResponder(Some(&button));
         }
 
-        let has_custom_icon = !matches!(level, PromptLevel::Info);
 
         let (done_tx, done_rx) = oneshot::channel();
         let done_tx = Cell::new(Some(done_tx));
@@ -1930,10 +1956,10 @@ impl PlatformWindow for MacWindow {
                     let sheet_window: &Objc2NSWindow =
                         unsafe { &*(native_window as *const Objc2NSWindow) };
 
-                    alert.beginSheetModalForWindow_completionHandler(sheet_window, Some(&block));
-                    if has_custom_icon {
-                        center_alert_icon(&alert);
+                    if custom_icon != 0 {
+                        center_alert_icon(&alert, custom_icon as id);
                     }
+                    alert.beginSheetModalForWindow_completionHandler(sheet_window, Some(&block));
                 }
             })
             .detach();
