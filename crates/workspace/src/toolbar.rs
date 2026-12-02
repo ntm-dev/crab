@@ -64,6 +64,7 @@ pub enum ToolbarItemLocation {
 pub struct Toolbar {
     active_item: Option<Box<dyn ItemHandle>>,
     hidden: bool,
+    hide_primary: bool,
     can_navigate: bool,
     items: Vec<(Box<dyn ToolbarItemViewHandle>, ToolbarItemLocation)>,
 }
@@ -112,10 +113,13 @@ impl Render for Toolbar {
             return div();
         }
 
-        let secondary_items = self.secondary_items().map(|item| item.to_any());
+        let has_left_items = !self.hide_primary && self.left_items().count() > 0;
+        let has_right_items = !self.hide_primary && self.right_items().count() > 0;
+        if !has_left_items && !has_right_items && self.secondary_items().next().is_none() {
+            return div();
+        }
 
-        let has_left_items = self.left_items().count() > 0;
-        let has_right_items = self.right_items().count() > 0;
+        let secondary_items = self.secondary_items().map(|item| item.to_any());
 
         v_flex()
             .group("toolbar")
@@ -169,7 +173,15 @@ impl Toolbar {
             active_item: None,
             items: Default::default(),
             hidden: false,
+            hide_primary: false,
             can_navigate: true,
+        }
+    }
+
+    pub fn set_hide_primary(&mut self, hide_primary: bool, cx: &mut Context<Self>) {
+        if self.hide_primary != hide_primary {
+            self.hide_primary = hide_primary;
+            cx.notify();
         }
     }
 

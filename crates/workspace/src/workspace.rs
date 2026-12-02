@@ -481,6 +481,12 @@ actions!(
         EnableWindowAlwaysOnTop,
         /// Stops keeping the auxiliary window above other windows.
         DisableWindowAlwaysOnTop,
+        /// Toggles compact mode of the auxiliary window.
+        ToggleCompactAuxiliaryWindow,
+        /// Turns on compact mode of the auxiliary window.
+        EnableCompactAuxiliaryWindow,
+        /// Turns off compact mode of the auxiliary window.
+        DisableCompactAuxiliaryWindow,
         /// Toggles maximizing the active editor pane within the center area,
         /// hiding other split panes but leaving docks/panels unaffected.
         ToggleEditorZoom,
@@ -1528,6 +1534,7 @@ pub struct Workspace {
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     auxiliary_main: Option<AuxiliaryMain>,
     auxiliary_windows: Vec<WindowHandle<AuxiliaryWindow>>,
+    auxiliary_compact: bool,
     /// Shared with the parent `MultiWorkspace` and any sibling workspaces: holds
     /// the id of the single workspace currently presented in this OS window.
     /// `MultiWorkspace` is the only writer; workspaces only read it to decide
@@ -1968,6 +1975,7 @@ impl Workspace {
             multi_workspace,
             auxiliary_main: None,
             auxiliary_windows: Vec::new(),
+            auxiliary_compact: false,
             active_workspace_id: None,
             active_worktree_creation: ActiveWorktreeCreation::default(),
             deferred_save_items: Vec::new(),
@@ -2714,7 +2722,11 @@ impl Workspace {
     }
 
     pub fn status_bar_visible(&self, cx: &App) -> bool {
-        StatusBarSettings::get_global(cx).show
+        !self.auxiliary_compact && StatusBarSettings::get_global(cx).show
+    }
+
+    pub fn window_title(&self) -> Option<&str> {
+        self.last_window_title.as_deref()
     }
 
     pub fn multi_workspace(&self) -> Option<&WeakEntity<MultiWorkspace>> {

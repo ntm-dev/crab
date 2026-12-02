@@ -6,9 +6,12 @@ use ui::prelude::*;
 use util::ResultExt;
 
 use crate::{
-    CloseWindow, DisableWindowAlwaysOnTop, EnableWindowAlwaysOnTop, Event as WorkspaceEvent,
-    ItemHandle, Pane, ToggleWindowAlwaysOnTop, Workspace, client_side_decorations,
+    CloseWindow, DisableCompactAuxiliaryWindow, DisableWindowAlwaysOnTop,
+    EnableCompactAuxiliaryWindow, EnableWindowAlwaysOnTop, Event as WorkspaceEvent, ItemHandle,
+    Pane, TabBarSettings, ToggleCompactAuxiliaryWindow, ToggleWindowAlwaysOnTop, Workspace,
+    client_side_decorations,
 };
+use settings::Settings as _;
 
 const AUXILIARY_WINDOW_SIZE: (f32, f32) = (1024., 768.);
 
@@ -50,12 +53,25 @@ impl AuxiliaryWindow {
     fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscription =
             cx.subscribe_in(&workspace, window, |_, workspace, event, window, cx| {
-                if matches!(
-                    event,
-                    WorkspaceEvent::ItemRemoved { .. } | WorkspaceEvent::PaneRemoved
-                ) && workspace.read(cx).items(cx).next().is_none()
-                {
-                    window.remove_window();
+                match event {
+                    WorkspaceEvent::ItemRemoved { .. } | WorkspaceEvent::PaneRemoved => {
+                        if workspace.read(cx).items(cx).next().is_none() {
+                            window.remove_window();
+                        }
+                    }
+                    WorkspaceEvent::PaneAdded(_) => {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.set_auxiliary_compact(false, cx)
+                        });
+                    }
+                    WorkspaceEvent::ItemAdded { .. } | WorkspaceEvent::ActiveItemChanged => {
+                        if workspace.read(cx).active_pane().read(cx).items_len() > 1 {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.set_auxiliary_compact(false, cx)
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             });
         let this = cx.weak_entity();
@@ -118,6 +134,40 @@ impl AuxiliaryWindow {
     ) {
         self.set_always_on_top(false, window, cx);
     }
+
+    fn set_compact(&mut self, compact: bool, cx: &mut App) {
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.set_auxiliary_compact(compact, cx);
+        });
+    }
+
+    fn toggle_compact(
+        &mut self,
+        _: &ToggleCompactAuxiliaryWindow,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let compact = !self.workspace.read(cx).is_auxiliary_compact();
+        self.set_compact(compact, cx);
+    }
+
+    fn enable_compact(
+        &mut self,
+        _: &EnableCompactAuxiliaryWindow,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_compact(true, cx);
+    }
+
+    fn disable_compact(
+        &mut self,
+        _: &DisableCompactAuxiliaryWindow,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_compact(false, cx);
+    }
 }
 
 impl Render for AuxiliaryWindow {
@@ -139,6 +189,9 @@ impl Render for AuxiliaryWindow {
                 .on_action(cx.listener(Self::toggle_always_on_top))
                 .on_action(cx.listener(Self::enable_always_on_top))
                 .on_action(cx.listener(Self::disable_always_on_top))
+                .on_action(cx.listener(Self::toggle_compact))
+                .on_action(cx.listener(Self::enable_compact))
+                .on_action(cx.listener(Self::disable_compact))
                 .child(
                     div()
                         .flex()
@@ -161,6 +214,30 @@ impl Workspace {
 
     pub fn auxiliary_main(&self) -> Option<&AuxiliaryMain> {
         self.auxiliary_main.as_ref()
+    }
+
+    pub fn is_auxiliary_compact(&self) -> bool {
+        self.auxiliary_compact
+    }
+
+    pub fn set_auxiliary_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.auxiliary_compact == compact || !self.is_auxiliary() {
+            return;
+        }
+        self.auxiliary_compact = compact;
+        for pane in &self.panes {
+            pane.update(cx, |pane, cx| {
+                if compact {
+                    pane.set_should_display_tab_bar(|_, _| false);
+                } else {
+                    pane.set_should_display_tab_bar(|_, cx| TabBarSettings::get_global(cx).show);
+                }
+                pane.toolbar()
+                    .update(cx, |toolbar, cx| toolbar.set_hide_primary(compact, cx));
+                cx.notify();
+            });
+        }
+        cx.notify();
     }
 
     fn make_auxiliary(&mut self, main: AuxiliaryMain, window: &mut Window, cx: &mut Context<Self>) {
@@ -558,5 +635,77 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(is_always_on_top(cx));
+    }
+
+    #[gpui::test]
+    async fn test_auxiliary_window_compact_mode(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        let item = cx.new(|cx| TestItem::new(cx).with_label("A"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_item_in_auxiliary_window(Box::new(item), pane, false, window, cx)
+        });
+        cx.run_until_parked();
+        let auxiliary = workspace.read_with(cx, |workspace, _| workspace.auxiliary_windows[0]);
+        let auxiliary_workspace = auxiliary
+            .read_with(cx, |auxiliary, _| auxiliary.workspace().clone())
+            .unwrap();
+        let is_compact = |cx: &mut gpui::VisualTestContext| {
+            auxiliary_workspace.read_with(cx, |workspace, cx| {
+                (
+                    workspace.is_auxiliary_compact(),
+                    workspace.status_bar_visible(cx),
+                )
+            })
+        };
+        assert_eq!(is_compact(cx), (false, true));
+
+        auxiliary
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(EnableCompactAuxiliaryWindow), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(is_compact(cx), (true, false));
+
+        auxiliary
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(ToggleCompactAuxiliaryWindow), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(is_compact(cx), (false, true));
+
+        auxiliary
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(ToggleCompactAuxiliaryWindow), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(is_compact(cx), (true, false));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_auxiliary_compact(true, cx);
+            assert!(!workspace.is_auxiliary_compact());
+        });
+
+        let second = cx.new(|cx| TestItem::new(cx).with_label("B"));
+        auxiliary
+            .update(cx, |auxiliary, window, cx| {
+                auxiliary.workspace().update(cx, |workspace, cx| {
+                    workspace.add_item_to_active_pane(Box::new(second), None, true, window, cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(is_compact(cx), (false, true));
     }
 }

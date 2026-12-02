@@ -5,7 +5,8 @@ use ui::{
     ContextMenu, IconButton, IconName, IconPosition, IconSize, PopoverMenu, Tooltip, prelude::*,
 };
 use workspace::{
-    ActivityBarSettings, DisableWindowAlwaysOnTop, EnableWindowAlwaysOnTop, StatusBarSettings,
+    ActivityBarSettings, DisableCompactAuxiliaryWindow, DisableWindowAlwaysOnTop,
+    EnableCompactAuxiliaryWindow, EnableWindowAlwaysOnTop, StatusBarSettings,
     ToggleCenteredLayout, ToggleLeftDock, Workspace, WorkspaceSettings, dock::DockPosition,
 };
 
@@ -94,25 +95,53 @@ fn layout_control_button(id: &'static str, icon: IconName) -> IconButton {
         .height(ui::scaled_px(22.).into())
 }
 
+fn action_control_button(
+    id: &'static str,
+    icon: IconName,
+    label: SharedString,
+    action: Box<dyn Action>,
+) -> IconButton {
+    let tooltip_action = action.boxed_clone();
+    layout_control_button(id, icon)
+        .tooltip(move |_, cx| Tooltip::for_action(label.clone(), tooltip_action.as_ref(), cx))
+        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+}
+
 impl TitleBar {
     pub(crate) fn render_always_on_top_control(&self, window: &mut Window) -> impl IntoElement {
-        let (icon, label, action): (_, _, Box<dyn Action>) = if window.is_window_always_on_top() {
-            (
+        if window.is_window_always_on_top() {
+            action_control_button(
+                "title-bar-disable-always-on-top",
                 IconName::Pinned,
                 t!("Turn Off Always on Top"),
                 Box::new(DisableWindowAlwaysOnTop),
             )
         } else {
-            (
+            action_control_button(
+                "title-bar-enable-always-on-top",
                 IconName::Pin,
                 t!("Turn On Always on Top"),
                 Box::new(EnableWindowAlwaysOnTop),
             )
-        };
-        let tooltip_action = action.boxed_clone();
-        layout_control_button("title-bar-always-on-top", icon)
-            .tooltip(move |_, cx| Tooltip::for_action(label.clone(), tooltip_action.as_ref(), cx))
-            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        }
+    }
+
+    pub(crate) fn render_compact_control(&self, compact: bool) -> impl IntoElement {
+        if compact {
+            action_control_button(
+                "title-bar-disable-compact-mode",
+                IconName::ScreenNormal,
+                t!("Turn Off Compact Mode"),
+                Box::new(DisableCompactAuxiliaryWindow),
+            )
+        } else {
+            action_control_button(
+                "title-bar-enable-compact-mode",
+                IconName::ScreenFull,
+                t!("Turn On Compact Mode"),
+                Box::new(EnableCompactAuxiliaryWindow),
+            )
+        }
     }
 
     pub(crate) fn render_layout_controls(

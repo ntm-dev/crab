@@ -232,6 +232,8 @@ pub enum IconName {
     RotateCcw,
     RotateCw,
     Screen,
+    ScreenFull,
+    ScreenNormal,
     SelectAll,
     Send,
     Server,

@@ -413,6 +413,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             TypeId::of::<AlwaysOnTop>(),
             TypeId::of::<workspace::EnableWindowAlwaysOnTop>(),
             TypeId::of::<workspace::DisableWindowAlwaysOnTop>(),
+            TypeId::of::<workspace::EnableCompactAuxiliaryWindow>(),
+            TypeId::of::<workspace::DisableCompactAuxiliaryWindow>(),
         ]);
     });
     let mut _on_close_subscription = bind_on_window_closed(cx);

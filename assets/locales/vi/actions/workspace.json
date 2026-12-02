@@ -101,9 +101,17 @@
     "description": "Thu nhỏ đồng loạt tất cả thanh dock đang hiển thị theo số pixel đã chỉ định.",
     "name": "Thu nhỏ tất cả thanh dock đang mở"
   },
+  "workspace::DisableCompactAuxiliaryWindow": {
+    "description": "Tắt chế độ thu gọn của cửa sổ phụ.",
+    "name": "Tắt chế độ thu gọn"
+  },
   "workspace::DisableWindowAlwaysOnTop": {
     "description": "Ngừng giữ cửa sổ phụ luôn ở trên các cửa sổ khác.",
     "name": "Tắt luôn ở trên cùng"
+  },
+  "workspace::EnableCompactAuxiliaryWindow": {
+    "description": "Bật chế độ thu gọn của cửa sổ phụ.",
+    "name": "Bật chế độ thu gọn"
   },
   "workspace::EnableWindowAlwaysOnTop": {
     "description": "Giữ cửa sổ phụ luôn ở trên các cửa sổ khác.",
@@ -303,6 +311,10 @@
   "workspace::ToggleCenteredLayout": {
     "description": "Bật hoặc tắt chế độ bố cục căn giữa.",
     "name": "Bật/tắt bố cục căn giữa"
+  },
+  "workspace::ToggleCompactAuxiliaryWindow": {
+    "description": "Bật hoặc tắt chế độ thu gọn của cửa sổ phụ.",
+    "name": "Bật/tắt chế độ thu gọn cửa sổ"
   },
   "workspace::ToggleEditorZoom": {
     "description": "Phóng to hoặc khôi phục ngăn trình soạn thảo hiện tại trong vùng giữa, ẩn các ngăn tách khác khi phóng to, không ảnh hưởng đến thanh dock và bảng.",

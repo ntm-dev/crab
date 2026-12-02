@@ -248,14 +248,20 @@ impl Render for TitleBar {
         let command_center_label = project_name
             .clone()
             .unwrap_or_else(|| SharedString::from("Crab"));
-        let (can_go_back, can_go_forward) = self
+        let (can_go_back, can_go_forward, compact, window_title) = self
             .workspace
             .upgrade()
             .map(|workspace| {
-                let pane = workspace.read(cx).active_pane().read(cx);
-                (pane.can_navigate_backward(), pane.can_navigate_forward())
+                let workspace = workspace.read(cx);
+                let pane = workspace.active_pane().read(cx);
+                (
+                    pane.can_navigate_backward(),
+                    pane.can_navigate_forward(),
+                    workspace.is_auxiliary_compact(),
+                    workspace.window_title().map(SharedString::new),
+                )
             })
-            .unwrap_or((false, false));
+            .unwrap_or((false, false, false, None));
         let navigation_controls = h_flex()
             .flex_none()
             .gap_1()
@@ -340,7 +346,7 @@ impl Render for TitleBar {
                         })
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
-                .child(navigation_controls)
+                .when(!compact, |this| this.child(navigation_controls))
                 .into_any_element(),
         );
 
@@ -353,9 +359,18 @@ impl Render for TitleBar {
         let command_center_colors = cx.theme().colors().clone();
         children.push(
             h_flex()
-                .flex_none()
                 .justify_center()
-                .child(
+                .map(|this| {
+                    if compact {
+                        this.flex_initial().min_w_0()
+                    } else {
+                        this.flex_none()
+                    }
+                })
+                .when(compact, |this| {
+                    this.children(window_title.map(|title| Label::new(title).truncate()))
+                })
+                .when(!compact, |this| this.child(
                     h_flex()
                         .id("command-center")
                         .h(ui::scaled_px(22.))
@@ -387,7 +402,7 @@ impl Render for TitleBar {
                                 .color(Color::Muted)
                                 .truncate(),
                         ),
-                )
+                ))
                 .into_any_element(),
         );
 
@@ -410,6 +425,7 @@ impl Render for TitleBar {
                     this.child(
                         h_flex()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.render_compact_control(compact))
                             .child(self.render_always_on_top_control(window)),
                     )
                 })
