@@ -4,6 +4,8 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+## 1.0.5 - 2026-12-03
+
 - Hovering a commit in Git History shows GitLens-style buttons on the row (Undo, Push, Open All Changes, Copy SHA, Open on Remote). The commit popup shows branch, tag and remote refs with distinct icons and keeps its message on one line up to 66% of the window width.
 - Popover pickers (project, branch, worktree) look like native macOS menus: translucent background, blurred backdrop and a soft shadow. Themes can set `menu.background`, `menu.border` and `menu.shadow`.
 - Auxiliary windows have a compact mode, and the command center box in the title bar is centered.
