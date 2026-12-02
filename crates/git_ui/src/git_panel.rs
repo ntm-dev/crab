@@ -1486,12 +1486,14 @@ struct BulkStaging {
 struct CommitHistoryEntry {
     sha: Oid,
     tag_names: Vec<SharedString>,
+    ref_names: Vec<SharedString>,
 }
 
 impl From<&Arc<InitialGraphCommitData>> for CommitHistoryEntry {
     fn from(commit: &Arc<InitialGraphCommitData>) -> Self {
         Self {
             sha: commit.sha,
+            ref_names: commit.ref_names.clone(),
             tag_names: commit
                 .tag_names()
                 .into_iter()
@@ -2792,13 +2794,22 @@ impl GitPanelMessageTooltip {
     fn new(
         git_panel: Entity<GitPanel>,
         sha: SharedString,
+        ref_names: Vec<SharedString>,
         repository: Entity<Repository>,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
         let remote_url = repository.read(cx).default_remote_url();
+        let remote_names =
+            repository.update(cx, |repository, _| repository.get_remotes(None, false));
         cx.new(|cx| {
             cx.spawn_in(window, async move |this, cx| {
+                let remote_names: Vec<SharedString> = remote_names
+                    .await
+                    .ok()
+                    .and_then(|remotes| remotes.ok())
+                    .map(|remotes| remotes.into_iter().map(|remote| remote.name).collect())
+                    .unwrap_or_default();
                 let (details, workspace) = git_panel.update(cx, |git_panel, cx| {
                     (
                         git_panel.load_commit_details(sha.to_string(), cx),
@@ -2821,7 +2832,12 @@ impl GitPanelMessageTooltip {
                         remote_url.as_deref(),
                         provider_registry,
                     )),
-                    tag_names: Vec::new(),
+                    refs: ref_names
+                        .iter()
+                        .filter_map(|raw| {
+                            crate::commit_tooltip::CommitRef::from_git_ref(raw, &remote_names)
+                        })
+                        .collect(),
                     boundary: false,
                 };
 

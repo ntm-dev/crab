@@ -335,6 +335,18 @@ pub fn theme_colors_refinement(
             .elevated_surface_background
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
+        menu_background: this
+            .menu_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        menu_border: this
+            .menu_border
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        menu_shadow: this
+            .menu_shadow
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
         surface_background: this
             .surface_background
             .as_ref()

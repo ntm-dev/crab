@@ -246,6 +246,21 @@ pub struct MergeCommits {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitStat {
+    pub files_added: usize,
+    pub files_modified: usize,
+    pub files_deleted: usize,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+impl CommitStat {
+    pub fn files_changed(&self) -> usize {
+        self.files_added + self.files_modified + self.files_deleted
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BaseCompare {
     pub ahead: usize,
     pub behind: usize,
@@ -1069,6 +1084,12 @@ pub trait GitRepository: Send + Sync {
         base: String,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<BaseCompare>>;
+
+    fn commit_stat(
+        &self,
+        sha: String,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<CommitStat>>;
 
     fn merge_commits(
         &self,
@@ -2869,6 +2890,58 @@ impl GitRepository for RealGitRepository {
                     behind,
                     files_changed,
                 })
+            })
+            .boxed()
+    }
+
+    fn commit_stat(
+        &self,
+        sha: String,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<CommitStat>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let run = async |flag: &str| -> Result<String> {
+                    let output = git
+                        .build_command(&[
+                            "diff-tree",
+                            "--root",
+                            "--no-commit-id",
+                            "-r",
+                            "-m",
+                            "--first-parent",
+                            flag,
+                            sha.as_str(),
+                        ])
+                        .envs(env.iter())
+                        .output()
+                        .await?;
+                    anyhow::ensure!(
+                        output.status.success(),
+                        "Failed to read stats of {sha}:\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+                };
+                let numstat = run("--numstat").await?;
+                let name_status = run("--name-status").await?;
+                let mut stat = CommitStat::default();
+                for line in numstat.lines() {
+                    let mut parts = line.split('\t');
+                    stat.additions += parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    stat.deletions += parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                }
+                for line in name_status.lines() {
+                    match line.chars().next() {
+                        Some('A') => stat.files_added += 1,
+                        Some('D') => stat.files_deleted += 1,
+                        Some(_) => stat.files_modified += 1,
+                        None => {}
+                    }
+                }
+                Ok(stat)
             })
             .boxed()
     }

@@ -1,4 +1,4 @@
-use gpui::{App, Styled, hsla};
+use gpui::{App, BoxShadow, Styled, hsla};
 
 use crate::ElevationIndex;
 use crate::prelude::*;
@@ -9,6 +9,19 @@ fn elevated<E: Styled>(this: E, cx: &App, index: ElevationIndex) -> E {
         .border_1()
         .border_color(cx.theme().colors().border_variant)
         .shadow(index.shadow(cx))
+}
+
+fn native_menu_surface<E: Styled>(this: E, cx: &App) -> E {
+    let colors = cx.theme().colors();
+    let shadow = colors.menu_shadow;
+    this.bg(colors.menu_background)
+        .rounded(px(10.))
+        .border_1()
+        .border_color(colors.menu_border)
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(12.), shadow).blur_radius(px(32.)),
+            BoxShadow::new(px(0.), px(1.), shadow.opacity(0.64)).blur_radius(px(3.)),
+        ])
 }
 
 fn elevated_borderless<E: Styled>(this: E, cx: &mut App, index: ElevationIndex) -> E {
@@ -64,6 +77,13 @@ pub trait StyledExt: Styled + Sized {
     /// Examples: Notifications, Palettes, Detached/Floating Windows, Detached/Floating Panels
     fn elevation_2(self, cx: &App) -> Self {
         elevated(self, cx, ElevationIndex::ElevatedSurface)
+    }
+
+    /// Frame that mimics a native macOS menu: hairline border, 10px radius and a large soft shadow.
+    ///
+    /// Sets `bg()`, `rounded()`, `border()`, `border_color()`, `shadow()`
+    fn native_menu_surface(self, cx: &App) -> Self {
+        native_menu_surface(self, cx)
     }
 
     /// See [`elevation_2`](Self::elevation_2).

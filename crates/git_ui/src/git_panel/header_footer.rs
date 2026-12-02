@@ -684,6 +684,7 @@ impl GitPanel {
                                 GitPanelMessageTooltip::new(
                                     this.clone(),
                                     commit.sha.clone(),
+                                    Vec::new(),
                                     repo.clone(),
                                     window,
                                     cx,

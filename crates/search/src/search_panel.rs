@@ -486,44 +486,86 @@ impl SearchPanel {
                     .then_with(|| self.files[*a].file_name.cmp(&self.files[*b].file_name))
             });
         }
+        let mut dir_info: HashMap<String, (bool, HashSet<String>)> = HashMap::default();
+        if self.view_as_tree {
+            for file in &self.files {
+                let mut key = String::new();
+                let mut parent: Option<String> = None;
+                for component in file
+                    .directory
+                    .split(['/', '\\'])
+                    .filter(|component| !component.is_empty())
+                {
+                    if !key.is_empty() {
+                        key.push('/');
+                    }
+                    key.push_str(component);
+                    if let Some(parent) = &parent {
+                        dir_info
+                            .entry(parent.clone())
+                            .or_default()
+                            .1
+                            .insert(key.clone());
+                    }
+                    dir_info.entry(key.clone()).or_default();
+                    parent = Some(key.clone());
+                }
+                if let Some(parent) = parent {
+                    dir_info.entry(parent).or_default().0 = true;
+                }
+            }
+        }
         let mut stack: Vec<String> = Vec::new();
         for file_index in order {
             let file = &self.files[file_index];
             let mut hidden = false;
             if self.view_as_tree {
-                let components: Vec<&str> = file
+                let mut segments: Vec<(String, String)> = Vec::new();
+                let mut key = String::new();
+                let mut previous_compactable = false;
+                for component in file
                     .directory
                     .split(['/', '\\'])
                     .filter(|component| !component.is_empty())
-                    .collect();
-                let common = stack
-                    .iter()
-                    .zip(&components)
-                    .take_while(|(a, b)| a.as_str() == **b)
-                    .count();
-                stack.truncate(common);
-                let mut key = String::new();
-                for (depth, component) in components.iter().enumerate() {
+                {
                     if !key.is_empty() {
                         key.push('/');
                     }
                     key.push_str(component);
+                    if previous_compactable && let Some(last) = segments.last_mut() {
+                        last.0 = key.clone();
+                        last.1.push('/');
+                        last.1.push_str(component);
+                    } else {
+                        segments.push((key.clone(), component.to_string()));
+                    }
+                    previous_compactable = dir_info
+                        .get(&key)
+                        .is_some_and(|(has_files, children)| !has_files && children.len() == 1);
+                }
+                let common = stack
+                    .iter()
+                    .zip(&segments)
+                    .take_while(|(a, b)| a.as_str() == b.0.as_str())
+                    .count();
+                stack.truncate(common);
+                for (depth, (segment_key, name)) in segments.iter().enumerate() {
                     if depth >= common {
                         if !hidden {
                             dirs.push(DirNode {
-                                key: key.clone(),
-                                name: SharedString::from(component.to_string()),
+                                key: segment_key.clone(),
+                                name: SharedString::from(name.clone()),
                                 depth,
                             });
                             entries.push(Entry::Dir(dirs.len() - 1));
                         }
-                        stack.push(component.to_string());
+                        stack.push(segment_key.clone());
                     }
-                    if self.collapsed_dirs.contains(&key) {
+                    if self.collapsed_dirs.contains(segment_key) {
                         hidden = true;
                     }
                 }
-                file_depths[file_index] = components.len();
+                file_depths[file_index] = segments.len();
             }
             if hidden {
                 continue;

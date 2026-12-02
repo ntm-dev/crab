@@ -1006,7 +1006,6 @@ impl GitPanel {
 
         let sha_string = entry.sha.to_string();
         let sha_shared: SharedString = sha_string.clone().into();
-        let short_sha: SharedString = sha_string[..7.min(sha_string.len())].to_string().into();
 
         let (subject, author_name, author_email, timestamp): (
             SharedString,
@@ -1038,24 +1037,40 @@ impl GitPanel {
             })
             .unwrap_or_else(|| "".into());
 
-        let avatar_email = author_email.clone();
         let avatar = CommitAvatar::new(&sha_shared, author_email, remote.as_ref())
             .size(px(14.))
             .render(window, cx);
 
         let is_unpushed = commit < ahead_count;
 
-        let avatar_tooltip: SharedString = match &avatar_email {
-            Some(email) if !author_name.is_empty() => format!("{} <{}>", author_name, email).into(),
-            _ if !author_name.is_empty() => author_name.clone(),
-            _ => short_sha.clone(),
-        };
+        let remote_commit_link = remote.as_ref().map(|remote| {
+            let parsed_remote = git::ParsedGitRemote {
+                owner: remote.owner.as_ref().into(),
+                repo: remote.repo.as_ref().into(),
+            };
+            let url = remote
+                .host
+                .build_commit_permalink(
+                    &parsed_remote,
+                    git::BuildCommitPermalinkParams { sha: &sha_string },
+                )
+                .to_string();
+            (remote.host.name(), url)
+        });
+
+        let ref_names = entry.ref_names.clone();
+        let tooltip_panel = cx.entity();
+        let tooltip_repository = repository.clone();
+        let tooltip_sha = sha_shared.clone();
         let row_group: SharedString = format!("commit_row_{}", row_index).into();
         let copy_sha = sha_string.clone();
+        let colors = cx.theme().colors();
+        let overlay_bg = colors.panel_background.blend(colors.element_hover);
 
         h_flex()
             .id(("commit-history-item", row_index))
             .group(row_group.clone())
+            .relative()
             .cursor_pointer()
             .w_full()
             .h(self.list_item_height())
@@ -1081,87 +1096,118 @@ impl GitPanel {
             )
             .when(
                 GitPanelSettings::get_global(cx).commits_show_avatars,
-                |this| {
-                    this.child(
-                        div()
-                            .id(("commit-history-avatar", row_index))
-                            .flex_none()
-                            .child(avatar)
-                            .tooltip(Tooltip::text(avatar_tooltip)),
-                    )
-                },
+                |this| this.child(div().flex_none().child(avatar)),
             )
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_1p5()
+                    .overflow_hidden()
                     .items_baseline()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .flex_shrink_0()
+                            .max_w_full()
+                            .overflow_hidden()
                             .child(Label::new(subject).size(LabelSize::Small).truncate()),
                     )
-                    .when(is_unpushed, |this| {
-                        this.child(
-                            div().self_center().child(
-                                Icon::new(IconName::ArrowUp)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                        )
-                    })
-                    .when(!relative_time.is_empty(), |this| {
-                        this.child(
-                            div().flex_none().relative().top(px(0.75)).child(
-                                Label::new(relative_time)
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                        )
-                    })
-                    .when(!author_name.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .min_w_0()
-                                .max_w(rems(7.))
-                                .relative()
-                                .top(px(0.75))
-                                .child(
-                                    Label::new(author_name.clone())
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Muted)
-                                        .truncate(),
-                                ),
-                        )
+                    .child({
+                        let mut meta = h_flex()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap_1p5()
+                            .pl_1p5()
+                            .items_baseline()
+                            .when(is_unpushed, |this| {
+                                this.child(
+                                    div().self_center().flex_none().child(
+                                        Icon::new(IconName::ArrowUp)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    ),
+                                )
+                            })
+                            .when(!relative_time.is_empty(), |this| {
+                                this.child(
+                                    div().flex_none().relative().top(px(0.75)).child(
+                                        Label::new(relative_time)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .single_line(),
+                                    ),
+                                )
+                            })
+                            .when(!author_name.is_empty(), |this| {
+                                this.child(
+                                    div().flex_none().relative().top(px(0.75)).child(
+                                        Label::new(author_name.clone())
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .single_line(),
+                                    ),
+                                )
+                            });
+                        meta.style().flex_shrink = Some(1000.);
+                        meta
                     }),
             )
             .child(
                 h_flex()
-                    .flex_none()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .pl_1()
+                    .pr_1()
+                    .bg(overlay_bg)
                     .invisible()
                     .group_hover(row_group, |style| style.visible())
-                    .child(
-                        IconButton::new(("commit-history-diff", row_index), IconName::Diff)
-                            .icon_size(IconSize::XSmall)
-                            .tooltip(Tooltip::text(t!("View Diff")))
-                            .on_click({
-                                let repository = repository.downgrade();
-                                let workspace = self.workspace.clone();
-                                move |_, window, cx| {
-                                    CommitView::open(
-                                        sha.to_string(),
-                                        repository.clone(),
-                                        workspace.clone(),
-                                        None,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
+                    .when(commit == 0, |this| {
+                        this.child(
+                            IconButton::new(("commit-history-undo", row_index), IconName::Undo)
+                                .icon_size(IconSize::XSmall)
+                                .tooltip(Tooltip::text(t!("Undo Commit")))
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(git::Uncommit.boxed_clone(), cx);
                                     cx.stop_propagation();
-                                }
-                            }),
+                                }),
+                        )
+                    })
+                    .when(commit == 0 && is_unpushed, |this| {
+                        this.child(
+                            IconButton::new(("commit-history-push", row_index), IconName::ArrowUp)
+                                .icon_size(IconSize::XSmall)
+                                .tooltip(Tooltip::text(t!("Push")))
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(git::Push.boxed_clone(), cx);
+                                    cx.stop_propagation();
+                                }),
+                        )
+                    })
+                    .child(
+                        IconButton::new(
+                            ("commit-history-open-changes", row_index),
+                            IconName::DiffMultiple,
+                        )
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text(t!("Open All Changes")))
+                        .on_click({
+                            let sha = sha_string.clone();
+                            let repository = repository.downgrade();
+                            let workspace = self.workspace.clone();
+                            move |_, window, cx| {
+                                CommitView::open(
+                                    sha.clone(),
+                                    repository.clone(),
+                                    workspace.clone(),
+                                    None,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
+                        }),
                     )
                     .child(
                         IconButton::new(("commit-history-copy", row_index), IconName::Copy)
@@ -1171,25 +1217,33 @@ impl GitPanel {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_sha.clone()));
                                 cx.stop_propagation();
                             }),
-                    ),
+                    )
+                    .when_some(remote_commit_link, |this, (provider_name, url)| {
+                        this.child(
+                            IconButton::new(("commit-history-remote", row_index), IconName::Globe)
+                                .icon_size(IconSize::XSmall)
+                                .tooltip(Tooltip::text(t!(
+                                    "Open Commit on {provider}",
+                                    provider = provider_name
+                                )))
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(url.as_str());
+                                    cx.stop_propagation();
+                                }),
+                        )
+                    }),
             )
             .when(!has_context_menu, |this| {
-                this.tooltip(move |_, cx| {
-                    let description = if is_unpushed {
-                        SharedString::from(format!(
-                            "{} – {}",
-                            t!("Contains Unpushed Changes"),
-                            short_sha.clone(),
-                        ))
-                    } else {
-                        short_sha.clone()
-                    };
-                    let title = if is_expanded {
-                        t!("Hide Changed Files")
-                    } else {
-                        t!("Show Changed Files")
-                    };
-                    Tooltip::with_meta(title, None, description, cx)
+                this.hoverable_tooltip(move |window, cx| {
+                    GitPanelMessageTooltip::new(
+                        tooltip_panel.clone(),
+                        tooltip_sha.clone(),
+                        ref_names.clone(),
+                        tooltip_repository.clone(),
+                        window,
+                        cx,
+                    )
+                    .into()
                 })
             })
             .on_mouse_down(

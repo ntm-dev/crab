@@ -1197,6 +1197,14 @@ impl GitRepository for FakeGitRepository {
         async { Ok(git::repository::BaseCompare::default()) }.boxed()
     }
 
+    fn commit_stat(
+        &self,
+        _sha: String,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<git::repository::CommitStat>> {
+        async { Ok(git::repository::CommitStat::default()) }.boxed()
+    }
+
     fn merge_commits(
         &self,
         _path: String,

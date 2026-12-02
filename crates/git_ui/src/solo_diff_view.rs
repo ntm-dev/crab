@@ -352,10 +352,10 @@ impl SoloDiffView {
     }
 
     fn button_states(&self, cx: &App) -> SoloDiffButtonStates {
+        let prev_next = self.editor.read(cx).has_diff_hunks(cx);
         let editor = self.editor.read(cx).rhs_editor().read(cx);
         let multibuffer = editor.buffer().read(cx);
         let snapshot = multibuffer.snapshot(cx);
-        let prev_next = snapshot.diff_hunks().next().is_some();
         let mut selection = true;
 
         let mut ranges = editor
@@ -566,6 +566,10 @@ impl Item for SoloDiffView {
 
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.deactivated(window, cx);
+    }
+
+    fn text_compare_has_changes(&self, cx: &App) -> Option<bool> {
+        Some(self.editor.read(cx).has_diff_hunks(cx))
     }
 
     fn act_as_type<'a>(

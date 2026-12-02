@@ -183,6 +183,8 @@ impl VsCodeThemeConverter {
                 .background
                 .as_deref()
                 .map(Into::into),
+            menu_background: vscode_colors.dropdown.background.as_deref().map(Into::into),
+            menu_border: vscode_panel_border.as_deref().map(Into::into),
             surface_background: vscode_colors.panel.background.as_deref().map(Into::into),
             background: vscode_editor_background.as_deref().map(Into::into),
             element_background: vscode_colors.button.background.as_deref().map(Into::into),

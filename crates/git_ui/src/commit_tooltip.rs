@@ -4,7 +4,7 @@ use askpass::AskPassDelegate;
 use editor::hover_markdown_style;
 use futures::Future;
 use git::blame::BlameEntry;
-use git::repository::{LogSource, RepoPath};
+use git::repository::{CommitStat, LogSource, RepoPath};
 use git::{GitRemote, Oid, commit::ParsedCommitMessage};
 use git_ui_core::askpass_modal::AskPassModal;
 use git_ui_core::notifications::show_error_toast;
@@ -21,7 +21,7 @@ use std::hash::Hash;
 use theme_settings::ThemeSettings;
 use time::{OffsetDateTime, UtcOffset};
 use ui::{
-    Avatar, Chip, CopyButton, Divider, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*,
+    Avatar, CopyButton, Divider, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*,
     tooltip_container,
 };
 use util::ResultExt as _;
@@ -34,51 +34,84 @@ pub struct CommitDetails {
     pub author_email: SharedString,
     pub commit_time: OffsetDateTime,
     pub message: Option<ParsedCommitMessage>,
-    pub tag_names: Vec<SharedString>,
+    pub refs: Vec<CommitRef>,
     pub boundary: bool,
 }
 
-const MAX_COMMIT_TOOLTIP_TAG_CHIPS: usize = 2;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitRefKind {
+    Current,
+    Local,
+    Remote,
+    Tag,
+}
 
-pub(crate) fn commit_tag_chips(tag_names: &[SharedString]) -> Option<impl IntoElement> {
-    if tag_names.is_empty() {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRef {
+    pub name: SharedString,
+    pub kind: CommitRefKind,
+}
+
+impl CommitRef {
+    pub fn tag(name: SharedString) -> Self {
+        Self {
+            name,
+            kind: CommitRefKind::Tag,
+        }
+    }
+
+    pub fn from_git_ref(raw: &str, remote_names: &[SharedString]) -> Option<Self> {
+        let (name, kind) = if let Some(name) = raw.strip_prefix("HEAD -> ") {
+            (name, CommitRefKind::Current)
+        } else if let Some(name) = raw.strip_prefix("tag: ") {
+            (name, CommitRefKind::Tag)
+        } else if raw == "HEAD" {
+            return None;
+        } else if raw
+            .split_once('/')
+            .is_some_and(|(remote, _)| remote_names.iter().any(|name| name == remote))
+        {
+            (raw, CommitRefKind::Remote)
+        } else {
+            (raw, CommitRefKind::Local)
+        };
+        (!name.is_empty()).then(|| Self {
+            name: SharedString::from(name.to_string()),
+            kind,
+        })
+    }
+}
+
+pub(crate) fn commit_tag_chips(
+    refs: &[CommitRef],
+    remote_icon: IconName,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    if refs.is_empty() {
         return None;
     }
 
-    let (visible_tags, hidden_tags) =
-        tag_names.split_at(tag_names.len().min(MAX_COMMIT_TOOLTIP_TAG_CHIPS));
-
     Some(
-        h_flex().max_w(relative(0.6)).gap_1().child(
-            h_flex()
-                .gap_1()
-                .min_w_0()
-                .children(
-                    visible_tags
-                        .iter()
-                        .map(|tag_name| Chip::new(tag_name.clone()).truncate()),
-                )
-                .when(!hidden_tags.is_empty(), |this| {
-                    let hidden_tags = hidden_tags.to_vec();
-                    this.child(Chip::new(format!("+{}", hidden_tags.len())).tooltip(
-                        Tooltip::element(move |_window, cx| {
-                            v_flex()
-                                .gap_1()
-                                .children(itertools::Itertools::intersperse_with(
-                                    hidden_tags.iter().map(|tag_name| {
-                                        Label::new(tag_name.clone())
-                                            .size(LabelSize::Small)
-                                            .buffer_font(cx)
-                                            .into_any_element()
-                                    }),
-                                    || Divider::horizontal().into_any_element(),
-                                ))
-                                .into_any_element()
-                        }),
-                    ))
-                })
-                .child(Divider::vertical()),
-        ),
+        h_flex()
+            .gap_2()
+            .children(refs.iter().map(|commit_ref| {
+                let icon = match commit_ref.kind {
+                    CommitRefKind::Current => IconName::Target,
+                    CommitRefKind::Local => IconName::GitBranch,
+                    CommitRefKind::Remote => remote_icon,
+                    CommitRefKind::Tag => IconName::Tag,
+                };
+                h_flex()
+                    .gap_0p5()
+                    .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
+                    .child(
+                        Label::new(commit_ref.name.clone())
+                            .size(LabelSize::Small)
+                            .buffer_font(cx)
+                            .single_line(),
+                    )
+            }))
+            .child(Divider::vertical()),
     )
 }
 
@@ -152,6 +185,16 @@ impl<'a> CommitAvatar<'a> {
                 .border_color(border_color)
                 .into_any_element(),
         }
+    }
+
+    pub fn render_if_available(&'a self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        let border_color = cx.theme().colors().border_variant;
+        self.avatar(window, cx).map(|avatar| {
+            avatar
+                .when_some(self.size, |this, size| this.size(size))
+                .border_color(border_color)
+                .into_any_element()
+        })
     }
 
     pub fn avatar(&'a self, window: &mut Window, cx: &mut App) -> Option<Avatar> {
@@ -564,6 +607,8 @@ pub struct CommitTooltip {
     workspace: WeakEntity<Workspace>,
     line_change: Option<Entity<LineChangeState>>,
     blame: Option<BlameEntry>,
+    stat: Option<CommitStat>,
+    _stat_task: Task<()>,
 }
 
 impl CommitTooltip {
@@ -594,7 +639,7 @@ impl CommitTooltip {
                     .into(),
                 author_email: blame.author_mail.clone().unwrap_or("".to_string()).into(),
                 message: details,
-                tag_names,
+                refs: tag_names.into_iter().map(CommitRef::tag).collect(),
                 boundary: blame.boundary,
             },
             repository,
@@ -628,6 +673,18 @@ impl CommitTooltip {
                 cx,
             )
         });
+        let stat_receiver = repository.update(cx, |repository, cx| {
+            repository.commit_stat(commit.sha.to_string(), cx)
+        });
+        let stat_task = cx.spawn(async move |this, cx| {
+            if let Ok(Ok(stat)) = stat_receiver.await {
+                this.update(cx, |this, cx| {
+                    this.stat = Some(stat);
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
         Self {
             commit,
             repository,
@@ -636,15 +693,16 @@ impl CommitTooltip {
             markdown,
             line_change: None,
             blame: None,
+            stat: None,
+            _stat_task: stat_task,
         }
     }
 }
 
 impl Render for CommitTooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let avatar = CommitAvatar::from_commit_details(&self.commit)
-            .render(window, cx)
-            .into_any_element();
+        let avatar =
+            CommitAvatar::from_commit_details(&self.commit).render_if_available(window, cx);
         let message = self
             .commit
             .message
@@ -669,11 +727,12 @@ impl Render for CommitTooltip {
             author_email: self.commit.author_email.clone(),
             commit_time: self.commit.commit_time,
             details: self.commit.message.clone(),
-            tag_names: self.commit.tag_names.clone(),
+            refs: self.commit.refs.clone(),
             boundary: self.commit.boundary,
             blame: self.blame.clone(),
             repository: self.repository.clone(),
             workspace: self.workspace.clone(),
+            stat: self.stat.clone(),
         }
         .render(
             avatar,
@@ -692,17 +751,18 @@ pub(crate) struct CommitHover {
     pub author_email: SharedString,
     pub commit_time: OffsetDateTime,
     pub details: Option<ParsedCommitMessage>,
-    pub tag_names: Vec<SharedString>,
+    pub refs: Vec<CommitRef>,
     pub boundary: bool,
     pub blame: Option<BlameEntry>,
     pub repository: Entity<Repository>,
     pub workspace: WeakEntity<Workspace>,
+    pub stat: Option<CommitStat>,
 }
 
 impl CommitHover {
     pub(crate) fn render(
         self,
-        avatar: AnyElement,
+        avatar: Option<AnyElement>,
         message: AnyElement,
         scroll_handle: &ScrollHandle,
         line_change: Option<AnyElement>,
@@ -711,6 +771,7 @@ impl CommitHover {
     ) -> AnyElement {
         let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
         let message_max_height = window.line_height() * 12 + (ui_font_size / 0.4);
+        let message_max_width = (window.viewport_size().width * 0.66).max(px(500.));
         let boundary_notice = self
             .boundary
             .then(|| {
@@ -718,6 +779,7 @@ impl CommitHover {
             })
             .flatten();
         let header = self.render_header(avatar, cx);
+        let stat = self.render_stat(cx);
         let actions = self.render_actions(cx);
         let changes = self.render_changes(cx);
         let scroll_handle = scroll_handle.clone();
@@ -728,14 +790,16 @@ impl CommitHover {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     v_flex()
-                        .w(gpui::rems(30.))
+                        .min_w(gpui::rems(30.))
                         .child(header)
+                        .children(stat)
                         .children(boundary_notice)
                         .child(
                             div()
                                 .id("inline-blame-commit-message")
                                 .track_scroll(&scroll_handle)
                                 .py_1p5()
+                                .max_w(message_max_width)
                                 .max_h(message_max_height)
                                 .overflow_y_scroll()
                                 .child(message),
@@ -748,7 +812,7 @@ impl CommitHover {
         .into_any_element()
     }
 
-    fn render_header(&self, avatar: AnyElement, cx: &App) -> AnyElement {
+    fn render_header(&self, avatar: Option<AnyElement>, cx: &App) -> AnyElement {
         let colors = cx.theme().colors();
         let email: SharedString = self
             .author_email
@@ -778,15 +842,15 @@ impl CommitHover {
             .flex_wrap()
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(avatar)
+            .children(avatar)
             .child(
                 div()
                     .id("commit-author")
+                    .font_weight(gpui::FontWeight::BOLD)
                     .child(self.author_name.clone())
                     .when(!email.is_empty(), |this| {
                         let mailto = format!("mailto:{email}");
                         this.cursor_pointer()
-                            .text_color(colors.text_accent)
                             .tooltip(Tooltip::text(email.clone()))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
@@ -799,7 +863,7 @@ impl CommitHover {
                     .gap_1()
                     .text_color(colors.text_muted)
                     .child(
-                        Icon::new(IconName::Clock)
+                        Icon::new(IconName::HistoryRerun)
                             .size(IconSize::Small)
                             .color(Color::Muted),
                     )
@@ -807,6 +871,67 @@ impl CommitHover {
                     .child(div().italic().child(format!("({absolute})"))),
             )
             .into_any_element()
+    }
+
+    fn render_stat(&self, cx: &App) -> Option<AnyElement> {
+        let stat = self.stat.as_ref()?;
+        let files = stat.files_changed();
+        if files == 0 {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        let status = cx.theme().status();
+        let files_label: SharedString = if files == 1 {
+            t!("1 file changed").to_string().into()
+        } else {
+            t!("{count} files changed")
+                .replace("{count}", &files.to_string())
+                .into()
+        };
+        let count_label = |count: usize, one: &str, many: &str| -> SharedString {
+            if count == 1 {
+                one.to_string().into()
+            } else {
+                many.replace("{count}", &count.to_string()).into()
+            }
+        };
+        let additions = count_label(stat.additions, &t!("1 addition"), &t!("{count} additions"));
+        let deletions = count_label(stat.deletions, &t!("1 deletion"), &t!("{count} deletions"));
+        Some(
+            h_flex()
+                .py_1()
+                .gap_2()
+                .flex_wrap()
+                .text_color(colors.text_muted)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_color(status.created)
+                                .child(format!("+{}", stat.files_added)),
+                        )
+                        .child(
+                            div()
+                                .text_color(status.modified)
+                                .child(format!("~{}", stat.files_modified)),
+                        )
+                        .child(
+                            div()
+                                .text_color(status.deleted)
+                                .child(format!("-{}", stat.files_deleted)),
+                        ),
+                )
+                .child(div().italic().child(format!("({files_label})")))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().text_color(status.created).child(additions))
+                        .child(div().child(","))
+                        .child(div().text_color(status.deleted).child(deletions)),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_actions(&self, cx: &App) -> AnyElement {
@@ -820,6 +945,10 @@ impl CommitHover {
                 details.permalink.clone()?,
             ))
         });
+        let remote_icon = provider
+            .as_ref()
+            .map(|(name, _)| ui::git_hosting_provider_icon(name.as_str()))
+            .unwrap_or(IconName::GitBranch);
         let oid = self.sha.parse::<Oid>().ok();
         let blame_path = self
             .blame
@@ -837,27 +966,11 @@ impl CommitHover {
         h_flex()
             .py_1()
             .gap_1()
-            .flex_wrap()
+            .flex_nowrap()
             .items_center()
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
-            .children(commit_tag_chips(&self.tag_names))
-            .when_some(pull_request, |this, pr| {
-                this.child(
-                    Button::new("pull-request-button", format!("#{}", pr.number))
-                        .color(Color::Muted)
-                        .start_icon(
-                            Icon::new(IconName::PullRequest)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            cx.open_url(pr.url.as_str())
-                        }),
-                )
-                .child(Divider::vertical())
-            })
+            .children(commit_tag_chips(&self.refs, remote_icon, cx))
             .child(commit_sha_button(
                 "commit-sha-button",
                 sha.to_string(),
@@ -927,19 +1040,34 @@ impl CommitHover {
             })
             .when_some(provider, |this, (provider_name, url)| {
                 this.child(
-                    IconButton::new(
-                        "view-on-provider",
-                        ui::git_hosting_provider_icon(provider_name.as_str()),
+                    IconButton::new("view-on-provider", IconName::Globe)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text(t!(
+                            "View on {provider}",
+                            provider = provider_name
+                        )))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(url.as_str());
+                        }),
+                )
+            })
+            .when_some(pull_request, |this, pr| {
+                this.child(Divider::vertical()).child(
+                    Button::new(
+                        "pull-request-button",
+                        t!("PR #{number}", number = pr.number),
                     )
-                    .icon_size(IconSize::Small)
-                    .icon_color(Color::Muted)
-                    .tooltip(Tooltip::text(t!(
-                        "View on {provider}",
-                        provider = provider_name
-                    )))
+                    .color(Color::Muted)
+                    .start_icon(
+                        Icon::new(IconName::PullRequest)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        cx.open_url(url.as_str());
+                        cx.open_url(pr.url.as_str())
                     }),
                 )
             })
@@ -998,7 +1126,7 @@ fn commit_sha_button(
     Button::new(id, short_sha)
         .color(color)
         .start_icon(
-            Icon::new(IconName::FileGit)
+            Icon::new(IconName::GitCommit)
                 .size(IconSize::Small)
                 .color(Color::Muted),
         )

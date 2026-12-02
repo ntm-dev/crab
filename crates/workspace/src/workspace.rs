@@ -149,7 +149,8 @@ use task::{DebugScenario, SharedTaskContext, SpawnInTerminal};
 use theme::{ActiveTheme, ClientDecorationsExt, SystemAppearance};
 use theme_settings::ThemeSettings;
 pub use toolbar::{
-    PaneSearchBarCallbacks, Toolbar, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
+    MAX_INLINE_EDITOR_ACTIONS, PaneSearchBarCallbacks, Toolbar, ToolbarItemEvent,
+    ToolbarItemLocation, ToolbarItemView,
 };
 pub use ui;
 use ui::{Window, prelude::*};
@@ -3460,9 +3461,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
-        let restore_auxiliary_windows = self.restore_all_auxiliary_windows(window, cx);
+        let auxiliary_workspaces = self.auxiliary_workspaces(cx);
         cx.spawn_in(window, async move |this, cx| {
-            restore_auxiliary_windows.await;
             this.update(cx, |this, _| {
                 if close_intent == CloseIntent::CloseWindow {
                     this.removing = true;
@@ -3507,6 +3507,23 @@ impl Workspace {
                             .is_some()
                     })
                     .unwrap_or(false);
+            for (auxiliary_window, auxiliary_workspace) in auxiliary_workspaces {
+                let Ok(save) = auxiliary_window.update(cx, |_, window, cx| {
+                    auxiliary_workspace.update(cx, |workspace, cx| {
+                        workspace.save_all_internal(
+                            SaveIntent::Close,
+                            allow_hot_exit_serialization,
+                            window,
+                            cx,
+                        )
+                    })
+                }) else {
+                    continue;
+                };
+                if !save.await? {
+                    return Ok(false);
+                }
+            }
             let save_result = this
                 .update_in(cx, |this, window, cx| {
                     this.save_all_internal(
@@ -3526,6 +3543,11 @@ impl Workspace {
             {
                 this.update_in(cx, |this, window, cx| this.remove_from_session(window, cx))?
                     .await;
+            } else if save_result.as_ref().is_ok_and(|&res| res) {
+                this.update_in(cx, |this, window, cx| {
+                    this.serialize_workspace_internal(window, cx)
+                })?
+                .await;
             }
 
             save_result
@@ -4757,6 +4779,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.split_into_auxiliary_main(
+            Some(item.boxed_clone()),
+            split_direction,
+            None,
+            window,
+            cx,
+        ) {
+            return;
+        }
         let new_pane = self.split_pane(self.active_pane.clone(), split_direction, window, cx);
         self.add_item(new_pane, item, None, true, true, window, cx);
     }
@@ -5059,6 +5090,14 @@ impl Workspace {
         }
 
         let project_path = path.into();
+        if let Some(task) = self.split_path_into_auxiliary_main(
+            project_path.clone(),
+            allow_preview,
+            split_direction,
+            cx,
+        ) {
+            return task;
+        }
         let task = self.load_path(project_path.clone(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let (project_entry_id, build_item) = task.await?;
@@ -5275,10 +5314,13 @@ impl Workspace {
         let destination = match panes.get(action.destination) {
             Some(&destination) => destination.clone(),
             None => {
+                let direction = SplitDirection::Right;
+                if self.split_active_item_into_auxiliary_main(action.clone, direction, window, cx) {
+                    return;
+                }
                 if !action.clone && self.active_pane.read(cx).items_len() < 2 {
                     return;
                 }
-                let direction = SplitDirection::Right;
                 let split_off_pane = self
                     .find_pane_in_direction(direction, cx)
                     .unwrap_or_else(|| self.active_pane.clone());
@@ -5462,6 +5504,14 @@ impl Workspace {
         let destination = match self.find_pane_in_direction(action.direction, cx) {
             Some(destination) => destination,
             None => {
+                if self.split_active_item_into_auxiliary_main(
+                    action.clone,
+                    action.direction,
+                    window,
+                    cx,
+                ) {
+                    return;
+                }
                 if !action.clone && self.active_pane.read(cx).items_len() < 2 {
                     return;
                 }
@@ -5696,7 +5746,9 @@ impl Workspace {
                             .detach();
                     }
                     SplitMode::EmptyPane => {
-                        self.split_pane(pane.clone(), *direction, window, cx);
+                        if !self.split_into_auxiliary_main(None, *direction, None, window, cx) {
+                            self.split_pane(pane.clone(), *direction, window, cx);
+                        }
                     }
                     SplitMode::MovePane => {
                         self.split_and_move(pane.clone(), *direction, window, cx);
@@ -5809,6 +5861,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(item) = pane.read(cx).active_item()
+            && self.split_into_auxiliary_main(Some(item), direction, Some(pane.clone()), window, cx)
+        {
+            return;
+        }
         let Some(item) = pane.update(cx, |pane, cx| pane.take_active_item(window, cx)) else {
             return;
         };
@@ -5830,7 +5887,9 @@ impl Workspace {
         let Some(item) = pane.read(cx).active_item() else {
             return Task::ready(None);
         };
-        if !item.can_split(cx) {
+        if !item.can_split(cx)
+            || self.split_into_auxiliary_main(Some(item.boxed_clone()), direction, None, window, cx)
+        {
             return Task::ready(None);
         }
         let task = item.clone_on_split(self.database_id(), window, cx);
@@ -6342,9 +6401,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         window.set_window_always_on_top(always_on_top);
-        if !self.is_auxiliary()
-            && let Some(database_id) = self.database_id
-        {
+        if self.is_auxiliary() {
+            self.serialize_auxiliary_main(cx);
+        } else if let Some(database_id) = self.database_id {
             let db = WorkspaceDb::global(cx);
             cx.background_spawn(async move {
                 db.set_always_on_top(database_id, always_on_top)
@@ -6364,6 +6423,7 @@ impl Workspace {
 
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
         if self.is_auxiliary() {
+            self.serialize_auxiliary_main(cx);
             return Task::ready(());
         }
         let Some(display) = window.display(cx) else {
@@ -6428,12 +6488,16 @@ impl Workspace {
                 })
             })
             .collect::<Vec<_>>();
+        let auxiliary_item_tasks = self.flush_auxiliary_item_serialization(cx);
         let bounds_task = self.save_window_bounds(window, cx);
         let serialize_task = self.serialize_workspace_internal(window, cx);
         cx.background_spawn(async move {
             bounds_task.await;
             serialize_task.await;
             for result in futures::future::join_all(item_tasks).await {
+                result.log_err();
+            }
+            for result in futures::future::join_all(auxiliary_item_tasks).await {
                 result.log_err();
             }
         })
@@ -6510,34 +6574,13 @@ impl Workspace {
     }
 
     fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.is_auxiliary() {
+            self.serialize_auxiliary_main(cx);
+            return Task::ready(());
+        }
         let Some(database_id) = self.database_id() else {
             return Task::ready(());
         };
-
-        fn build_serialized_pane_group(
-            pane_group: &Member,
-            window: &mut Window,
-            cx: &mut App,
-        ) -> SerializedPaneGroup {
-            match pane_group {
-                Member::Axis(PaneAxis {
-                    axis,
-                    members,
-                    flexes,
-                    bounding_boxes: _,
-                }) => SerializedPaneGroup::Group {
-                    axis: SerializedAxis(*axis),
-                    children: members
-                        .iter()
-                        .map(|member| build_serialized_pane_group(member, window, cx))
-                        .collect::<Vec<_>>(),
-                    flexes: Some(flexes.lock().clone()),
-                },
-                Member::Pane(pane_handle) => {
-                    SerializedPaneGroup::Pane(serialize_pane_handle(pane_handle, window, cx))
-                }
-            }
-        }
 
         fn build_serialized_docks(
             this: &Workspace,
@@ -6568,7 +6611,9 @@ impl Workspace {
                     .user_toolchains(cx)
                     .unwrap_or_default();
 
-                let center_group = build_serialized_pane_group(&self.center.root, window, cx);
+                let center_group =
+                    build_serialized_pane_group(&self.center.root, None, window, cx);
+                let auxiliary_windows = self.serialize_auxiliary_windows(cx);
                 let docks = build_serialized_docks(self, window, cx);
                 let default_docks = (paths.is_empty()
                     && location == SerializedWorkspaceLocation::Local)
@@ -6604,6 +6649,9 @@ impl Workspace {
                             .log_err();
                     }
                     db.save_workspace(serialized_workspace).await;
+                    db.save_auxiliary_windows(database_id, auxiliary_windows)
+                        .await
+                        .log_err();
                 })
             }
             WorkspaceLocation::None => {
@@ -6697,6 +6745,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<Result<Vec<Option<Box<dyn ItemHandle>>>>> {
+        let auxiliary_windows = WorkspaceDb::global(cx)
+            .auxiliary_windows(serialized_workspace.id)
+            .log_err()
+            .unwrap_or_default();
         cx.spawn_in(window, async move |workspace, cx| {
             let recent_navigation_history = serialized_workspace.recent_navigation_history.clone();
             workspace.update(cx, |workspace, _| {
@@ -6779,6 +6831,24 @@ impl Workspace {
 
                 workspace.restoring_workspace = false;
                 cx.notify();
+            })?;
+
+            let auxiliary_items = Workspace::restore_serialized_auxiliary_windows(
+                workspace.clone(),
+                serialized_workspace.id,
+                auxiliary_windows,
+                cx,
+            )
+            .await;
+            cx.update(|_, cx| {
+                for item in auxiliary_items.into_iter().flatten() {
+                    if let Some(serializable_item_handle) = item.to_serializable_item_handle(cx) {
+                        item_ids_by_kind
+                            .entry(serializable_item_handle.serialized_item_kind())
+                            .or_insert(Vec::new())
+                            .push(item.item_id().as_u64() as ItemId);
+                    }
+                }
             })?;
 
             project
@@ -7410,7 +7480,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.centered_layout = !self.centered_layout;
-        if let Some(database_id) = self.database_id() {
+        if !self.is_auxiliary()
+            && let Some(database_id) = self.database_id()
+        {
             let db = WorkspaceDb::global(cx);
             let centered_layout = self.centered_layout;
             cx.background_spawn(async move {
@@ -9079,6 +9151,36 @@ actions!(
         RevealLogInFileManager
     ]
 );
+
+pub(crate) fn build_serialized_pane_group(
+    pane_group: &Member,
+    active_pane: Option<&Entity<Pane>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> SerializedPaneGroup {
+    match pane_group {
+        Member::Axis(PaneAxis {
+            axis,
+            members,
+            flexes,
+            bounding_boxes: _,
+        }) => SerializedPaneGroup::Group {
+            axis: SerializedAxis(*axis),
+            children: members
+                .iter()
+                .map(|member| build_serialized_pane_group(member, active_pane, window, cx))
+                .collect::<Vec<_>>(),
+            flexes: Some(flexes.lock().clone()),
+        },
+        Member::Pane(pane_handle) => {
+            let mut pane = serialize_pane_handle(pane_handle, window, cx);
+            if let Some(active_pane) = active_pane {
+                pane.active = pane_handle == active_pane;
+            }
+            SerializedPaneGroup::Pane(pane)
+        }
+    }
+}
 
 fn serialize_pane_handle(
     pane_handle: &Entity<Pane>,

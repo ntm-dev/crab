@@ -8,6 +8,8 @@ use std::sync::Arc;
 use ui::prelude::*;
 use ui::{h_flex, v_flex};
 
+pub const MAX_INLINE_EDITOR_ACTIONS: usize = 9;
+
 pub struct PaneSearchBarCallbacks {
     pub setup_search_bar:
         fn(Option<Arc<LanguageRegistry>>, &Entity<Toolbar>, &mut Window, &mut App),

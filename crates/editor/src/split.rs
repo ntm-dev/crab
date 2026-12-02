@@ -564,6 +564,17 @@ impl SplittableEditor {
         self.lhs.as_ref().map(|s| &s.editor)
     }
 
+    pub fn has_diff_hunks(&self, cx: &App) -> bool {
+        self.rhs_editor
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .snapshot(cx)
+            .diff_hunks()
+            .next()
+            .is_some()
+    }
+
     pub fn update_editors(
         &self,
         cx: &mut Context<Self>,

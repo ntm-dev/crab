@@ -347,8 +347,7 @@ impl BlameRenderer for GitBlameRenderer {
             author_email_for_avatar,
             details.as_ref().and_then(|it| it.remote.as_ref()),
         )
-        .render(window, cx)
-        .into_any_element();
+        .render_if_available(window, cx);
 
         let link_color = cx.theme().colors().text_accent;
         let markdown_style = {
@@ -405,11 +404,15 @@ impl BlameRenderer for GitBlameRenderer {
                 author_email,
                 commit_time,
                 details,
-                tag_names,
+                refs: tag_names
+                    .into_iter()
+                    .map(crate::commit_tooltip::CommitRef::tag)
+                    .collect(),
                 boundary: blame.boundary,
                 blame: Some(blame),
                 repository,
                 workspace,
+                stat: None,
             }
             .render(avatar, message, &scroll_handle, line_change, window, cx),
         )

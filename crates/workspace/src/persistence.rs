@@ -54,7 +54,9 @@ use model::{
     SerializedPaneGroup, SerializedWorkspace,
 };
 
-use self::model::{DockStructure, SerializedWorkspaceLocation, SessionWorkspace};
+use self::model::{
+    DockStructure, SerializedAuxiliaryWindow, SerializedWorkspaceLocation, SessionWorkspace,
+};
 
 // https://www.sqlite.org/limits.html
 // > <..> the maximum value of a host parameter number is SQLITE_MAX_VARIABLE_NUMBER,
@@ -75,7 +77,7 @@ fn contains_wsl_path(paths: &PathList) -> bool {
             .any(|path| util::paths::WslPath::from_path(path).is_some())
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SerializedAxis(pub(crate) gpui::Axis);
 impl sqlez::bindable::StaticColumnCount for SerializedAxis {}
 impl sqlez::bindable::Bind for SerializedAxis {
@@ -208,7 +210,7 @@ pub async fn write_default_window_bounds(
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub enum WindowBoundsJson {
     Windowed {
         x: i32,
@@ -1067,6 +1069,15 @@ impl Domain for WorkspaceDb {
         ),
         sql!(
             ALTER TABLE workspaces ADD COLUMN always_on_top INTEGER;
+        ),
+        sql!(
+            CREATE TABLE auxiliary_windows (
+                workspace_id INTEGER PRIMARY KEY,
+                state TEXT NOT NULL,
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                ON DELETE CASCADE
+                ON UPDATE CASCADE
+            ) STRICT;
         ),
     ];
 
@@ -2480,6 +2491,50 @@ impl WorkspaceDb {
     }
 
     query! {
+        async fn delete_auxiliary_windows(workspace_id: WorkspaceId) -> Result<()> {
+            DELETE FROM auxiliary_windows
+            WHERE workspace_id = ?
+        }
+    }
+
+    query! {
+        async fn insert_auxiliary_windows(workspace_id: WorkspaceId, state: String) -> Result<()> {
+            INSERT OR REPLACE INTO auxiliary_windows(workspace_id, state)
+            VALUES (?1, ?2)
+        }
+    }
+
+    query! {
+        fn auxiliary_windows_state(workspace_id: WorkspaceId) -> Result<Option<String>> {
+            SELECT state
+            FROM auxiliary_windows
+            WHERE workspace_id = ?
+        }
+    }
+
+    pub(crate) async fn save_auxiliary_windows(
+        &self,
+        workspace_id: WorkspaceId,
+        windows: Vec<SerializedAuxiliaryWindow>,
+    ) -> Result<()> {
+        if windows.is_empty() {
+            return self.delete_auxiliary_windows(workspace_id).await;
+        }
+        let state = serde_json::to_string(&windows)?;
+        self.insert_auxiliary_windows(workspace_id, state).await
+    }
+
+    pub(crate) fn auxiliary_windows(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<SerializedAuxiliaryWindow>> {
+        match self.auxiliary_windows_state(workspace_id)? {
+            Some(state) => Ok(serde_json::from_str(&state)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    query! {
         pub(crate) async fn set_centered_layout(workspace_id: WorkspaceId, centered_layout: bool) -> Result<()> {
             UPDATE workspaces
             SET centered_layout = ?2
@@ -3329,6 +3384,95 @@ mod tests {
 
         db.set_always_on_top(id, false).await.unwrap();
         assert_eq!(db.always_on_top(id).unwrap(), Some(false));
+    }
+
+    #[gpui::test]
+    async fn test_auxiliary_windows_round_trip() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_auxiliary_windows_round_trip").await;
+        let id = db.next_id().await.unwrap();
+        db.save_workspace(SerializedWorkspace {
+            id,
+            paths: PathList::new(&["/tmp/auxiliary-windows"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Local,
+            center_group: Default::default(),
+            window_bounds: None,
+            display: None,
+            docks: Default::default(),
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            centered_layout: false,
+            session_id: None,
+            window_id: None,
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        })
+        .await;
+        assert_eq!(db.auxiliary_windows(id).unwrap(), Vec::new());
+
+        let windows = vec![
+            SerializedAuxiliaryWindow {
+                bounds: WindowBoundsJson::Windowed {
+                    x: 10,
+                    y: 20,
+                    width: 800,
+                    height: 600,
+                },
+                display: Some(Uuid::from_u128(7)),
+                compact: true,
+                always_on_top: true,
+                center_group: SerializedPaneGroup::Pane(SerializedPane::new(
+                    vec![SerializedItem::new("Terminal", 5, true, false)],
+                    true,
+                    0,
+                )),
+            },
+            SerializedAuxiliaryWindow {
+                bounds: WindowBoundsJson::Maximized {
+                    x: 0,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                },
+                display: None,
+                compact: false,
+                always_on_top: false,
+                center_group: SerializedPaneGroup::Group {
+                    axis: SerializedAxis(Axis::Horizontal),
+                    flexes: Some(vec![0.5, 0.5]),
+                    children: vec![
+                        SerializedPaneGroup::Pane(SerializedPane::new(
+                            vec![SerializedItem::new("Editor", 1, true, false)],
+                            true,
+                            0,
+                        )),
+                        SerializedPaneGroup::Pane(SerializedPane::new(
+                            vec![
+                                SerializedItem::new("Editor", 2, false, false),
+                                SerializedItem::new("Editor", 3, true, true),
+                            ],
+                            false,
+                            1,
+                        )),
+                    ],
+                },
+            },
+        ];
+        db.save_auxiliary_windows(id, windows.clone())
+            .await
+            .unwrap();
+        assert_eq!(db.auxiliary_windows(id).unwrap(), windows);
+
+        db.save_auxiliary_windows(id, windows[..1].to_vec())
+            .await
+            .unwrap();
+        assert_eq!(db.auxiliary_windows(id).unwrap(), windows[..1].to_vec());
+
+        db.save_auxiliary_windows(id, Vec::new()).await.unwrap();
+        assert_eq!(db.auxiliary_windows(id).unwrap(), Vec::new());
+        assert_eq!(db.auxiliary_windows_state(id).unwrap(), None::<String>);
     }
 
     #[gpui::test]

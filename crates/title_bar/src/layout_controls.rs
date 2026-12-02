@@ -2,7 +2,8 @@ use gpui::{Action, Anchor, Context, IntoElement, Window};
 use i18n::t;
 use settings::{ActivityBarPosition, BottomDockLayout, Settings as _, update_settings_file};
 use ui::{
-    ContextMenu, IconButton, IconName, IconPosition, IconSize, PopoverMenu, Tooltip, prelude::*,
+    ContextMenu, Divider, IconButton, IconName, IconPosition, IconSize, PopoverMenu, Tooltip,
+    prelude::*,
 };
 use workspace::{
     ActivityBarSettings, DisableCompactAuxiliaryWindow, DisableWindowAlwaysOnTop,
@@ -124,6 +125,49 @@ impl TitleBar {
                 Box::new(EnableWindowAlwaysOnTop),
             )
         }
+    }
+
+    pub(crate) fn render_compact_editor_actions(&self, cx: &App) -> Option<impl IntoElement> {
+        let item = self
+            .workspace
+            .upgrade()?
+            .read(cx)
+            .active_pane()
+            .read(cx)
+            .active_item()?;
+        let has_changes = item.text_compare_has_changes(cx)?;
+        let button = |id: &'static str, icon, label: SharedString, action_name: &str| {
+            let action = cx.build_action(action_name, None).ok();
+            let tooltip_action = action.as_ref().map(|action| action.boxed_clone());
+            let item = item.boxed_clone();
+            layout_control_button(id, icon)
+                .disabled(!has_changes || action.is_none())
+                .tooltip(move |_, cx| match &tooltip_action {
+                    Some(action) => Tooltip::for_action(label.clone(), action.as_ref(), cx),
+                    None => Tooltip::simple(label.clone(), cx),
+                })
+                .on_click(move |_, window, cx| {
+                    if let Some(action) = &action {
+                        item.relay_action(action.boxed_clone(), window, cx);
+                    }
+                })
+        };
+        Some(
+            h_flex()
+                .child(button(
+                    "title-bar-previous-change",
+                    IconName::ArrowUp,
+                    t!("Previous Change"),
+                    "editor::GoToPreviousHunk",
+                ))
+                .child(button(
+                    "title-bar-next-change",
+                    IconName::ArrowDown,
+                    t!("Next Change"),
+                    "editor::GoToHunk",
+                ))
+                .child(Divider::vertical().h(ui::scaled_px(16.)).mx_1()),
+        )
     }
 
     pub(crate) fn render_compact_control(&self, compact: bool) -> impl IntoElement {

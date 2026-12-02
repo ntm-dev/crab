@@ -86,6 +86,22 @@ impl QuickActionBar {
     fn get_toolbar_item_location(&self) -> ToolbarItemLocation {
         ToolbarItemLocation::Hidden
     }
+
+    pub fn primary_action_count(&self, cx: &App) -> usize {
+        let Some(editor) = self.active_editor(cx) else {
+            return 0;
+        };
+        let editor_value = editor.read(cx);
+        let preview = self.has_preview_button(cx);
+        let search = editor.buffer_kind(cx) == ItemBufferKind::Singleton;
+        let code_actions = editor_value.code_actions_enabled_for_toolbar(cx);
+        let selections = editor_value.selection_menu_enabled(cx);
+        [preview, search, code_actions, selections]
+            .into_iter()
+            .filter(|visible| *visible)
+            .count()
+            + 1
+    }
 }
 
 impl Render for QuickActionBar {

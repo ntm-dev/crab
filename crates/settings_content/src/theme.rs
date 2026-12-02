@@ -635,6 +635,18 @@ pub struct ThemeColorsContent {
     #[serde(rename = "elevated_surface.background")]
     pub elevated_surface_background: Option<ThemeColor>,
 
+    /// Background color. Used for native-style popover menus, usually translucent.
+    #[serde(rename = "menu.background")]
+    pub menu_background: Option<ThemeColor>,
+
+    /// Border color. Used for the hairline around native-style popover menus.
+    #[serde(rename = "menu.border")]
+    pub menu_border: Option<ThemeColor>,
+
+    /// Shadow color. Used for the drop shadow under native-style popover menus.
+    #[serde(rename = "menu.shadow")]
+    pub menu_shadow: Option<ThemeColor>,
+
     /// Background Color. Used for grounded surfaces like a panel or tab.
     #[serde(rename = "surface.background")]
     pub surface_background: Option<ThemeColor>,

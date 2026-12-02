@@ -15,28 +15,37 @@ enum PreviewTarget {
 }
 
 impl QuickActionBar {
+    fn preview_target(&self, cx: &App) -> Option<PreviewTarget> {
+        let active_item = self.active_item.as_ref()?;
+        let editor = active_item.act_as::<Editor>(cx);
+
+        if let Some(editor) = &editor
+            && MarkdownPreviewView::is_markdown_file(editor, cx)
+        {
+            Some(PreviewTarget::Markdown(editor.clone()))
+        } else if let Some(buffer) = active_item.act_as::<MultiBuffer>(cx)
+            && SvgPreviewView::is_svg_file(&buffer, cx)
+        {
+            Some(PreviewTarget::Svg(buffer))
+        } else if let Some(editor) = editor
+            && TabularDataPreviewPane::is_tabular_data_file(&editor, cx)
+        {
+            Some(PreviewTarget::TabularData(editor))
+        } else {
+            None
+        }
+    }
+
+    pub fn has_preview_button(&self, cx: &App) -> bool {
+        self.preview_target(cx).is_some()
+    }
+
     pub fn render_preview_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Resolve against this toolbar's own pane item rather than the
         // workspace's focused item, so each pane's button reflects and
         // targets the content of the pane it belongs to.
         let active_item = self.active_item.as_ref()?;
-        let editor = active_item.act_as::<Editor>(cx);
-
-        let preview_target = if let Some(editor) = &editor
-            && MarkdownPreviewView::is_markdown_file(editor, cx)
-        {
-            PreviewTarget::Markdown(editor.clone())
-        } else if let Some(buffer) = active_item.act_as::<MultiBuffer>(cx)
-            && SvgPreviewView::is_svg_file(&buffer, cx)
-        {
-            PreviewTarget::Svg(buffer)
-        } else if let Some(editor) = editor
-            && TabularDataPreviewPane::is_tabular_data_file(&editor, cx)
-        {
-            PreviewTarget::TabularData(editor)
-        } else {
-            return None;
-        };
+        let preview_target = self.preview_target(cx)?;
 
         let (button_id, tooltip_text, open_action_for_tooltip) = match &preview_target {
             PreviewTarget::Markdown(_) => (

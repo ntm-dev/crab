@@ -1,15 +1,19 @@
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Entity, Render, Subscription, WeakEntity, Window,
-    WindowBounds, WindowHandle, px, size,
+    AnyWindowHandle, App, AsyncWindowContext, Bounds, Context, Entity, Render, Subscription, Task,
+    WeakEntity, Window, WindowBounds, WindowHandle, px, size,
 };
+use project::ProjectPath;
 use ui::prelude::*;
 use util::ResultExt;
+use uuid::Uuid;
 
 use crate::{
     CloseWindow, DisableCompactAuxiliaryWindow, DisableWindowAlwaysOnTop,
     EnableCompactAuxiliaryWindow, EnableWindowAlwaysOnTop, Event as WorkspaceEvent, ItemHandle,
-    Pane, TabBarSettings, ToggleCompactAuxiliaryWindow, ToggleWindowAlwaysOnTop, Workspace,
+    Pane, PaneGroup, SplitDirection, TabBarSettings, ToggleCompactAuxiliaryWindow,
+    ToggleWindowAlwaysOnTop, Workspace, WorkspaceId, build_serialized_pane_group,
     client_side_decorations,
+    persistence::model::{SerializedAuxiliaryWindow, SerializedPaneGroup},
 };
 use settings::Settings as _;
 
@@ -51,29 +55,40 @@ pub struct AuxiliaryWindow {
 
 impl AuxiliaryWindow {
     fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscription =
-            cx.subscribe_in(&workspace, window, |_, workspace, event, window, cx| {
-                match event {
-                    WorkspaceEvent::ItemRemoved { .. } | WorkspaceEvent::PaneRemoved => {
-                        if workspace.read(cx).items(cx).next().is_none() {
-                            window.remove_window();
-                        }
+        let subscription = cx.subscribe_in(
+            &workspace,
+            window,
+            |_, workspace, event, window, cx| match event {
+                WorkspaceEvent::ItemRemoved { .. } | WorkspaceEvent::PaneRemoved => {
+                    if workspace.read(cx).items(cx).next().is_none() {
+                        window.remove_window();
                     }
-                    WorkspaceEvent::PaneAdded(_) => {
+                }
+                WorkspaceEvent::PaneAdded(_) => {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.set_auxiliary_compact(false, cx)
+                    });
+                }
+                WorkspaceEvent::ItemAdded { .. } | WorkspaceEvent::ActiveItemChanged => {
+                    if workspace.read(cx).active_pane().read(cx).items_len() > 1 {
                         workspace.update(cx, |workspace, cx| {
                             workspace.set_auxiliary_compact(false, cx)
                         });
                     }
-                    WorkspaceEvent::ItemAdded { .. } | WorkspaceEvent::ActiveItemChanged => {
-                        if workspace.read(cx).active_pane().read(cx).items_len() > 1 {
-                            workspace.update(cx, |workspace, cx| {
-                                workspace.set_auxiliary_compact(false, cx)
-                            });
-                        }
-                    }
-                    _ => {}
                 }
-            });
+                _ => {}
+            },
+        );
+        let mut subscriptions = vec![subscription];
+        if let Some(main) = workspace
+            .read(cx)
+            .auxiliary_main()
+            .and_then(|main| main.workspace.upgrade())
+        {
+            subscriptions.push(cx.observe_release_in(&main, window, |_, _, window, _| {
+                window.remove_window();
+            }));
+        }
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |this, cx| {
@@ -84,12 +99,26 @@ impl AuxiliaryWindow {
         });
         Self {
             workspace,
-            _subscriptions: vec![subscription],
+            _subscriptions: subscriptions,
         }
     }
 
     pub fn workspace(&self) -> &Entity<Workspace> {
         &self.workspace
+    }
+
+    fn serialize(&self, window: &mut Window, cx: &mut App) -> SerializedAuxiliaryWindow {
+        let workspace = self.workspace.read(cx);
+        let root = workspace.center.root.clone();
+        let active_pane = workspace.active_pane().clone();
+        let compact = workspace.is_auxiliary_compact();
+        SerializedAuxiliaryWindow {
+            bounds: window.inner_window_bounds().into(),
+            display: window.display(cx).and_then(|display| display.uuid().ok()),
+            compact,
+            always_on_top: window.is_window_always_on_top(),
+            center_group: build_serialized_pane_group(&root, Some(&active_pane), window, cx),
+        }
     }
 
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
@@ -237,6 +266,7 @@ impl Workspace {
                 cx.notify();
             });
         }
+        self.serialize_auxiliary_main(cx);
         cx.notify();
     }
 
@@ -264,6 +294,38 @@ impl Workspace {
         if !item.can_split(cx) {
             return;
         }
+        let always_on_top = window.is_window_always_on_top();
+        let Some((auxiliary, auxiliary_workspace)) =
+            self.open_auxiliary_window(None, None, always_on_top, window, cx)
+        else {
+            return;
+        };
+        let move_from = move_item.then(|| (window.window_handle(), source_pane));
+        let task = clone_item_into_window(
+            item,
+            self.database_id,
+            auxiliary.into(),
+            move |_, cx| Some(auxiliary_workspace.read(cx).active_pane().clone()),
+            move_from,
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            if !task.await? {
+                auxiliary.update(cx, |_, window, _| window.remove_window())?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn open_auxiliary_window(
+        &mut self,
+        window_bounds: Option<WindowBounds>,
+        display_uuid: Option<Uuid>,
+        always_on_top: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(WindowHandle<AuxiliaryWindow>, Entity<Workspace>)> {
         let main = match self.auxiliary_main.clone() {
             Some(main) => main,
             None => AuxiliaryMain {
@@ -271,36 +333,34 @@ impl Workspace {
                 workspace: self.weak_self.clone(),
             },
         };
-        let Some(main_workspace) = main.workspace.upgrade() else {
-            return;
-        };
+        let main_workspace = main.workspace.upgrade()?;
         let display = window.display(cx);
-        let display_uuid = display.as_ref().and_then(|display| display.uuid().ok());
+        let display_uuid =
+            display_uuid.or_else(|| display.as_ref().and_then(|display| display.uuid().ok()));
         let mut options = (self.app_state.build_window_options)(display_uuid, cx);
-        options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
-            display.map(|display| display.id()),
-            size(px(AUXILIARY_WINDOW_SIZE.0), px(AUXILIARY_WINDOW_SIZE.1)),
-            cx,
-        )));
+        options.window_bounds = Some(window_bounds.unwrap_or_else(|| {
+            WindowBounds::Windowed(Bounds::centered(
+                display.map(|display| display.id()),
+                size(px(AUXILIARY_WINDOW_SIZE.0), px(AUXILIARY_WINDOW_SIZE.1)),
+                cx,
+            ))
+        }));
         let project = self.project.clone();
         let app_state = self.app_state.clone();
-        let always_on_top = window.is_window_always_on_top();
-        let Some(auxiliary) = cx
+        let database_id = self.database_id;
+        let auxiliary = cx
             .open_window(options, move |window, cx| {
                 if always_on_top {
                     window.set_window_always_on_top(true);
                 }
                 let workspace = cx.new(|cx| {
-                    let mut workspace = Workspace::new(None, project, app_state, window, cx);
+                    let mut workspace = Workspace::new(database_id, project, app_state, window, cx);
                     workspace.make_auxiliary(main, window, cx);
                     workspace
                 });
                 cx.new(|cx| AuxiliaryWindow::new(workspace, window, cx))
             })
-            .log_err()
-        else {
-            return;
-        };
+            .log_err()?;
         if main_workspace == cx.entity() {
             self.auxiliary_windows.push(auxiliary);
         } else {
@@ -308,31 +368,222 @@ impl Workspace {
                 main_workspace.auxiliary_windows.push(auxiliary);
             });
         }
+        let auxiliary_workspace = auxiliary.read(cx).ok()?.workspace.clone();
+        Some((auxiliary, auxiliary_workspace))
+    }
 
-        let item_id = item.item_id();
-        cx.spawn_in(window, async move |_, cx| {
-            let clone = auxiliary
-                .update(cx, |_, window, cx| item.clone_on_split(None, window, cx))?
-                .await;
-            let Some(clone) = clone else {
-                auxiliary.update(cx, |_, window, _| window.remove_window())?;
-                return anyhow::Ok(());
+    pub(crate) async fn restore_serialized_auxiliary_windows(
+        workspace: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        states: Vec<SerializedAuxiliaryWindow>,
+        cx: &mut AsyncWindowContext,
+    ) -> Vec<Option<Box<dyn ItemHandle>>> {
+        let mut restored_items = Vec::new();
+        if states.is_empty() {
+            return restored_items;
+        }
+        for state in states {
+            let SerializedAuxiliaryWindow {
+                bounds,
+                display,
+                compact,
+                always_on_top,
+                center_group,
+            } = state;
+            let Some((auxiliary, auxiliary_workspace)) = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_auxiliary_window(
+                        Some(bounds.into()),
+                        display,
+                        always_on_top,
+                        window,
+                        cx,
+                    )
+                })
+                .ok()
+                .flatten()
+            else {
+                continue;
             };
-            auxiliary.update(cx, |auxiliary, window, cx| {
-                let pane = auxiliary.workspace.read(cx).active_pane().clone();
-                pane.update(cx, |pane, cx| {
-                    pane.add_item(clone, true, true, None, window, cx);
-                });
-                window.activate_window();
-            })?;
-            if move_item {
-                source_pane.update_in(cx, |pane, window, cx| {
-                    pane.remove_item(item_id, false, true, window, cx);
-                })?;
+            let task = auxiliary.update(cx, |_, window, cx| {
+                window.spawn(cx, async move |cx| {
+                    restore_auxiliary_center(
+                        auxiliary_workspace,
+                        workspace_id,
+                        center_group,
+                        compact,
+                        cx,
+                    )
+                    .await
+                })
+            });
+            match task {
+                Ok(task) => match task.await {
+                    Some(items) => restored_items.extend(items),
+                    None => {
+                        auxiliary
+                            .update(cx, |_, window, _| window.remove_window())
+                            .log_err();
+                    }
+                },
+                Err(error) => log::error!("failed to restore auxiliary window: {error:#}"),
             }
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+        }
+        cx.update(|window, _| window.activate_window()).log_err();
+        restored_items
+    }
+
+    pub(crate) fn auxiliary_workspaces(
+        &self,
+        cx: &App,
+    ) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
+        self.auxiliary_windows
+            .iter()
+            .filter_map(|auxiliary| {
+                let workspace = auxiliary.read(cx).ok()?.workspace.clone();
+                Some(((*auxiliary).into(), workspace))
+            })
+            .collect()
+    }
+
+    pub(crate) fn serialize_auxiliary_main(&self, cx: &mut App) {
+        let Some(main) = self.auxiliary_main.clone() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            main.window
+                .update(cx, |_, window, cx| {
+                    main.workspace.update(cx, |workspace, cx| {
+                        workspace.serialize_workspace(window, cx)
+                    })
+                })
+                .ok();
+        });
+    }
+
+    pub(crate) fn serialize_auxiliary_windows(
+        &self,
+        cx: &mut App,
+    ) -> Vec<SerializedAuxiliaryWindow> {
+        self.auxiliary_windows
+            .iter()
+            .filter_map(|auxiliary| {
+                auxiliary
+                    .update(cx, |auxiliary, window, cx| auxiliary.serialize(window, cx))
+                    .ok()
+            })
+            .collect()
+    }
+
+    pub(crate) fn flush_auxiliary_item_serialization(
+        &self,
+        cx: &mut App,
+    ) -> Vec<Task<anyhow::Result<()>>> {
+        let mut tasks = Vec::new();
+        for (_, workspace) in self.auxiliary_workspaces(cx) {
+            workspace.update(cx, |workspace, cx| {
+                let items = workspace
+                    .panes
+                    .iter()
+                    .flat_map(|pane| pane.read(cx).items())
+                    .filter_map(|item| item.to_serializable_item_handle(cx))
+                    .collect::<Vec<_>>();
+                for item in items {
+                    if let Some(task) = item.serialize(workspace, false, cx) {
+                        tasks.push(task);
+                    }
+                }
+            });
+        }
+        tasks
+    }
+
+    fn compact_auxiliary_main(&self) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+        if !self.auxiliary_compact {
+            return None;
+        }
+        let main = self.auxiliary_main.as_ref()?;
+        Some((main.window, main.workspace.upgrade()?))
+    }
+
+    pub(crate) fn split_into_auxiliary_main(
+        &mut self,
+        item: Option<Box<dyn ItemHandle>>,
+        direction: SplitDirection,
+        move_from: Option<Entity<Pane>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((main_window, main_workspace)) = self.compact_auxiliary_main() else {
+            return false;
+        };
+        if item.as_ref().is_some_and(|item| !item.can_split(cx)) {
+            return false;
+        }
+        let database_id = main_workspace.read(cx).database_id();
+        let move_from = move_from.map(|pane| (window.window_handle(), pane));
+        let target_pane = move |window: &mut Window, cx: &mut App| {
+            Some(main_workspace.update(cx, |workspace, cx| {
+                let pane = workspace.active_pane().clone();
+                workspace.split_pane(pane, direction, window, cx)
+            }))
+        };
+        cx.defer(move |cx| match item {
+            Some(item) => {
+                clone_item_into_window(item, database_id, main_window, target_pane, move_from, cx)
+                    .detach_and_log_err(cx)
+            }
+            None => {
+                main_window
+                    .update(cx, |_, window, cx| {
+                        target_pane(window, cx);
+                        window.activate_window();
+                    })
+                    .log_err();
+            }
+        });
+        true
+    }
+
+    pub(crate) fn split_active_item_into_auxiliary_main(
+        &mut self,
+        clone: bool,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pane = self.active_pane.clone();
+        let Some(item) = pane.read(cx).active_item() else {
+            return false;
+        };
+        let move_from = (!clone).then_some(pane);
+        self.split_into_auxiliary_main(Some(item), direction, move_from, window, cx)
+    }
+
+    pub(crate) fn split_path_into_auxiliary_main(
+        &self,
+        path: ProjectPath,
+        allow_preview: bool,
+        split_direction: Option<SplitDirection>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<anyhow::Result<Box<dyn ItemHandle>>>> {
+        let (main_window, main_workspace) = self.compact_auxiliary_main()?;
+        Some(cx.spawn(async move |_, cx| {
+            main_window
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    main_workspace.update(cx, |workspace, cx| {
+                        workspace.split_path_preview(
+                            path,
+                            allow_preview,
+                            split_direction,
+                            window,
+                            cx,
+                        )
+                    })
+                })?
+                .await
+        }))
     }
 
     pub(crate) fn restore_auxiliary_window(
@@ -384,24 +635,71 @@ impl Workspace {
             anyhow::Ok(())
         })
     }
+}
 
-    pub(crate) fn restore_all_auxiliary_windows(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Task<()> {
-        let tasks = self
-            .auxiliary_windows
-            .clone()
-            .into_iter()
-            .map(|auxiliary| self.restore_auxiliary_window(auxiliary, window, cx))
-            .collect::<Vec<_>>();
-        cx.spawn(async move |_, _| {
-            for task in tasks {
-                task.await.log_err();
-            }
+async fn restore_auxiliary_center(
+    workspace: Entity<Workspace>,
+    workspace_id: WorkspaceId,
+    center_group: SerializedPaneGroup,
+    compact: bool,
+    cx: &mut AsyncWindowContext,
+) -> Option<Vec<Option<Box<dyn ItemHandle>>>> {
+    let project = cx
+        .update(|_, cx| workspace.read(cx).project().clone())
+        .ok()?;
+    let (root, active_pane, items) = center_group
+        .deserialize(&project, workspace_id, workspace.downgrade(), cx)
+        .await?;
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.remove_panes(workspace.center.root.clone(), window, cx);
+            workspace.center = PaneGroup::with_root(root);
+            workspace.center.set_is_center(true);
+            workspace.center.mark_positions(cx);
+            let active_pane = active_pane.unwrap_or_else(|| workspace.center.first_pane());
+            workspace.set_active_pane(&active_pane, window, cx);
+            workspace.set_auxiliary_compact(compact, cx);
         })
-    }
+    })
+    .ok()?;
+    Some(items)
+}
+
+fn clone_item_into_window(
+    item: Box<dyn ItemHandle>,
+    database_id: Option<WorkspaceId>,
+    target_window: AnyWindowHandle,
+    target_pane: impl FnOnce(&mut Window, &mut App) -> Option<Entity<Pane>> + 'static,
+    move_from: Option<(AnyWindowHandle, Entity<Pane>)>,
+    cx: &mut App,
+) -> Task<anyhow::Result<bool>> {
+    let item_id = item.item_id();
+    cx.spawn(async move |cx| {
+        let clone = target_window
+            .update(cx, |_, window, cx| {
+                item.clone_on_split(database_id, window, cx)
+            })?
+            .await;
+        let Some(clone) = clone else {
+            return Ok(false);
+        };
+        target_window.update(cx, |_, window, cx| {
+            if let Some(pane) = target_pane(window, cx) {
+                pane.update(cx, |pane, cx| {
+                    pane.add_item(clone, true, true, None, window, cx);
+                });
+            }
+            window.activate_window();
+        })?;
+        if let Some((source_window, source_pane)) = move_from {
+            source_window.update(cx, |_, window, cx| {
+                source_pane.update(cx, |pane, cx| {
+                    pane.remove_item(item_id, false, true, window, cx);
+                });
+            })?;
+        }
+        Ok(true)
+    })
 }
 
 pub fn auxiliary_workspace_for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
@@ -415,13 +713,15 @@ pub fn auxiliary_workspace_for_window(window: &Window, cx: &App) -> Option<Entit
 mod tests {
     use super::*;
     use crate::{
-        CloseIntent,
+        CloseIntent, WorkspaceDb,
         item::test::{TestItem, TestProjectItem},
         tests::init_test,
     };
     use fs::FakeFs;
     use gpui::{AnyWindowHandle, TestAppContext};
     use project::Project;
+    use serde_json::json;
+    use util::path;
 
     #[gpui::test]
     async fn test_move_item_into_auxiliary_window_and_restore(cx: &mut TestAppContext) {
@@ -480,7 +780,147 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_closing_main_window_restores_auxiliary_items_before_saving(
+    async fn test_auxiliary_windows_are_serialized_and_restored(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(crate::register_serializable_item::<TestItem>);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "a.txt": "" })).await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let database = cx.update(|_, cx| WorkspaceDb::global(cx));
+        let workspace_id = database.next_id().await.unwrap();
+        workspace.update(cx, |workspace, _| workspace.set_database_id(workspace_id));
+
+        let item = cx.new(|cx| TestItem::new(cx).with_label("A"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_item_in_auxiliary_window(Box::new(item), pane.clone(), true, window, cx)
+        });
+        cx.run_until_parked();
+        let auxiliary = workspace.read_with(cx, |workspace, _| workspace.auxiliary_windows[0]);
+        auxiliary
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(EnableCompactAuxiliaryWindow), cx);
+                window.dispatch_action(Box::new(EnableWindowAlwaysOnTop), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(crate::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+
+        let serialized = database.auxiliary_windows(workspace_id).unwrap();
+        assert_eq!(serialized.len(), 1);
+        assert!(serialized[0].compact);
+        assert!(serialized[0].always_on_top);
+        match &serialized[0].center_group {
+            SerializedPaneGroup::Pane(pane) => {
+                assert!(pane.active);
+                assert_eq!(pane.children.len(), 1);
+                assert_eq!(pane.children[0].kind.as_ref(), "TestItem");
+            }
+            group => panic!("unexpected auxiliary center group {group:?}"),
+        }
+
+        let serialized_workspace = database.workspace_for_id(workspace_id).unwrap();
+        let restored = cx
+            .update(|_, cx| {
+                cx.open_window(Default::default(), |window, cx| {
+                    cx.new(|cx| {
+                        let mut workspace = Workspace::test_new(project.clone(), window, cx);
+                        workspace.set_database_id(workspace_id);
+                        workspace
+                    })
+                })
+            })
+            .unwrap();
+        restored
+            .update(cx, |_, window, cx| {
+                Workspace::load_workspace(serialized_workspace, Vec::new(), window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let restored_auxiliary = restored
+            .read_with(cx, |workspace, _| workspace.auxiliary_windows.clone())
+            .unwrap();
+        assert_eq!(restored_auxiliary.len(), 1);
+        let restored_auxiliary = restored_auxiliary[0];
+        assert!(
+            restored_auxiliary
+                .update(cx, |_, window, _| window.is_window_always_on_top())
+                .unwrap()
+        );
+        restored_auxiliary
+            .read_with(cx, |auxiliary, cx| {
+                let workspace = auxiliary.workspace().read(cx);
+                assert!(workspace.is_auxiliary());
+                assert!(workspace.is_auxiliary_compact());
+                assert_eq!(workspace.database_id(), Some(workspace_id));
+                assert_eq!(workspace.items(cx).count(), 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_closing_main_window_closes_auxiliary_windows_and_keeps_state(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(crate::register_serializable_item::<TestItem>);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "a.txt": "" })).await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let database = cx.update(|_, cx| WorkspaceDb::global(cx));
+        let workspace_id = database.next_id().await.unwrap();
+        workspace.update(cx, |workspace, _| workspace.set_database_id(workspace_id));
+
+        let item = cx.new(|cx| TestItem::new(cx).with_label("A"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_item_in_auxiliary_window(Box::new(item), pane, false, window, cx)
+        });
+        cx.run_until_parked();
+        let auxiliary: AnyWindowHandle =
+            workspace.read_with(cx, |workspace, _| workspace.auxiliary_windows[0].into());
+        cx.executor()
+            .advance_clock(crate::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        assert_eq!(database.auxiliary_windows(workspace_id).unwrap().len(), 1);
+
+        let task = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.prepare_to_close(CloseIntent::CloseWindow, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(task.await.unwrap());
+        assert_eq!(database.auxiliary_windows(workspace_id).unwrap().len(), 1);
+
+        let released = workspace.downgrade();
+        drop(workspace);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(crate::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+
+        assert!(released.upgrade().is_none());
+        assert!(!cx.windows().contains(&auxiliary));
+        assert_eq!(database.auxiliary_windows(workspace_id).unwrap().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_closing_main_window_saves_auxiliary_items_without_merging(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
@@ -520,18 +960,28 @@ mod tests {
             })
             .unwrap();
 
+        let auxiliary_item = auxiliary_window
+            .read_with(cx, |auxiliary, cx| {
+                auxiliary
+                    .workspace()
+                    .read(cx)
+                    .items(cx)
+                    .next()
+                    .unwrap()
+                    .downcast::<TestItem>()
+                    .unwrap()
+            })
+            .unwrap();
+
         let task = workspace.update_in(cx, |workspace, window, cx| {
             workspace.prepare_to_close(CloseIntent::CloseWindow, window, cx)
         });
         cx.run_until_parked();
 
-        assert!(!cx.windows().contains(&auxiliary));
-        pane.read_with(cx, |pane, cx| {
-            assert_eq!(pane.items_len(), 1);
-            let restored = pane.items().next().unwrap().downcast::<TestItem>().unwrap();
-            assert_ne!(restored, item);
-            assert_eq!(restored.read(cx).save_count, 1);
-        });
+        assert!(cx.windows().contains(&auxiliary));
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 0);
+        assert_ne!(auxiliary_item, item);
+        assert_eq!(auxiliary_item.read_with(cx, |item, _| item.save_count), 1);
         assert!(task.await.unwrap());
     }
 
@@ -707,5 +1157,80 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(is_compact(cx), (false, true));
+    }
+
+    #[gpui::test]
+    async fn test_compact_auxiliary_window_splits_into_main_window(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        let item = cx.new(|cx| TestItem::new(cx).with_label("A"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_item_in_auxiliary_window(Box::new(item), pane, false, window, cx)
+        });
+        cx.run_until_parked();
+        let auxiliary = workspace.read_with(cx, |workspace, _| workspace.auxiliary_windows[0]);
+        let auxiliary_workspace = auxiliary
+            .read_with(cx, |auxiliary, _| auxiliary.workspace().clone())
+            .unwrap();
+        auxiliary
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(EnableCompactAuxiliaryWindow), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        auxiliary
+            .update(cx, |_, window, cx| {
+                auxiliary_workspace.update(cx, |workspace, cx| {
+                    let pane = workspace.active_pane().clone();
+                    workspace
+                        .split_and_clone(pane, SplitDirection::Right, window, cx)
+                        .detach();
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        auxiliary_workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.is_auxiliary_compact());
+            assert_eq!(workspace.panes().len(), 1);
+            assert_eq!(workspace.items(cx).count(), 1);
+        });
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 2);
+            assert_eq!(workspace.active_pane().read(cx).items_len(), 1);
+        });
+
+        auxiliary
+            .update(cx, |_, window, cx| {
+                auxiliary_workspace.update(cx, |workspace, cx| {
+                    workspace.move_item_to_pane_in_direction(
+                        &crate::MoveItemToPaneInDirection {
+                            direction: SplitDirection::Right,
+                            focus: true,
+                            clone: false,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let auxiliary: AnyWindowHandle = auxiliary.into();
+        assert!(!cx.windows().contains(&auxiliary));
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 3);
+            assert_eq!(workspace.active_pane().read(cx).items_len(), 1);
+        });
     }
 }

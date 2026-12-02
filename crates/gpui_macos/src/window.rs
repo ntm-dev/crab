@@ -585,10 +585,30 @@ unsafe fn pop_up_native_context_menu(
         (*target).set_ivar::<NSInteger>(CONTEXT_MENU_SELECTION_IVAR, -1);
         let menu = build_native_context_menu(items, target);
         let view_height = NSView::frame(native_view).size.height;
-        let location = NSPoint::new(
+        let mut location = NSPoint::new(
             position.x.as_f32() as f64,
             view_height - position.y.as_f32() as f64,
         );
+        let menu_size: NSSize = msg_send![menu, size];
+        let native_window: id = msg_send![native_view, window];
+        if native_window != nil {
+            let screen: id = msg_send![native_window, screen];
+            if screen != nil {
+                let visible: NSRect = msg_send![screen, visibleFrame];
+                let window_point: NSPoint =
+                    msg_send![native_view, convertPoint: location toView: nil];
+                let screen_rect: NSRect = msg_send![
+                    native_window,
+                    convertRectToScreen: NSRect::new(window_point, NSSize::new(0., 0.))
+                ];
+                let top = screen_rect.origin.y;
+                let overflow = visible.origin.y - (top - menu_size.height);
+                if overflow > 0. {
+                    let room_above = (visible.origin.y + visible.size.height - top).max(0.);
+                    location.y += overflow.min(room_above);
+                }
+            }
+        }
         let _: BOOL = msg_send![
             menu,
             popUpMenuPositioningItem: nil

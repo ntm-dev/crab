@@ -7116,6 +7116,23 @@ impl Repository {
         })
     }
 
+    pub fn commit_stat(
+        &mut self,
+        sha: String,
+        _cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<git::repository::CommitStat>> {
+        self.send_job("commit stat", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => backend.commit_stat(sha, environment).await,
+                RepositoryState::Remote(_) => Ok(git::repository::CommitStat::default()),
+            }
+        })
+    }
+
     pub fn merge_commits(
         &mut self,
         path: String,

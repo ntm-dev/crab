@@ -425,6 +425,9 @@ impl Render for TitleBar {
                     this.child(
                         h_flex()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .when(compact, |this| {
+                                this.children(self.render_compact_editor_actions(cx))
+                            })
                             .child(self.render_compact_control(compact))
                             .child(self.render_always_on_top_control(window)),
                     )

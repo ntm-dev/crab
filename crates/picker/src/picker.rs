@@ -787,6 +787,10 @@ impl<D: PickerDelegate> Picker<D> {
         )
     }
 
+    fn is_popover(&self) -> bool {
+        matches!(self.presentation, Presentation::Popover)
+    }
+
     /// Whether the picker can be resized (only ever true for modals).
     fn is_resizable(&self) -> bool {
         matches!(self.presentation, Presentation::Modal { resizable: true })

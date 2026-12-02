@@ -1313,6 +1313,13 @@ fn initialize_pane(
             toolbar
                 .item_of_type::<QuickActionBar>()
                 .map(|quick_action_bar| {
+                    if let Some(editor_git_toolbar) = &editor_git_toolbar {
+                        let budget = workspace::MAX_INLINE_EDITOR_ACTIONS
+                            .saturating_sub(quick_action_bar.read(cx).primary_action_count(cx));
+                        editor_git_toolbar.update(cx, |toolbar, cx| {
+                            toolbar.set_inline_action_budget(budget, cx)
+                        });
+                    }
                     h_flex()
                         .gap_0p5()
                         .children(conflict_navigation)

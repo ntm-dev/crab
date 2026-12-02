@@ -342,6 +342,10 @@ impl Item for TextDiffView {
             .update(cx, |editor, cx| editor.deactivated(window, cx));
     }
 
+    fn text_compare_has_changes(&self, cx: &App) -> Option<bool> {
+        Some(self.diff_editor.read(cx).has_diff_hunks(cx))
+    }
+
     fn act_as_type<'a>(
         &'a self,
         type_id: TypeId,

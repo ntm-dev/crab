@@ -311,6 +311,10 @@ impl Item for FileDiffView {
         self.editor.deactivated(window, cx);
     }
 
+    fn text_compare_has_changes(&self, cx: &App) -> Option<bool> {
+        Some(self.editor.read(cx).has_diff_hunks(cx))
+    }
+
     fn act_as_type<'a>(
         &'a self,
         type_id: TypeId,

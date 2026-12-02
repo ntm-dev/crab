@@ -182,6 +182,10 @@
   "View Merge Request": "Xem merge request",
   "View Stash": "Xem stash",
   "View commit failed": "Xem commit thất bại",
+  "Open Commit on {provider}": "Mở commit trên {provider}",
+  "PR #{number}": "PR #{number}",
+  "Undo Commit": "Hoàn tác commit",
+  "Open All Changes": "Mở tất cả thay đổi",
   "View on {provider}": "Xem trên {provider}",
   "Where would you like to initialize this git repository?": "Bạn muốn khởi tạo kho Git này ở đâu?",
   "You do not have write access to this project": "Bạn không có quyền ghi vào dự án này",
@@ -245,5 +249,10 @@
   "Open Changes with Next Revision": "Mở thay đổi so với phiên bản sau",
   "Clear File Annotations": "Xóa chú thích tệp",
   "File Annotations": "Chú thích tệp",
-  "Toggle File Blame": "Bật/tắt blame tệp"
+  "Toggle File Blame": "Bật/tắt blame tệp",
+  "1 file changed": "1 tệp thay đổi",
+  "1 addition": "1 dòng thêm",
+  "{count} additions": "{count} dòng thêm",
+  "1 deletion": "1 dòng xóa",
+  "{count} deletions": "{count} dòng xóa"
 }

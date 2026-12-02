@@ -27,6 +27,12 @@ pub struct ThemeColors {
     pub border_disabled: Hsla,
     /// Border color. Used for elevated surfaces, like a context menu, popup, or dialog.
     pub elevated_surface_background: Hsla,
+    /// Background color. Used for native-style popover menus (translucent, drawn over a blurred backdrop).
+    pub menu_background: Hsla,
+    /// Border color. Used for the hairline around native-style popover menus.
+    pub menu_border: Hsla,
+    /// Shadow color. Used for the drop shadow under native-style popover menus.
+    pub menu_shadow: Hsla,
     /// Background Color. Used for grounded surfaces like a panel or tab.
     pub surface_background: Hsla,
     /// Background Color. Used for the app background and blank panels or windows.
@@ -320,6 +326,9 @@ pub enum ThemeColorField {
     BorderTransparent,
     BorderDisabled,
     ElevatedSurfaceBackground,
+    MenuBackground,
+    MenuBorder,
+    MenuShadow,
     SurfaceBackground,
     Background,
     ElementBackground,
@@ -438,6 +447,9 @@ impl ThemeColors {
             ThemeColorField::BorderTransparent => self.border_transparent,
             ThemeColorField::BorderDisabled => self.border_disabled,
             ThemeColorField::ElevatedSurfaceBackground => self.elevated_surface_background,
+            ThemeColorField::MenuBackground => self.menu_background,
+            ThemeColorField::MenuBorder => self.menu_border,
+            ThemeColorField::MenuShadow => self.menu_shadow,
             ThemeColorField::SurfaceBackground => self.surface_background,
             ThemeColorField::Background => self.background,
             ThemeColorField::ElementBackground => self.element_background,

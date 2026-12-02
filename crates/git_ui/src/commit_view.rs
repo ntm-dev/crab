@@ -272,6 +272,11 @@ impl Addon for CommitDiffAddon {
 const FILE_NAMESPACE_SORT_PREFIX: u64 = 1;
 
 impl CommitView {
+    pub(crate) fn file_revision(&self) -> Option<(Entity<Repository>, RepoPath, String)> {
+        let path = self.file_filter.clone()?;
+        Some((self.repository.clone(), path, self.commit.sha.to_string()))
+    }
+
     pub fn open(
         commit_sha: String,
         repo: WeakEntity<Repository>,

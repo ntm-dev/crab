@@ -71,8 +71,30 @@ impl<D: PickerDelegate> Render for Picker<D> {
         // off.
         let has_preview = self.preview.is_some();
         let content = div()
-            .when(self.draws_own_container(), |this| this.elevation_3(cx))
+            .when(self.draws_own_container(), |this| {
+                if self.is_popover() {
+                    this.native_menu_surface(cx)
+                } else {
+                    this.elevation_3(cx)
+                }
+            })
             .when(has_preview, |this| this.overflow_hidden())
+            .when(self.draws_own_container() && self.is_popover(), |this| {
+                this.child(
+                    canvas(
+                        |_, _, _| (),
+                        |bounds, _, window, _| {
+                            window.paint_backdrop_blur(
+                                bounds,
+                                gpui::Corners::all(px(10.)),
+                                px(20.),
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .child(content);
 
         let layout = self
