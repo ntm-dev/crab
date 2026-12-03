@@ -182,18 +182,30 @@ pub(crate) fn create_session_in_worktree(
             t!("This project is not a git repository.").to_string()
         )));
     };
+    // The chat lists filter by the project's visible roots, which can differ from the
+    // repository root (a linked worktree or a subdirectory of the repository is open).
+    let project_root = chat_roots(&project, cx)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| paths::home_dir().clone());
     cx.spawn(async move |cx| {
         let worktree = create_session_worktree(repository, cx).await?;
         Ok(store.update(cx, |store, cx| {
             store.create_session_in(
                 kind,
                 worktree.path,
-                Some(worktree.repository_root),
+                Some(project_root),
                 Some(worktree.branch),
                 cx,
             )
         }))
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WorktreeRemoval {
+    pub path: PathBuf,
+    pub outcome: RemovalOutcome,
 }
 
 /// Deletes the chat, then its worktree when no other chat still uses it.
@@ -203,7 +215,7 @@ pub(crate) fn delete_chat(
     store: Entity<AgentStore>,
     id: String,
     cx: &mut App,
-) -> Task<Result<Option<RemovalOutcome>>> {
+) -> Task<Result<Option<WorktreeRemoval>>> {
     let Some(metadata) = store
         .read(cx)
         .sessions_metadata()
@@ -227,18 +239,23 @@ pub(crate) fn delete_chat(
         .read(cx)
         .repositories(cx)
         .values()
-        .find(|repository| repository.read(cx).work_directory_abs_path.as_ref() == project_root)
+        .filter(|repository| {
+            project_root.starts_with(repository.read(cx).work_directory_abs_path.as_ref())
+        })
+        .max_by_key(|repository| repository.read(cx).work_directory_abs_path.as_os_str().len())
         .cloned();
     let Some(repository) = repository else {
         return Task::ready(Err(anyhow!(
-            "the project does not contain the repository at {}",
+            "the project does not contain a repository for {}",
             project_root.display()
         )));
     };
     cx.spawn(async move |cx| {
-        remove_session_worktree(repository, worktree_path, cx)
-            .await
-            .map(Some)
+        let outcome = remove_session_worktree(repository, worktree_path.clone(), cx).await?;
+        Ok(Some(WorktreeRemoval {
+            path: worktree_path,
+            outcome,
+        }))
     })
 }
 
@@ -492,14 +509,30 @@ impl AgentPanel {
                 return;
             };
             let message = match removing.await {
-                Ok(Some(RemovalOutcome::KeptUncommittedChanges)) => Some(
-                    t!("The chat's worktree was kept because it has uncommitted changes.")
-                        .to_string(),
+                Ok(Some(WorktreeRemoval {
+                    path,
+                    outcome: RemovalOutcome::KeptUncommittedChanges,
+                })) => Some(
+                    t!(
+                        "The chat's worktree at {path} was kept because it has uncommitted changes.",
+                        path = path.display()
+                    )
+                    .to_string(),
                 ),
-                Ok(Some(RemovalOutcome::KeptNotCreatedByCrab)) => Some(
-                    t!("The chat's worktree was kept because Crab did not create it.").to_string(),
+                Ok(Some(WorktreeRemoval {
+                    path,
+                    outcome: RemovalOutcome::KeptNotCreatedByCrab,
+                })) => Some(
+                    t!(
+                        "The chat's worktree at {path} was kept because Crab did not create it.",
+                        path = path.display()
+                    )
+                    .to_string(),
                 ),
-                Ok(Some(RemovalOutcome::Removed) | None) => None,
+                Ok(Some(WorktreeRemoval {
+                    outcome: RemovalOutcome::Removed,
+                    ..
+                }) | None) => None,
                 Err(error) => Some(
                     t!(
                         "Couldn't remove the chat's worktree: {error}",
@@ -2148,6 +2181,19 @@ mod tests {
             Entity<Project>,
             tempfile::TempDir,
         ) {
+            project_opened_at(tree, path!("/root/project"), cx).await
+        }
+
+        async fn project_opened_at(
+            tree: serde_json::Value,
+            open_path: &str,
+            cx: &mut TestAppContext,
+        ) -> (
+            Arc<FakeFs>,
+            Entity<AgentStore>,
+            Entity<Project>,
+            tempfile::TempDir,
+        ) {
             let directory = tempfile::tempdir().expect("temporary directory");
             let store = new_store(directory.path(), cx);
             let fs = FakeFs::new(cx.executor());
@@ -2156,7 +2202,7 @@ mod tests {
                 <dyn fs::Fs>::set_global(fs.clone(), cx);
             });
             fs.insert_tree(path!("/root"), tree).await;
-            let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
+            let project = Project::test(fs.clone(), [Path::new(open_path)], cx).await;
             cx.run_until_parked();
             (fs, store, project, directory)
         }
@@ -2207,9 +2253,42 @@ mod tests {
                 .await
                 .expect("deletion does not error");
 
-            assert_eq!(outcome, Some(RemovalOutcome::Removed));
+            let removal = outcome.expect("a worktree removal was attempted");
+            assert_eq!(removal.outcome, RemovalOutcome::Removed);
+            assert_eq!(removal.path, cwd);
             assert!(!listed_worktrees(&project, cx).await.contains(&cwd));
             assert_eq!(store.read_with(cx, |store, _| store.sessions_metadata().count()), 0);
+        }
+
+        #[gpui::test]
+        async fn chat_from_nested_project_stays_listed_under_its_visible_root(
+            cx: &mut TestAppContext,
+        ) {
+            let (_fs, store, project, _directory) = project_opened_at(
+                json!({ "repo": { ".git": {}, "app": { "a.rs": "" } } }),
+                path!("/root/repo/app"),
+                cx,
+            )
+            .await;
+            let session = open_worktree_chat(&project, &store, cx).await;
+            let (id, cwd) = (session_id(&session, cx), session_cwd(&session, cx));
+
+            session.read_with(cx, |session, _| {
+                assert_eq!(
+                    session.metadata().project_root(),
+                    PathBuf::from(path!("/root/repo/app"))
+                );
+            });
+            let outcome = cx
+                .update(|cx| delete_chat(project.clone(), store.clone(), id, cx))
+                .await
+                .expect("deletion does not error");
+
+            assert_eq!(
+                outcome.map(|removal| removal.outcome),
+                Some(RemovalOutcome::Removed)
+            );
+            assert!(!listed_worktrees(&project, cx).await.contains(&cwd));
         }
 
         #[gpui::test]
@@ -2226,7 +2305,10 @@ mod tests {
                 .await
                 .expect("deletion does not error");
 
-            assert_eq!(outcome, Some(RemovalOutcome::KeptUncommittedChanges));
+            assert_eq!(
+                outcome.map(|removal| removal.outcome),
+                Some(RemovalOutcome::KeptUncommittedChanges)
+            );
             assert!(listed_worktrees(&project, cx).await.contains(&cwd));
             assert_eq!(store.read_with(cx, |store, _| store.sessions_metadata().count()), 0);
         }
@@ -2259,7 +2341,10 @@ mod tests {
                 .update(|cx| delete_chat(project.clone(), store.clone(), second_id, cx))
                 .await
                 .expect("second deletion does not error");
-            assert_eq!(after_second, Some(RemovalOutcome::Removed));
+            assert_eq!(
+                after_second.map(|removal| removal.outcome),
+                Some(RemovalOutcome::Removed)
+            );
             assert!(!listed_worktrees(&project, cx).await.contains(&cwd));
         }
 

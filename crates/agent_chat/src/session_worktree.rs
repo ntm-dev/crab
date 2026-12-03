@@ -4,48 +4,56 @@ use git::repository::{CreateWorktreeTarget, RepoPath};
 use git_ui_core::{created_worktrees, worktree_names::generate_worktree_name};
 use gpui::{AsyncApp, Entity};
 use project::{git_store::Repository, project_settings::ProjectSettings};
+use rand::Rng;
 use settings::Settings as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use util::{paths::PathStyle, rel_path::RelPath};
 
 pub(crate) struct SessionWorktree {
     pub path: PathBuf,
     pub branch: String,
-    pub repository_root: PathBuf,
 }
 
 pub(crate) async fn create_session_worktree(
     repository: Entity<Repository>,
     cx: &mut AsyncApp,
 ) -> Result<SessionWorktree> {
-    let existing = repository
+    create_with_rng(repository, &mut rand::rng(), cx).await
+}
+
+async fn create_with_rng(
+    repository: Entity<Repository>,
+    rng: &mut impl Rng,
+    cx: &mut AsyncApp,
+) -> Result<SessionWorktree> {
+    let worktrees = repository
         .update(cx, |repository, _| repository.worktrees())
         .await
         .context("listing worktrees was canceled")??;
-    let existing_names: Vec<String> = existing
+    let branches = repository
+        .update(cx, |repository, _| repository.branches())
+        .await
+        .context("listing branches was canceled")??;
+    // `git worktree remove` keeps the branch, so removed worktrees still reserve their name.
+    let existing_names: Vec<String> = worktrees
         .iter()
-        .filter_map(|worktree| {
-            let reference = worktree.ref_name.as_ref()?;
-            Some(
-                reference
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(reference)
-                    .to_string(),
-            )
+        .filter_map(|worktree| worktree.ref_name.as_ref())
+        .chain(branches.branches.iter().map(|branch| &branch.ref_name))
+        .map(|reference| {
+            reference
+                .strip_prefix("refs/heads/")
+                .unwrap_or(reference)
+                .to_string()
         })
         .collect();
     let existing_refs: Vec<&str> = existing_names.iter().map(String::as_str).collect();
-    let branch = generate_worktree_name(&existing_refs, &mut rand::rng())
+    let branch = generate_worktree_name(&existing_refs, rng)
         .context("could not find an unused worktree name")?;
 
     let directory_setting =
         cx.update(|cx| ProjectSettings::get_global(cx).git.worktree_directory.clone());
-    let (path, repository_root, receiver) = repository.update(cx, |repository, _| {
+    let (path, receiver) = repository.update(cx, |repository, _| {
         let path = repository.path_for_new_linked_worktree(&branch, &directory_setting)?;
-        let repository_root = repository
-            .main_worktree_abs_path()
-            .unwrap_or(repository.work_directory_abs_path.as_ref())
-            .to_path_buf();
         let receiver = repository.create_worktree(
             CreateWorktreeTarget::NewBranch {
                 branch_name: branch.clone(),
@@ -53,7 +61,7 @@ pub(crate) async fn create_session_worktree(
             },
             path.clone(),
         );
-        anyhow::Ok((path, repository_root, receiver))
+        anyhow::Ok((path, receiver))
     })?;
     receiver
         .await
@@ -61,11 +69,20 @@ pub(crate) async fn create_session_worktree(
 
     created_worktrees::record_created_worktree_for_repo(&repository, &path, None, cx).await;
 
-    Ok(SessionWorktree {
-        path,
-        branch,
-        repository_root,
-    })
+    Ok(SessionWorktree { path, branch })
+}
+
+/// Opens the worktree's repository with the system git: unlike the repositories the
+/// project opens, `Fs::open_repo` has no bundled git outside a macOS release build.
+async fn has_uncommitted_changes(fs: &dyn Fs, worktree_path: &Path) -> Result<bool> {
+    let system_git = which::which("git").context("git was not found on PATH")?;
+    // An empty prefix list matches nothing; "." selects the whole worktree.
+    let whole_worktree = RepoPath::from_rel_path(&RelPath::new(".".as_ref(), PathStyle::local())?);
+    let status = fs
+        .open_repo(&worktree_path.join(".git"), Some(&system_git))?
+        .status(&[whole_worktree])
+        .await?;
+    Ok(!status.entries.is_empty())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,13 +115,7 @@ pub(crate) async fn remove_session_worktree(
     }
 
     let fs = cx.update(|cx| <dyn Fs>::global(cx));
-    // An empty prefix list matches nothing; "." selects the whole worktree.
-    let whole_worktree = RepoPath::from_rel_path(&RelPath::new(".".as_ref(), PathStyle::local())?);
-    let status = fs
-        .open_repo(&worktree_path.join(".git"), None)?
-        .status(&[whole_worktree])
-        .await?;
-    if !status.entries.is_empty() {
+    if has_uncommitted_changes(fs.as_ref(), &worktree_path).await? {
         return Ok(RemovalOutcome::KeptUncommittedChanges);
     }
 
@@ -124,7 +135,8 @@ mod tests {
     use super::*;
     use fs::FakeFs;
     use gpui::TestAppContext;
-    use std::sync::Arc;
+    use rand::{SeedableRng as _, rngs::StdRng};
+    use std::{path::Path, sync::Arc};
     use project::Project;
     use serde_json::json;
     use settings::SettingsStore;
@@ -248,7 +260,6 @@ mod tests {
             .expect("worktree is created");
 
         assert!(!worktree.branch.is_empty());
-        assert_eq!(worktree.repository_root, PathBuf::from(path!("/root/project")));
         let listed = repository
             .update(cx, |repository, _| repository.worktrees())
             .await
@@ -258,6 +269,63 @@ mod tests {
         let recorded =
             cx.update(|cx| created_worktrees::recorded_created_at(&worktree.path, None, cx));
         assert!(recorded.is_some());
+    }
+
+    #[gpui::test]
+    async fn skips_names_of_existing_branches(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _project, repository) = repository_in_fake_project(cx).await;
+        let taken = generate_worktree_name(&[], &mut StdRng::seed_from_u64(7))
+            .expect("a name is generated");
+        fs.with_git_state(Path::new(path!("/root/project/.git")), false, |state| {
+            state.branches.insert(taken.clone());
+        })
+        .expect("git state is reachable");
+
+        let worktree = create_with_rng(
+            repository,
+            &mut StdRng::seed_from_u64(7),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("worktree is created");
+
+        assert_ne!(worktree.branch, taken);
+    }
+
+    #[gpui::test]
+    async fn real_git_sees_untracked_file_in_linked_worktree(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().expect("canonical path");
+        let git = |arguments: &[&str], working_directory: &Path| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+                .args(arguments)
+                .current_dir(working_directory)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "git {arguments:?}: {output:?}");
+        };
+        git(&["init", "-b", "main"], &root);
+        git(&["commit", "--allow-empty", "-m", "initial"], &root);
+        let worktree_path = root.join("linked");
+        git(
+            &["worktree", "add", "-b", "linked", worktree_path.to_str().expect("utf8 path")],
+            &root,
+        );
+        let fs = fs::RealFs::new(None, cx.background_executor.clone());
+
+        let clean = has_uncommitted_changes(&fs, &worktree_path)
+            .await
+            .expect("status succeeds");
+        std::fs::write(worktree_path.join("notes.txt"), "agent work").expect("file is written");
+        let dirty = has_uncommitted_changes(&fs, &worktree_path)
+            .await
+            .expect("status succeeds");
+
+        assert!(!clean);
+        assert!(dirty);
     }
 
     #[gpui::test]

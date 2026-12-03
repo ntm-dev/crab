@@ -55,6 +55,7 @@ ui.workspace = true
 util.workspace = true
 usvg.workspace = true
 uuid.workspace = true
+which.workspace = true
 workspace.workspace = true
 
 [dev-dependencies]

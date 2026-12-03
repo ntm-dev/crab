@@ -198,6 +198,7 @@ dependencies = [
  "usvg",
  "util",
  "uuid",
+ "which",
  "workspace",
  "zlog",
 ]
