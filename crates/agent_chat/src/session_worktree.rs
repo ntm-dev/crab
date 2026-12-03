@@ -177,6 +177,14 @@ pub(crate) async fn remove_session_worktree(
     else {
         return Ok(RemovalOutcome::KeptNotCreatedByCrab);
     };
+    let fs = cx.update(|cx| <dyn Fs>::global(cx));
+    // The directory is already gone: nothing can be lost, only git's record of it and ours remain.
+    if !fs.is_dir(&worktree_path).await {
+        if is_in_use(cx) {
+            return Ok(RemovalOutcome::KeptInUse);
+        }
+        return forget_worktree(repository, worktree_path, cx).await;
+    }
     let current_created_at = repository
         .update(cx, |repository, _| {
             repository.worktree_created_at(worktree_path.clone())
@@ -187,7 +195,6 @@ pub(crate) async fn remove_session_worktree(
         return Ok(RemovalOutcome::KeptNotCreatedByCrab);
     }
 
-    let fs = cx.update(|cx| <dyn Fs>::global(cx));
     if has_uncommitted_changes(fs.as_ref(), &worktree_path).await? {
         return Ok(RemovalOutcome::KeptUncommittedChanges);
     }
@@ -202,6 +209,15 @@ pub(crate) async fn remove_session_worktree(
         return Ok(RemovalOutcome::KeptInUse);
     }
 
+    forget_worktree(repository, worktree_path, cx).await
+}
+
+/// Never forces: `git worktree remove` without `--force` refuses a worktree with changes.
+async fn forget_worktree(
+    repository: Entity<Repository>,
+    worktree_path: PathBuf,
+    cx: &mut AsyncApp,
+) -> Result<RemovalOutcome> {
     repository
         .update(cx, |repository, _| {
             repository.remove_worktree(worktree_path.clone(), false)
@@ -411,6 +427,39 @@ mod tests {
         assert!(!remaining.contains(&orphan.path));
         assert!(remaining.contains(&used.path));
         assert!(remaining.contains(&dirty.path));
+    }
+
+    #[gpui::test]
+    async fn sweep_forgets_a_worktree_whose_directory_is_gone(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _project, repository) = repository_in_fake_project(cx).await;
+        let worktree = create_session_worktree(repository.clone(), &mut cx.to_async())
+            .await
+            .expect("worktree is created");
+        fs.remove_dir(
+            &worktree.path,
+            RemoveOptions {
+                recursive: true,
+                ignore_if_not_exists: false,
+            },
+        )
+        .await
+        .expect("directory is removed");
+
+        let results =
+            remove_orphaned_session_worktrees(repository.clone(), |_, _| false, &mut cx.to_async())
+                .await
+                .expect("sweep does not error");
+
+        assert_eq!(results, [(worktree.path.clone(), RemovalOutcome::Removed)]);
+        assert!(
+            !worktree_paths(&repository, cx)
+                .await
+                .contains(&worktree.path)
+        );
+        let recorded =
+            cx.update(|cx| created_worktrees::recorded_created_at(&worktree.path, None, cx));
+        assert!(recorded.is_none());
     }
 
     #[gpui::test]

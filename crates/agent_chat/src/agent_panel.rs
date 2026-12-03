@@ -2628,6 +2628,20 @@ mod tests {
             let parent = open_worktree_chat(&project, &store, cx).await;
             let parent_cwd = session_cwd(&parent, cx);
             let parent_id = session_id(&parent, cx);
+            store.update(cx, |store, cx| {
+                store.update_session_metadata(
+                    &parent_id,
+                    |metadata| metadata.native_session_id = Some("native-1".into()),
+                    cx,
+                )
+            });
+            let same_directory_fork = store
+                .update(cx, |store, cx| store.fork_session(&parent_id, false, cx))
+                .await
+                .expect("plain fork is created");
+            same_directory_fork.read_with(cx, |fork, _| {
+                assert_eq!(fork.metadata().fork_source.as_deref(), Some("native-1"));
+            });
 
             let fork = cx
                 .update(|cx| {
