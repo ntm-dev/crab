@@ -12,12 +12,13 @@ pub(crate) struct FileChange {
     pub removed: Option<u32>,
 }
 
-/// What one agent turn changed in the chat's worktree, as two git trees: the worktree before and after.
+/// What one agent turn changed in the chat's worktree, as two commits on the chat's hidden ref:
+/// the worktree before the turn and after it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TurnRecord {
     pub started_at: i64,
-    pub base_tree: String,
-    pub tree: String,
+    pub base_commit: String,
+    pub commit: String,
     pub files: Vec<FileChange>,
 }
 
@@ -32,7 +33,13 @@ async fn run_git(
 ) -> Result<Vec<u8>> {
     let system_git = which::which("git").context("git was not found on PATH")?;
     let mut command = new_command(&system_git);
-    command.args(arguments).current_dir(worktree);
+    command
+        .args(arguments)
+        .current_dir(worktree)
+        .env("GIT_AUTHOR_NAME", "Crab")
+        .env("GIT_AUTHOR_EMAIL", "crab@localhost")
+        .env("GIT_COMMITTER_NAME", "Crab")
+        .env("GIT_COMMITTER_EMAIL", "crab@localhost");
     if let Some(index_file) = index_file {
         command.env("GIT_INDEX_FILE", index_file);
     }
@@ -53,6 +60,52 @@ pub(crate) async fn snapshot_tree(worktree: &Path) -> Result<String> {
     run_git(worktree, Some(&index_file), &["add", "--all"]).await?;
     let tree = run_git(worktree, Some(&index_file), &["write-tree"]).await?;
     Ok(String::from_utf8_lossy(&tree).trim().to_string())
+}
+
+pub(crate) fn history_ref(session_id: &str) -> String {
+    format!("refs/crab/chats/{session_id}")
+}
+
+/// Saves the worktree as a commit on the chat's hidden ref, chained after the chat's previous
+/// snapshot (or `fallback_parent` for the first one). A bare tree object would be unreachable and
+/// `git gc` would delete it; a commit on a ref survives, even after the worktree itself is removed.
+pub(crate) async fn snapshot_commit(
+    worktree: &Path,
+    session_id: &str,
+    fallback_parent: Option<&str>,
+    message: &str,
+) -> Result<String> {
+    let tree = snapshot_tree(worktree).await?;
+    let reference = history_ref(session_id);
+    let previous = run_git(
+        worktree,
+        None,
+        &["rev-parse", "--verify", "--quiet", &reference],
+    )
+    .await
+    .ok()
+    .map(|output| String::from_utf8_lossy(&output).trim().to_string())
+    .filter(|sha| !sha.is_empty());
+    let parent = previous.or_else(|| fallback_parent.map(str::to_string));
+    let mut arguments = vec!["commit-tree", tree.as_str(), "-m", message];
+    if let Some(parent) = parent.as_deref() {
+        arguments.extend(["-p", parent]);
+    }
+    let commit = run_git(worktree, None, &arguments).await?;
+    let commit = String::from_utf8_lossy(&commit).trim().to_string();
+    run_git(worktree, None, &["update-ref", &reference, &commit]).await?;
+    Ok(commit)
+}
+
+/// Removes the chat's hidden ref; the commits become ordinary garbage for `git gc`.
+pub(crate) async fn delete_history_ref(worktree: &Path, session_id: &str) -> Result<()> {
+    run_git(
+        worktree,
+        None,
+        &["update-ref", "-d", &history_ref(session_id)],
+    )
+    .await?;
+    Ok(())
 }
 
 pub(crate) async fn diff_trees(
@@ -84,26 +137,48 @@ pub(crate) async fn diff_trees(
     Ok(changes)
 }
 
-/// Snapshots the worktree at the end of a turn and records what changed since `base_tree`.
+/// Snapshots the worktree at the end of a turn and records what changed since `base_commit`.
 pub(crate) async fn record_turn(
     directory: &Path,
     session_id: &str,
     worktree: &Path,
     started_at: i64,
-    base_tree: String,
+    base_commit: String,
 ) -> Result<()> {
-    let tree = snapshot_tree(worktree).await?;
-    let files = diff_trees(worktree, &base_tree, &tree).await?;
+    let commit = snapshot_commit(
+        worktree,
+        session_id,
+        Some(&base_commit),
+        &format!("Crab: end of turn started at {started_at} in chat {session_id}"),
+    )
+    .await?;
+    let files = diff_trees(worktree, &base_commit, &commit).await?;
     append_turn(
         directory,
         session_id,
         TurnRecord {
             started_at,
-            base_tree,
-            tree,
+            base_commit,
+            commit,
             files,
         },
     )
+}
+
+/// Snapshots the worktree at the start of a turn.
+pub(crate) async fn begin_turn(
+    worktree: &Path,
+    session_id: &str,
+    chat_base_commit: Option<&str>,
+    started_at: i64,
+) -> Result<String> {
+    snapshot_commit(
+        worktree,
+        session_id,
+        chat_base_commit,
+        &format!("Crab: start of turn at {started_at} in chat {session_id}"),
+    )
+    .await
 }
 
 /// Appends the turn to the chat's history file. A turn that changed nothing is not recorded.
@@ -260,8 +335,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let turn = |started_at, files: Vec<FileChange>| TurnRecord {
             started_at,
-            base_tree: "a".into(),
-            tree: "b".into(),
+            base_commit: "a".into(),
+            commit: "b".into(),
             files,
         };
         let change = FileChange {

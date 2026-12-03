@@ -1442,10 +1442,17 @@ impl AgentSession {
             return;
         }
         let worktree = self.metadata.cwd.clone();
+        let id = self.metadata.id.clone();
+        let chat_base_commit = self.metadata.base_commit.clone();
+        let started_at = now();
         let snapshot = cx
-            .background_spawn(async move { turn_history::snapshot_tree(&worktree).await.log_err() })
+            .background_spawn(async move {
+                turn_history::begin_turn(&worktree, &id, chat_base_commit.as_deref(), started_at)
+                    .await
+                    .log_err()
+            })
             .shared();
-        self.turn_snapshot = Some((now(), snapshot));
+        self.turn_snapshot = Some((started_at, snapshot));
     }
 
     fn end_turn_snapshot(&mut self, cx: &mut Context<Self>) {
@@ -1461,10 +1468,10 @@ impl AgentSession {
         let previous = std::mem::replace(&mut self.turn_history_task, Task::ready(()));
         self.turn_history_task = cx.background_spawn(async move {
             previous.await;
-            let Some(base_tree) = base.await else {
+            let Some(base_commit) = base.await else {
                 return;
             };
-            turn_history::record_turn(&directory, &id, &worktree, started_at, base_tree)
+            turn_history::record_turn(&directory, &id, &worktree, started_at, base_commit)
                 .await
                 .log_err();
         });
@@ -3638,6 +3645,14 @@ impl AgentStore {
             .map(|session| session.update(cx, |session, cx| session.close_for_deletion(cx)))
             .unwrap_or_default();
         pending_writes.extend(self.metadata_writes.remove(id));
+        // The history ref lives in the shared repository, so the project root reaches it even
+        // after the chat's own worktree is gone.
+        let history_repository = self
+            .sessions
+            .iter()
+            .find(|metadata| metadata.id == id)
+            .filter(|metadata| metadata.cwd != metadata.project_root())
+            .map(|metadata| metadata.project_root().to_path_buf());
         self.sessions.retain(|metadata| metadata.id != id);
         if self
             .saved_messages
@@ -3649,6 +3664,14 @@ impl AgentStore {
         let id = id.to_string();
         let directory = self.directory.clone();
         cx.background_spawn(async move {
+            // Independent of the pending writes, which can wait for the agent process to exit.
+            if let Some(repository) = history_repository
+                && repository.is_dir()
+            {
+                turn_history::delete_history_ref(&repository, &id)
+                    .await
+                    .log_err();
+            }
             futures::future::join_all(pending_writes).await;
             let _guard = FILE_LOCK
                 .lock()
@@ -6051,12 +6074,14 @@ done
         let repository = tempfile::tempdir().expect("temporary directory");
         git_in(repository.path(), &["init", "-b", "main"]);
         git_in(repository.path(), &["commit", "--allow-empty", "-m", "initial"]);
+        let project_root = repository.path().join("project");
+        std::fs::create_dir(&project_root).expect("project directory");
         let store = new_store(history.path(), cx);
         let session = store.update(cx, |store, cx| {
             store.create_session_in(
                 AgentKind::Claude,
                 repository.path().to_path_buf(),
-                Some(PathBuf::from("/some/project")),
+                Some(project_root),
                 None,
                 None,
                 cx,
@@ -6095,6 +6120,38 @@ done
                 removed: Some(0),
             }]
         );
+
+        // The turn's commits must outlive `git gc`: a commit on a ref is reachable, a bare tree is not.
+        let reference = turn_history::history_ref(&id);
+        let git_output = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(repository.path())
+                .output()
+                .expect("git runs");
+            (output.status.success(), String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        assert_eq!(git_output(&["rev-parse", &reference]).1, turns[0].commit);
+        assert!(git_output(&["merge-base", "--is-ancestor", &turns[0].base_commit, &turns[0].commit]).0);
+        git_in(repository.path(), &["gc", "--prune=now", "--quiet"]);
+        assert!(git_output(&["cat-file", "-e", &turns[0].base_commit]).0);
+        assert!(git_output(&["cat-file", "-e", &turns[0].commit]).0);
+        assert_eq!(
+            git_output(&["show", &format!("{}:agent.txt", turns[0].commit)]).1,
+            "written by the agent"
+        );
+
+        store.update(cx, |store, cx| store.delete_session(&id, cx));
+        let mut deleted = false;
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if !git_output(&["rev-parse", "--verify", "--quiet", &reference]).0 {
+                deleted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(deleted, "the history ref was not deleted with the chat");
     }
 
     #[gpui::test]
