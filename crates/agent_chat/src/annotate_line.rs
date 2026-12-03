@@ -30,6 +30,7 @@ fn show(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>)
 
 /// The file and the lines (1-based, inclusive) the cursor or selection covers.
 struct Located {
+    editor: Entity<Editor>,
     path: PathBuf,
     text: String,
     start: usize,
@@ -38,6 +39,7 @@ struct Located {
 
 fn locate(workspace: &Workspace, cx: &mut Context<Workspace>) -> Option<Located> {
     let editor = workspace.active_item_as::<Editor>(cx)?;
+    let handle = editor.clone();
     editor.update(cx, |editor, cx| {
         let selection = editor.selections.newest_anchor();
         let path = editor
@@ -54,6 +56,7 @@ fn locate(workspace: &Workspace, cx: &mut Context<Workspace>) -> Option<Located>
             end.row
         };
         Some(Located {
+            editor: handle,
             path,
             text: snapshot.text(),
             start: start.row as usize + 1,
@@ -103,6 +106,7 @@ pub(crate) fn show_line_notes(
         show(workspace, t!("Open a file first.").to_string(), cx);
         return;
     };
+    let editor = located.editor.clone();
     let reading = cx.background_spawn(async move {
         let all = annotations::load(&directory)?;
         let here: Vec<_> = annotations::in_file(&all, &located.path, &located.text)
@@ -133,7 +137,10 @@ pub(crate) fn show_line_notes(
                 Ok(here) if here.is_empty() => {
                     show(workspace, t!("No notes on this line.").to_string(), cx)
                 }
-                Ok(_) if resolve => show(workspace, t!("Note resolved.").to_string(), cx),
+                Ok(_) if resolve => {
+                    crate::note_blocks::refresh(&editor, cx);
+                    show(workspace, t!("Note resolved.").to_string(), cx)
+                }
                 Ok(here) => {
                     let lines: Vec<String> = here
                         .into_iter()
@@ -197,8 +204,15 @@ impl NoteModal {
                 chrono::Utc::now().timestamp_millis(),
             );
             let directory = self.directory.clone();
-            cx.background_spawn(async move { annotations::add(&directory, annotation) })
-                .detach_and_log_err(cx);
+            let editor = self.located.editor.clone();
+            let adding =
+                cx.background_spawn(async move { annotations::add(&directory, annotation) });
+            cx.spawn(async move |_, cx| {
+                adding.await?;
+                cx.update(|cx| crate::note_blocks::refresh(&editor, cx));
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
         }
         cx.emit(DismissEvent);
     }

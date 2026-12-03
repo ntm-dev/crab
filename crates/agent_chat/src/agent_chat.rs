@@ -7,6 +7,7 @@ mod chat_style;
 mod chat_view;
 mod commit_message;
 mod model_picker;
+mod note_blocks;
 mod notifications;
 mod saved_chats;
 mod session;
@@ -127,6 +128,7 @@ pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, c
     });
     agent_panel::init(cx);
     chat_panel::init(cx);
+    note_blocks::init(cx);
     watch_enabled(cx);
 }
 
