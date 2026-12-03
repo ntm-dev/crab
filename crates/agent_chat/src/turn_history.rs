@@ -1,4 +1,133 @@
+use anyhow::{Context as _, Result, ensure};
 use language::BufferEvent;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use util::command::new_command;
+
+/// Lines added and removed in one file during a turn; `None` counts mean a binary file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileChange {
+    pub path: String,
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+}
+
+/// What one agent turn changed in the chat's worktree, as two git trees: the worktree before and after.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TurnRecord {
+    pub started_at: i64,
+    pub base_tree: String,
+    pub tree: String,
+    pub files: Vec<FileChange>,
+}
+
+pub(crate) fn turn_history_path(directory: &Path, session_id: &str) -> PathBuf {
+    directory.join(format!("{session_id}.turns.json"))
+}
+
+async fn run_git(
+    worktree: &Path,
+    index_file: Option<&Path>,
+    arguments: &[&str],
+) -> Result<Vec<u8>> {
+    let system_git = which::which("git").context("git was not found on PATH")?;
+    let mut command = new_command(&system_git);
+    command.args(arguments).current_dir(worktree);
+    if let Some(index_file) = index_file {
+        command.env("GIT_INDEX_FILE", index_file);
+    }
+    let output = command.output().await?;
+    ensure!(
+        output.status.success(),
+        "git {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output.stdout)
+}
+
+/// Writes a tree object for everything in the worktree that git does not ignore, using a
+/// throwaway index so the worktree's own index (what the user staged) is untouched.
+pub(crate) async fn snapshot_tree(worktree: &Path) -> Result<String> {
+    let index_directory = tempfile::tempdir().context("creating a temporary index directory")?;
+    let index_file = index_directory.path().join("index");
+    run_git(worktree, Some(&index_file), &["add", "--all"]).await?;
+    let tree = run_git(worktree, Some(&index_file), &["write-tree"]).await?;
+    Ok(String::from_utf8_lossy(&tree).trim().to_string())
+}
+
+pub(crate) async fn diff_trees(
+    worktree: &Path,
+    before: &str,
+    after: &str,
+) -> Result<Vec<FileChange>> {
+    let output = run_git(
+        worktree,
+        None,
+        &["diff", "--numstat", "-z", "--no-renames", before, after],
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&output);
+    let mut changes = Vec::new();
+    for record in text.split('\0').filter(|record| !record.is_empty()) {
+        let mut fields = record.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            anyhow::bail!("unexpected numstat record {record:?}");
+        };
+        changes.push(FileChange {
+            path: path.to_string(),
+            added: added.parse().ok(),
+            removed: removed.parse().ok(),
+        });
+    }
+    Ok(changes)
+}
+
+/// Snapshots the worktree at the end of a turn and records what changed since `base_tree`.
+pub(crate) async fn record_turn(
+    directory: &Path,
+    session_id: &str,
+    worktree: &Path,
+    started_at: i64,
+    base_tree: String,
+) -> Result<()> {
+    let tree = snapshot_tree(worktree).await?;
+    let files = diff_trees(worktree, &base_tree, &tree).await?;
+    append_turn(
+        directory,
+        session_id,
+        TurnRecord {
+            started_at,
+            base_tree,
+            tree,
+            files,
+        },
+    )
+}
+
+/// Appends the turn to the chat's history file. A turn that changed nothing is not recorded.
+pub(crate) fn append_turn(directory: &Path, session_id: &str, record: TurnRecord) -> Result<()> {
+    if record.files.is_empty() {
+        return Ok(());
+    }
+    let path = turn_history_path(directory, session_id);
+    let mut turns = load_turns(directory, session_id)?;
+    turns.push(record);
+    std::fs::create_dir_all(directory)?;
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, serde_json::to_vec_pretty(&turns)?)?;
+    std::fs::rename(&temporary, &path)?;
+    Ok(())
+}
+
+pub(crate) fn load_turns(directory: &Path, session_id: &str) -> Result<Vec<TurnRecord>> {
+    match std::fs::read(turn_history_path(directory, session_id)) {
+        Ok(json) => Ok(serde_json::from_slice(&json)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EditOrigin {
@@ -39,6 +168,111 @@ mod tests {
     use settings::SettingsStore;
     use std::{cell::RefCell, rc::Rc};
     use util::path;
+
+    fn git_repository() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        for arguments in [
+            &["init", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "{output:?}");
+        }
+        directory
+    }
+
+    #[gpui::test]
+    async fn turn_diff_lists_changed_files_and_skips_ignored_ones(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let repository = git_repository();
+        let root = repository.path();
+        std::fs::write(root.join(".gitignore"), "target/\n").expect("write");
+        std::fs::write(root.join("kept.txt"), "one\n").expect("write");
+        let before = snapshot_tree(root).await.expect("snapshot before");
+
+        std::fs::write(root.join("kept.txt"), "one\ntwo\n").expect("write");
+        std::fs::write(root.join("new.txt"), "a\nb\nc\n").expect("write");
+        std::fs::write(root.join("blob.bin"), [0u8, 159, 146, 150, 0, 1]).expect("write");
+        std::fs::create_dir(root.join("target")).expect("mkdir");
+        std::fs::write(root.join("target/out.o"), "ignored").expect("write");
+        let after = snapshot_tree(root).await.expect("snapshot after");
+        let mut files = diff_trees(root, &before, &after).await.expect("diff");
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+
+        assert_eq!(
+            files,
+            [
+                FileChange {
+                    path: "blob.bin".into(),
+                    added: None,
+                    removed: None
+                },
+                FileChange {
+                    path: "kept.txt".into(),
+                    added: Some(1),
+                    removed: Some(0)
+                },
+                FileChange {
+                    path: "new.txt".into(),
+                    added: Some(3),
+                    removed: Some(0)
+                },
+            ]
+        );
+        let unchanged = snapshot_tree(root).await.expect("snapshot again");
+        assert_eq!(unchanged, after);
+        assert!(
+            diff_trees(root, &after, &unchanged)
+                .await
+                .expect("diff")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn turn_history_skips_empty_turns_and_appends_in_order() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let turn = |started_at, files: Vec<FileChange>| TurnRecord {
+            started_at,
+            base_tree: "a".into(),
+            tree: "b".into(),
+            files,
+        };
+        let change = FileChange {
+            path: "x".into(),
+            added: Some(1),
+            removed: Some(0),
+        };
+
+        append_turn(directory.path(), "chat", turn(1, Vec::new())).expect("empty turn");
+        assert!(
+            load_turns(directory.path(), "chat")
+                .expect("load")
+                .is_empty()
+        );
+        assert!(!turn_history_path(directory.path(), "chat").exists());
+
+        append_turn(directory.path(), "chat", turn(2, vec![change.clone()])).expect("first");
+        append_turn(directory.path(), "chat", turn(3, vec![change])).expect("second");
+        let turns = load_turns(directory.path(), "chat").expect("load");
+        assert_eq!(
+            turns.iter().map(|turn| turn.started_at).collect::<Vec<_>>(),
+            [2, 3]
+        );
+    }
 
     #[gpui::test]
     async fn disk_write_is_distinguishable_from_human_edit(cx: &mut TestAppContext) {

@@ -20,7 +20,7 @@ use std::{
 };
 use util::ResultExt as _;
 
-use crate::{AgentChatSettings, AgentKind};
+use crate::{AgentChatSettings, AgentKind, turn_history};
 
 const FIRST_MESSAGE_TITLE_CHARS: usize = 20;
 const AGENT_TITLE_CHARS: usize = 60;
@@ -830,6 +830,9 @@ pub struct AgentSession {
     noticed_auto_unavailable: bool,
     languages: Arc<LanguageRegistry>,
     save_metadata_task: Task<()>,
+    /// The worktree as it was when the running turn began; `None` for chats without their own worktree.
+    turn_snapshot: Option<(i64, Task<Option<String>>)>,
+    turn_history_task: Task<()>,
     save_entries_task: Task<()>,
 }
 
@@ -901,6 +904,8 @@ impl AgentSession {
             noticed_auto_unavailable: false,
             languages,
             save_metadata_task: Task::ready(()),
+            turn_snapshot: None,
+            turn_history_task: Task::ready(()),
             save_entries_task: Task::ready(()),
         }
     }
@@ -1431,7 +1436,42 @@ impl AgentSession {
         self.answer(id, answers, cx);
     }
 
+    /// Only chats with their own worktree are recorded: elsewhere the changes could be the user's.
+    fn begin_turn_snapshot(&mut self, cx: &mut Context<Self>) {
+        if self.turn_snapshot.is_some() || self.metadata.cwd == self.metadata.project_root() {
+            return;
+        }
+        let worktree = self.metadata.cwd.clone();
+        let snapshot = cx.background_spawn(async move {
+            turn_history::snapshot_tree(&worktree).await.log_err()
+        });
+        self.turn_snapshot = Some((now(), snapshot));
+    }
+
+    fn end_turn_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some((started_at, base)) = self.turn_snapshot.take() else {
+            return;
+        };
+        if self.deleted {
+            return;
+        }
+        let worktree = self.metadata.cwd.clone();
+        let directory = self.directory.clone();
+        let id = self.metadata.id.clone();
+        let previous = std::mem::replace(&mut self.turn_history_task, Task::ready(()));
+        self.turn_history_task = cx.background_spawn(async move {
+            previous.await;
+            let Some(base_tree) = base.await else {
+                return;
+            };
+            turn_history::record_turn(&directory, &id, &worktree, started_at, base_tree)
+                .await
+                .log_err();
+        });
+    }
+
     fn start_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+        self.begin_turn_snapshot(cx);
         self.restart_on_next_send = false;
         self.turn_prompts = 1;
         self.turn_prompt_id = None;
@@ -1579,6 +1619,7 @@ impl AgentSession {
     }
 
     fn run_ended(&mut self, cx: &mut Context<Self>) {
+        self.end_turn_snapshot(cx);
         self.run = None;
         self.background_tasks.clear();
         self.known_tasks.clear();
@@ -3615,6 +3656,7 @@ impl AgentStore {
             for path in [
                 metadata_path(&directory, &id),
                 entries_path(&directory, &id),
+                turn_history::turn_history_path(&directory, &id),
             ] {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
@@ -5991,5 +6033,76 @@ done
 
     fn session_id(session: &Entity<AgentSession>, cx: &mut TestAppContext) -> String {
         session.read_with(cx, |session, _| session.metadata().id.clone())
+    }
+
+    fn git_in(directory: &Path, arguments: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
+            .args(arguments)
+            .current_dir(directory)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    }
+
+    #[gpui::test]
+    async fn a_turn_in_a_chat_worktree_records_the_files_it_changed(cx: &mut TestAppContext) {
+        let history = tempfile::tempdir().expect("temporary directory");
+        let repository = tempfile::tempdir().expect("temporary directory");
+        git_in(repository.path(), &["init", "-b", "main"]);
+        git_in(repository.path(), &["commit", "--allow-empty", "-m", "initial"]);
+        let store = new_store(history.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session_in(
+                AgentKind::Claude,
+                repository.path().to_path_buf(),
+                Some(PathBuf::from("/some/project")),
+                None,
+                None,
+                cx,
+            )
+        });
+        let id = session_id(&session, cx);
+
+        session.update(cx, |session, cx| session.begin_turn_snapshot(cx));
+        let (_, base) = session
+            .update(cx, |session, _| session.turn_snapshot.take())
+            .expect("a chat with its own worktree takes a snapshot");
+        let base_tree = base.await.expect("snapshot succeeds");
+        std::fs::write(repository.path().join("agent.txt"), "written by the agent\n")
+            .expect("file is written");
+        session.update(cx, |session, cx| {
+            session.turn_snapshot = Some((7, Task::ready(Some(base_tree))));
+            session.end_turn_snapshot(cx);
+        });
+        let recording = session.update(cx, |session, _| {
+            std::mem::replace(&mut session.turn_history_task, Task::ready(()))
+        });
+        recording.await;
+
+        let turns = turn_history::load_turns(history.path(), &id).expect("history loads");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].started_at, 7);
+        assert_eq!(
+            turns[0].files,
+            [turn_history::FileChange {
+                path: "agent.txt".into(),
+                added: Some(1),
+                removed: Some(0),
+            }]
+        );
+    }
+
+    #[gpui::test]
+    async fn a_chat_in_its_project_root_takes_no_turn_snapshot(cx: &mut TestAppContext) {
+        let history = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(history.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, history.path().to_path_buf(), cx)
+        });
+
+        session.update(cx, |session, cx| session.begin_turn_snapshot(cx));
+
+        session.read_with(cx, |session, _| assert!(session.turn_snapshot.is_none()));
     }
 }
