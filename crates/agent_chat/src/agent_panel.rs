@@ -12,7 +12,8 @@ use editor::{Editor, EditorEvent};
 use gpui::{
     Action, Animation, AnimationExt as _, AnyElement, App, AsyncWindowContext, Bounds, ClickEvent,
     ClipboardItem, Context, CursorStyle, DismissEvent, EdgeFade, Element, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId,
+    EntityId, EventEmitter, FocusHandle, Focusable, FontWeight, Global, GlobalElementId, Hsla,
+    InspectorElementId,
     IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton,
     PromptLevel, Render, RenderOnce, ScrollHandle, SharedString, Styled, Subscription, Svg, Task,
     TextStyleRefinement, Transformation, WeakEntity, Window, anchored, deferred, div, percentage,
@@ -134,11 +135,25 @@ fn new_chat_in_worktree(
     let Some(kind) = AgentChatSettings::get_global(cx).agents().first().copied() else {
         return;
     };
+    let workspace_id = cx.entity_id();
+    if !begin_creating_worktree_chat(workspace_id, cx) {
+        workspace.show_toast(
+            Toast::new(
+                NotificationId::unique::<AgentPanel>(),
+                t!("A chat is already being created in a new worktree.").to_string(),
+            )
+            .autohide(),
+            cx,
+        );
+        return;
+    }
     let project = workspace.project().clone();
     let store = store_for(workspace, cx);
     let creating = create_session_in_worktree(project, store, kind, cx);
     cx.spawn_in(window, async move |workspace, cx| {
-        match creating.await {
+        let result = creating.await;
+        cx.update(|_, cx| finish_creating_worktree_chat(workspace_id, cx))?;
+        match result {
             Ok(session) => {
                 workspace.update_in(cx, |workspace, window, cx| {
                     open_chat(workspace, session, window, cx)
@@ -164,6 +179,25 @@ fn new_chat_in_worktree(
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
+}
+
+#[derive(Default)]
+struct WorktreeChatsInProgress(HashSet<EntityId>);
+
+impl Global for WorktreeChatsInProgress {}
+
+/// Creating a worktree can take seconds on a large repository; a second trigger meanwhile
+/// would create a second worktree.
+fn begin_creating_worktree_chat(workspace: EntityId, cx: &mut App) -> bool {
+    cx.default_global::<WorktreeChatsInProgress>()
+        .0
+        .insert(workspace)
+}
+
+fn finish_creating_worktree_chat(workspace: EntityId, cx: &mut App) {
+    cx.default_global::<WorktreeChatsInProgress>()
+        .0
+        .remove(&workspace);
 }
 
 pub(crate) fn create_session_in_worktree(
@@ -246,12 +280,27 @@ pub(crate) fn delete_chat(
         .cloned();
     let Some(repository) = repository else {
         return Task::ready(Err(anyhow!(
-            "the project does not contain a repository for {}",
-            project_root.display()
+            t!(
+                "The project does not contain a repository for {path}",
+                path = project_root.display()
+            )
+            .to_string()
         )));
     };
     cx.spawn(async move |cx| {
-        let outcome = remove_session_worktree(repository, worktree_path.clone(), cx).await?;
+        let is_in_use = {
+            let store = store.clone();
+            let worktree_path = worktree_path.clone();
+            move |cx: &mut gpui::AsyncApp| {
+                store.read_with(cx, |store, _| {
+                    store
+                        .sessions_metadata()
+                        .any(|metadata| metadata.cwd == worktree_path)
+                })
+            }
+        };
+        let outcome =
+            remove_session_worktree(repository, worktree_path.clone(), is_in_use, cx).await?;
         Ok(Some(WorktreeRemoval {
             path: worktree_path,
             outcome,
@@ -530,7 +579,17 @@ impl AgentPanel {
                     .to_string(),
                 ),
                 Ok(Some(WorktreeRemoval {
-                    outcome: RemovalOutcome::Removed,
+                    path,
+                    outcome: RemovalOutcome::KeptIgnoredFiles,
+                })) => Some(
+                    t!(
+                        "The chat's worktree at {path} was kept because it contains ignored files.",
+                        path = path.display()
+                    )
+                    .to_string(),
+                ),
+                Ok(Some(WorktreeRemoval {
+                    outcome: RemovalOutcome::Removed | RemovalOutcome::KeptInUse,
                     ..
                 }) | None) => None,
                 Err(error) => Some(
@@ -2346,6 +2405,70 @@ mod tests {
                 Some(RemovalOutcome::Removed)
             );
             assert!(!listed_worktrees(&project, cx).await.contains(&cwd));
+        }
+
+        #[gpui::test]
+        async fn deleting_chat_keeps_worktree_when_another_chat_starts_using_it_meanwhile(
+            cx: &mut TestAppContext,
+        ) {
+            let (_fs, store, project, _directory) =
+                project_with(json!({ "project": { ".git": {}, "a.rs": "" } }), cx).await;
+            let session = open_worktree_chat(&project, &store, cx).await;
+            let (id, cwd) = (session_id(&session, cx), session_cwd(&session, cx));
+
+            let removing = cx.update(|cx| delete_chat(project.clone(), store.clone(), id, cx));
+            store.update(cx, |store, cx| {
+                store.create_session_in(
+                    AgentKind::Claude,
+                    cwd.clone(),
+                    Some(PathBuf::from(path!("/root/project"))),
+                    None,
+                    cx,
+                );
+            });
+            let outcome = removing.await.expect("deletion does not error");
+
+            assert_eq!(
+                outcome.map(|removal| removal.outcome),
+                Some(RemovalOutcome::KeptInUse)
+            );
+            assert!(listed_worktrees(&project, cx).await.contains(&cwd));
+        }
+
+        #[gpui::test]
+        async fn deleting_chat_without_its_repository_open_reports_the_path(
+            cx: &mut TestAppContext,
+        ) {
+            let (_fs, store, project, _directory) =
+                project_with(json!({ "project": { ".git": {}, "a.rs": "" } }), cx).await;
+            let session = open_worktree_chat(&project, &store, cx).await;
+            let id = session_id(&session, cx);
+            let unrelated = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+
+            let error = cx
+                .update(|cx| delete_chat(unrelated, store.clone(), id, cx))
+                .await
+                .expect_err("the repository is not open");
+
+            assert!(
+                error.to_string().contains(path!("/root/project")),
+                "{error}"
+            );
+        }
+
+        #[gpui::test]
+        async fn only_one_worktree_chat_is_created_per_workspace_at_a_time(
+            cx: &mut TestAppContext,
+        ) {
+            let workspace = cx.new(|_| ());
+            let id = workspace.entity_id();
+
+            cx.update(|cx| {
+                assert!(begin_creating_worktree_chat(id, cx));
+                assert!(!begin_creating_worktree_chat(id, cx));
+                finish_creating_worktree_chat(id, cx);
+                assert!(begin_creating_worktree_chat(id, cx));
+            });
         }
 
         #[gpui::test]

@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result};
-use fs::Fs;
+use fs::{Fs, RemoveOptions};
 use git::repository::{CreateWorktreeTarget, RepoPath};
 use git_ui_core::{created_worktrees, worktree_names::generate_worktree_name};
 use gpui::{AsyncApp, Entity};
@@ -7,7 +7,7 @@ use project::{git_store::Repository, project_settings::ProjectSettings};
 use rand::Rng;
 use settings::Settings as _;
 use std::path::{Path, PathBuf};
-use util::{paths::PathStyle, rel_path::RelPath};
+use util::{ResultExt as _, command::new_command, paths::PathStyle, rel_path::RelPath};
 
 pub(crate) struct SessionWorktree {
     pub path: PathBuf,
@@ -63,13 +63,63 @@ async fn create_with_rng(
         );
         anyhow::Ok((path, receiver))
     })?;
-    receiver
+    let created = receiver
         .await
-        .context("creating the worktree was canceled")??;
+        .context("creating the worktree was canceled")?;
+    if let Err(error) = created {
+        // `git worktree add` creates the parent directory first and leaves it behind on failure.
+        if let Some(parent) = path.parent() {
+            let fs = cx.update(|cx| <dyn Fs>::global(cx));
+            remove_empty_directory(fs.as_ref(), parent).await;
+        }
+        return Err(error);
+    }
 
     created_worktrees::record_created_worktree_for_repo(&repository, &path, None, cx).await;
 
     Ok(SessionWorktree { path, branch })
+}
+
+/// Removes `path` only when it is an empty directory.
+async fn remove_empty_directory(fs: &dyn Fs, path: &Path) {
+    fs.remove_dir(
+        path,
+        RemoveOptions {
+            recursive: false,
+            ignore_if_not_exists: true,
+        },
+    )
+    .await
+    .log_err();
+}
+
+/// Lists files and directories git ignores in the worktree (build output, local `.env`).
+/// `git worktree remove` deletes them without asking.
+async fn ignored_entries(fs: &dyn Fs, worktree_path: &Path) -> Result<Vec<String>> {
+    if fs.is_fake() {
+        return Ok(Vec::new());
+    }
+    let system_git = which::which("git").context("git was not found on PATH")?;
+    let output = new_command(&system_git)
+        .args([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ])
+        .current_dir(worktree_path)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect())
 }
 
 /// Opens the worktree's repository with the system git: unlike the repositories the
@@ -89,6 +139,8 @@ async fn has_uncommitted_changes(fs: &dyn Fs, worktree_path: &Path) -> Result<bo
 pub(crate) enum RemovalOutcome {
     Removed,
     KeptUncommittedChanges,
+    KeptIgnoredFiles,
+    KeptInUse,
     KeptNotCreatedByCrab,
 }
 
@@ -97,6 +149,7 @@ pub(crate) enum RemovalOutcome {
 pub(crate) async fn remove_session_worktree(
     repository: Entity<Repository>,
     worktree_path: PathBuf,
+    is_in_use: impl Fn(&mut AsyncApp) -> bool,
     cx: &mut AsyncApp,
 ) -> Result<RemovalOutcome> {
     let Some(recorded_at) =
@@ -117,6 +170,13 @@ pub(crate) async fn remove_session_worktree(
     let fs = cx.update(|cx| <dyn Fs>::global(cx));
     if has_uncommitted_changes(fs.as_ref(), &worktree_path).await? {
         return Ok(RemovalOutcome::KeptUncommittedChanges);
+    }
+    if !ignored_entries(fs.as_ref(), &worktree_path).await?.is_empty() {
+        return Ok(RemovalOutcome::KeptIgnoredFiles);
+    }
+    // The checks above are asynchronous: a chat may have started in this worktree meanwhile.
+    if is_in_use(cx) {
+        return Ok(RemovalOutcome::KeptInUse);
     }
 
     repository
@@ -192,7 +252,12 @@ mod tests {
             .expect("worktree is created");
 
         let outcome =
-            remove_session_worktree(repository.clone(), worktree.path.clone(), &mut cx.to_async())
+            remove_session_worktree(
+                repository.clone(),
+                worktree.path.clone(),
+                |_| false,
+                &mut cx.to_async(),
+            )
                 .await
                 .expect("removal does not error");
 
@@ -214,13 +279,84 @@ mod tests {
             .await;
 
         let outcome =
-            remove_session_worktree(repository.clone(), worktree.path.clone(), &mut cx.to_async())
+            remove_session_worktree(
+                repository.clone(),
+                worktree.path.clone(),
+                |_| false,
+                &mut cx.to_async(),
+            )
                 .await
                 .expect("removal does not error");
 
         assert_eq!(outcome, RemovalOutcome::KeptUncommittedChanges);
         assert!(worktree_paths(&repository, cx).await.contains(&worktree.path));
         assert!(fs.is_file(&worktree.path.join("notes.txt")).await);
+    }
+
+    #[gpui::test]
+    async fn keeps_worktree_that_another_chat_started_using(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_fs, _project, repository) = repository_in_fake_project(cx).await;
+        let worktree = create_session_worktree(repository.clone(), &mut cx.to_async())
+            .await
+            .expect("worktree is created");
+
+        let outcome = remove_session_worktree(
+            repository.clone(),
+            worktree.path.clone(),
+            |_| true,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("removal does not error");
+
+        assert_eq!(outcome, RemovalOutcome::KeptInUse);
+        assert!(worktree_paths(&repository, cx).await.contains(&worktree.path));
+    }
+
+    #[gpui::test]
+    async fn removes_only_empty_directories(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({ "empty": {}, "filled": { "a.txt": "kept" } }),
+        )
+        .await;
+
+        remove_empty_directory(fs.as_ref(), Path::new(path!("/root/empty"))).await;
+        remove_empty_directory(fs.as_ref(), Path::new(path!("/root/filled"))).await;
+
+        assert!(!fs.is_dir(Path::new(path!("/root/empty"))).await);
+        assert!(fs.is_file(Path::new(path!("/root/filled/a.txt"))).await);
+    }
+
+    #[gpui::test]
+    async fn real_git_reports_ignored_files(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().expect("canonical path");
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+                .args(arguments)
+                .current_dir(&root)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "git {arguments:?}: {output:?}");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(root.join(".gitignore"), "target/\n").expect("gitignore is written");
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "initial"]);
+        let fs = fs::RealFs::new(None, cx.background_executor.clone());
+
+        let before = ignored_entries(&fs, &root).await.expect("listing succeeds");
+        std::fs::create_dir(root.join("target")).expect("directory is created");
+        std::fs::write(root.join("target/output"), "build").expect("file is written");
+        let after = ignored_entries(&fs, &root).await.expect("listing succeeds");
+
+        assert!(before.is_empty());
+        assert_eq!(after, ["target/"]);
     }
 
     #[gpui::test]
@@ -242,8 +378,13 @@ mod tests {
             .expect("creation is not canceled")
             .expect("creation succeeds");
 
-        let outcome = remove_session_worktree(repository.clone(), path.clone(), &mut cx.to_async())
-            .await
+        let outcome = remove_session_worktree(
+            repository.clone(),
+            path.clone(),
+            |_| false,
+            &mut cx.to_async(),
+        )
+        .await
             .expect("removal does not error");
 
         assert_eq!(outcome, RemovalOutcome::KeptNotCreatedByCrab);
