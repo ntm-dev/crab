@@ -26,7 +26,7 @@ pub(crate) fn turn_history_path(directory: &Path, session_id: &str) -> PathBuf {
     directory.join(format!("{session_id}.turns.json"))
 }
 
-async fn run_git(
+pub(crate) async fn run_git(
     worktree: &Path,
     index_file: Option<&Path>,
     arguments: &[&str],

@@ -641,7 +641,7 @@ impl ChatView {
                 let root = self.session.read(cx).metadata().cwd.clone();
                 let directory = crate::note_blocks::notes_directory();
                 let reading = cx.background_spawn(async move {
-                    crate::annotations::open_notes_message(&directory, &root)
+                    crate::annotations::open_notes_message(&directory, &root).await
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let message = reading.await.log_err().flatten();

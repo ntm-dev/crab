@@ -64,7 +64,7 @@ pub(crate) fn refresh(editor: &Entity<Editor>, cx: &mut App) {
         let notes = cx
             .background_spawn(async move {
                 let all = annotations::load(&notes_directory())?;
-                anyhow::Ok(annotations::in_file(&all, &path, &text))
+                anyhow::Ok(annotations::in_file(&all, &path, &text).await)
             })
             .await
             .log_err()?;

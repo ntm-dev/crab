@@ -24,6 +24,131 @@ pub(crate) struct Annotation {
     pub text: String,
     pub resolved: bool,
     pub created_at: i64,
+    /// The commit whose version of the file is exactly what the note was written on, when there
+    /// was one. Lets the note follow its code through edits git can describe.
+    #[serde(default)]
+    pub commit: Option<String>,
+}
+
+/// One hunk of `git diff -U0`: `old_len` lines at `old_start` became `new_len` at `new_start`.
+/// For `old_len == 0` the lines were added after `old_start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hunk {
+    old_start: usize,
+    old_len: usize,
+    new_start: usize,
+    new_len: usize,
+}
+
+fn parse_hunks(diff: &str) -> Vec<Hunk> {
+    fn range(spec: &str) -> Option<(usize, usize)> {
+        let spec = spec.trim_start_matches(['-', '+']);
+        match spec.split_once(',') {
+            Some((start, len)) => Some((start.parse().ok()?, len.parse().ok()?)),
+            None => Some((spec.parse().ok()?, 1)),
+        }
+    }
+    diff.lines()
+        .filter(|line| line.starts_with("@@ "))
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace().skip(1);
+            let (old_start, old_len) = range(parts.next()?)?;
+            let (new_start, new_len) = range(parts.next()?)?;
+            Some(Hunk {
+                old_start,
+                old_len,
+                new_start,
+                new_len,
+            })
+        })
+        .collect()
+}
+
+/// Where lines `start..=end` of the old file are in the new one. Lines no hunk touches move by
+/// the size of the hunks above them. When a hunk rewrote them, the note moves to the rewritten
+/// lines: it stays on the code that replaced what it was about.
+fn map_through_hunks(start: usize, end: usize, hunks: &[Hunk]) -> (usize, usize) {
+    let signed = |hunk: &Hunk| hunk.new_len as isize - hunk.old_len as isize;
+    let old_end = |hunk: &Hunk| hunk.old_start + hunk.old_len.saturating_sub(1);
+    let touches = |hunk: &Hunk| hunk.old_len > 0 && hunk.old_start <= end && old_end(hunk) >= start;
+    let before_start = |hunk: &Hunk| {
+        if hunk.old_len == 0 {
+            hunk.old_start < start
+        } else {
+            old_end(hunk) < start
+        }
+    };
+    let shift = |lines: usize, delta: isize| (lines as isize + delta).max(1) as usize;
+    let moved_start: isize = hunks
+        .iter()
+        .filter(|hunk| before_start(hunk))
+        .map(signed)
+        .sum();
+    let touching: Vec<&Hunk> = hunks.iter().filter(|hunk| touches(hunk)).collect();
+    let (Some(first), Some(last)) = (touching.first(), touching.last()) else {
+        return (shift(start, moved_start), shift(end, moved_start));
+    };
+    let moved_end: isize = hunks
+        .iter()
+        .filter(|hunk| before_start(hunk) || (touches(hunk) && old_end(hunk) <= end))
+        .map(signed)
+        .sum();
+    let new_start = if start < first.old_start {
+        shift(start, moved_start)
+    } else {
+        first.new_start.max(1)
+    };
+    let new_end = if end > old_end(last) {
+        shift(end, moved_end)
+    } else {
+        last.new_start + last.new_len.max(1) - 1
+    };
+    (new_start, new_end.max(new_start))
+}
+
+/// Where a note is now when its exact text is gone but git can say how the file changed since
+/// the commit the note was written on.
+pub(crate) async fn locate_with_history(annotation: &Annotation, file: &Path) -> Option<(usize, usize)> {
+    let commit = annotation.commit.as_deref()?;
+    let directory = file.parent()?;
+    let diff = crate::turn_history::run_git(
+        directory,
+        None,
+        &[
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            commit,
+            "--",
+            &file.to_string_lossy(),
+        ],
+    )
+    .await
+    .ok()?;
+    let hunks = parse_hunks(&String::from_utf8_lossy(&diff));
+    Some(map_through_hunks(
+        annotation.start_line,
+        annotation.end_line,
+        &hunks,
+    ))
+}
+
+/// The commit `file`'s text matches exactly, if `text` is the committed version.
+pub(crate) async fn commit_matching(file: &Path, text: &str) -> Option<String> {
+    let directory = file.parent()?;
+    let head = crate::turn_history::run_git(directory, None, &["rev-parse", "HEAD"])
+        .await
+        .ok()?;
+    let head = String::from_utf8_lossy(&head).trim().to_string();
+    let committed = crate::turn_history::run_git(
+        directory,
+        None,
+        &["show", &format!("{head}:./{}", file.file_name()?.to_string_lossy())],
+    )
+    .await
+    .ok()?;
+    (committed == text.as_bytes()).then_some(head)
 }
 
 impl Annotation {
@@ -54,6 +179,7 @@ impl Annotation {
             text,
             resolved: false,
             created_at,
+            commit: None,
         }
     }
 
@@ -151,42 +277,31 @@ pub(crate) fn set_resolved(directory: &Path, id: &str, resolved: bool) -> Result
     save(directory, &all)
 }
 
-/// Moves a note to where it was found, so the next lookup starts from there.
-pub(crate) fn update_position(
-    directory: &Path,
-    id: &str,
-    start_line: usize,
-    end_line: usize,
-) -> Result<()> {
-    let mut all = load(directory)?;
-    for annotation in all.iter_mut().filter(|annotation| annotation.id == id) {
-        annotation.start_line = start_line;
-        annotation.end_line = end_line;
-    }
-    save(directory, &all)
-}
-
-/// The notes of `path` whose lines still exist, with their current position, in file order.
-pub(crate) fn in_file(
+/// The notes of `path` that can still be placed, with their current position, in file order.
+/// A note is placed by its text, or failing that by how git says the file changed since the
+/// commit the note was written on.
+pub(crate) async fn in_file(
     annotations: &[Annotation],
     path: &Path,
     file_text: &str,
 ) -> Vec<(Annotation, usize, usize)> {
-    let mut found: Vec<_> = annotations
-        .iter()
-        .filter(|annotation| annotation.path == path)
-        .filter_map(|annotation| {
-            let (start, end) = annotation.locate(file_text)?;
-            Some((annotation.clone(), start, end))
-        })
-        .collect();
+    let mut found = Vec::new();
+    for annotation in annotations.iter().filter(|annotation| annotation.path == path) {
+        let position = match annotation.locate(file_text) {
+            Some(position) => Some(position),
+            None => locate_with_history(annotation, path).await,
+        };
+        if let Some((start, end)) = position {
+            found.push((annotation.clone(), start, end));
+        }
+    }
     found.sort_by_key(|(_, start, _)| *start);
     found
 }
 
 /// Text that hands the agent the unresolved notes in `root`, one per line of code. `None` when
 /// there are none. Notes whose lines no longer exist are left out.
-pub(crate) fn open_notes_message(directory: &Path, root: &Path) -> Result<Option<String>> {
+pub(crate) async fn open_notes_message(directory: &Path, root: &Path) -> Result<Option<String>> {
     let all = load(directory)?;
     let mut files: Vec<&Path> = all
         .iter()
@@ -200,7 +315,7 @@ pub(crate) fn open_notes_message(directory: &Path, root: &Path) -> Result<Option
         let Ok(text) = std::fs::read_to_string(file) else {
             continue;
         };
-        for (annotation, start, _) in in_file(&all, file, &text) {
+        for (annotation, start, _) in in_file(&all, file, &text).await {
             if !annotation.resolved {
                 let relative = file.strip_prefix(root).unwrap_or(file);
                 notes.push((relative.to_path_buf(), start, annotation.text));
@@ -274,6 +389,9 @@ mod tests {
 
     #[test]
     fn the_agent_is_handed_only_open_notes_that_still_have_their_lines() {
+        let open_notes = |directory: &Path, root: &Path| {
+            futures::executor::block_on(open_notes_message(directory, root)).unwrap()
+        };
         let directory = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("src.rs");
@@ -288,7 +406,7 @@ mod tests {
         add(directory.path(), note_at("done", 2, 2, "old")).unwrap();
         set_resolved(directory.path(), "done", true).unwrap();
         assert_eq!(
-            open_notes_message(directory.path(), root.path()).unwrap(),
+            open_notes(directory.path(), root.path()),
             Some(
                 "Notes I left on the code, please take them into account:\n- src.rs:6: why two?\n"
                     .to_string()
@@ -296,11 +414,8 @@ mod tests {
         );
         // The code under the note is gone, and another project has no notes at all.
         std::fs::write(&file, "nothing left\n").unwrap();
-        assert_eq!(open_notes_message(directory.path(), root.path()).unwrap(), None);
-        assert_eq!(
-            open_notes_message(directory.path(), Path::new("/elsewhere")).unwrap(),
-            None
-        );
+        assert_eq!(open_notes(directory.path(), root.path()), None);
+        assert_eq!(open_notes(directory.path(), Path::new("/elsewhere")), None);
     }
 
     #[test]
@@ -313,15 +428,81 @@ mod tests {
         other.path = "/p/other.rs".into();
         add(directory.path(), other).unwrap();
         set_resolved(directory.path(), "n", true).unwrap();
-        update_position(directory.path(), "n", 8, 9).unwrap();
 
         let all = load(directory.path()).unwrap();
         assert_eq!(all.len(), 2);
-        let listed = in_file(&all, Path::new("/p/file.rs"), ORIGINAL);
+        let listed = futures::executor::block_on(in_file(
+            &all,
+            Path::new("/p/file.rs"),
+            ORIGINAL,
+        ));
         assert_eq!(listed.len(), 1);
         let (annotation, start, end) = &listed[0];
         assert!(annotation.resolved);
         assert_eq!((*start, *end), (6, 7));
-        assert_eq!(annotation.start_line, 8);
+    }
+
+    #[test]
+    fn lines_move_through_the_hunks_git_reports() {
+        let hunk = |old_start, old_len, new_start, new_len| Hunk {
+            old_start,
+            old_len,
+            new_start,
+            new_len,
+        };
+        assert_eq!(
+            parse_hunks("diff --git a/x b/x\n@@ -3,0 +4,2 @@ fn\n+a\n+b\n@@ -9 +11 @@\n-c\n+d\n"),
+            vec![hunk(3, 0, 4, 2), hunk(9, 1, 11, 1)]
+        );
+        // Lines added above push the note down; lines added below leave it.
+        assert_eq!(map_through_hunks(10, 12, &[hunk(3, 0, 4, 2)]), (12, 14));
+        assert_eq!(map_through_hunks(10, 12, &[hunk(20, 0, 21, 5)]), (10, 12));
+        // Lines removed above pull it up.
+        assert_eq!(map_through_hunks(10, 12, &[hunk(2, 3, 1, 0)]), (7, 9));
+        // The note's own line rewritten: it follows the new text.
+        assert_eq!(map_through_hunks(10, 10, &[hunk(10, 1, 10, 3)]), (10, 12));
+        assert_eq!(map_through_hunks(10, 10, &[hunk(4, 0, 5, 2), hunk(10, 1, 12, 1)]), (12, 12));
+    }
+
+    #[gpui::test]
+    async fn a_note_follows_its_code_when_the_code_itself_was_edited(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-b", "main"]);
+        let file = root.path().join("src.rs");
+        std::fs::write(&file, ORIGINAL).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "one"]);
+
+        // Written on the committed text, so the note remembers the commit.
+        let mut annotation = note(6, 6);
+        annotation.path = file.clone();
+        assert!(commit_matching(&file, "something else\n").await.is_none());
+        annotation.commit = commit_matching(&file, ORIGINAL).await;
+        assert!(annotation.commit.is_some());
+
+        // Two lines are added above and the annotated line itself is rewritten.
+        let edited = format!("// a\n// b\n{}", ORIGINAL.replace("two();", "two(1);"));
+        std::fs::write(&file, &edited).unwrap();
+        assert_eq!(annotation.locate(&edited), None);
+        assert_eq!(locate_with_history(&annotation, &file).await, Some((8, 8)));
+        let listed = in_file(&[annotation.clone()], &file, &edited).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].1, listed[0].2), (8, 8));
+
+        // A note with no commit cannot be placed once its text is gone.
+        annotation.commit = None;
+        assert!(in_file(&[annotation], &file, &edited).await.is_empty());
     }
 }

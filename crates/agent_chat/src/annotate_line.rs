@@ -110,13 +110,13 @@ pub(crate) fn show_line_notes(
     let reading = cx.background_spawn(async move {
         let all = annotations::load(&directory)?;
         let here: Vec<_> = annotations::in_file(&all, &located.path, &located.text)
+            .await
             .into_iter()
             .filter(|(_, start, end)| overlaps((*start, *end), (located.start, located.end)))
             .collect();
         if resolve {
-            for (note, start, end) in &here {
+            for (note, _, _) in &here {
                 annotations::set_resolved(&directory, &note.id, true)?;
-                annotations::update_position(&directory, &note.id, *start, *end)?;
             }
         }
         anyhow::Ok(here)
@@ -205,8 +205,12 @@ impl NoteModal {
             );
             let directory = self.directory.clone();
             let editor = self.located.editor.clone();
-            let adding =
-                cx.background_spawn(async move { annotations::add(&directory, annotation) });
+            let text = self.located.text.clone();
+            let adding = cx.background_spawn(async move {
+                let mut annotation = annotation;
+                annotation.commit = annotations::commit_matching(&annotation.path, &text).await;
+                annotations::add(&directory, annotation)
+            });
             cx.spawn(async move |_, cx| {
                 adding.await?;
                 cx.update(|cx| crate::note_blocks::refresh(&editor, cx));
