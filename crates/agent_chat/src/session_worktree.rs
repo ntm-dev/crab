@@ -329,6 +329,46 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn three_threads_writing_the_same_file_do_not_overwrite_each_other(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (fs, _project, repository) = repository_in_fake_project(cx).await;
+        let mut worktrees = Vec::new();
+        for _ in 0..3 {
+            worktrees.push(
+                create_session_worktree(repository.clone(), &mut cx.to_async())
+                    .await
+                    .expect("worktree is created"),
+            );
+        }
+
+        for (index, worktree) in worktrees.iter().enumerate() {
+            fs.insert_file(
+                worktree.path.join("shared.rs"),
+                format!("thread {index}").into_bytes(),
+            )
+            .await;
+        }
+
+        for (index, worktree) in worktrees.iter().enumerate() {
+            let contents = fs
+                .load(&worktree.path.join("shared.rs"))
+                .await
+                .expect("file is readable");
+            assert_eq!(contents, format!("thread {index}"));
+        }
+        let original = fs
+            .load(Path::new(path!("/root/project/src/main.rs")))
+            .await
+            .expect("original file is readable");
+        assert_eq!(original, "fn main() {}");
+        let branches: std::collections::HashSet<_> =
+            worktrees.iter().map(|worktree| &worktree.branch).collect();
+        assert_eq!(branches.len(), 3);
+    }
+
+    #[gpui::test]
     async fn names_do_not_collide_with_existing_worktrees(cx: &mut TestAppContext) {
         init_test(cx);
         let (_fs, _project, repository) = repository_in_fake_project(cx).await;
