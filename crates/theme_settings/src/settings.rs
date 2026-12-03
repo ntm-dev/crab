@@ -20,6 +20,7 @@ use theme::{
 
 const MIN_FONT_SIZE: Pixels = px(6.0);
 const MAX_FONT_SIZE: Pixels = px(100.0);
+const MAX_UI_FONT_SIZE: Pixels = px(20.0);
 const MIN_LINE_HEIGHT: f32 = 1.0;
 
 pub(crate) fn ui_density_from_settings(val: settings::UiDensity) -> UiDensity {
@@ -222,8 +223,8 @@ impl IconThemeSelection {
             },
         };
 
-        let is_symbols = [SYMBOLS_ICON_THEME_NAME, SYMBOLS_ICON_THEME_LIGHT_NAME]
-            .contains(&name.0.as_ref());
+        let is_symbols =
+            [SYMBOLS_ICON_THEME_NAME, SYMBOLS_ICON_THEME_LIGHT_NAME].contains(&name.0.as_ref());
         if !is_symbols {
             return name;
         }
@@ -573,7 +574,7 @@ impl ThemeSettings {
             .try_global::<UiFontSize>()
             .map(|size| size.0)
             .unwrap_or(self.ui_font_size);
-        clamp_font_size(font_size)
+        clamp_ui_font_size(font_size)
     }
 
     pub fn git_commit_buffer_font_size(&self, cx: &App) -> Pixels {
@@ -743,7 +744,7 @@ pub fn adjust_ui_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
     let adjusted_size = cx
         .try_global::<UiFontSize>()
         .map_or(ui_font_size, |adjusted_size| adjusted_size.0);
-    cx.set_global(UiFontSize(clamp_font_size(f(adjusted_size))));
+    cx.set_global(UiFontSize(clamp_ui_font_size(f(adjusted_size))));
     cx.refresh_windows();
 }
 
@@ -790,6 +791,10 @@ pub fn reset_markdown_preview_font_size(cx: &mut App) {
 }
 
 /// Ensures font size is within the valid range.
+pub fn clamp_ui_font_size(size: Pixels) -> Pixels {
+    size.clamp(MIN_FONT_SIZE, MAX_UI_FONT_SIZE)
+}
+
 pub fn clamp_font_size(size: Pixels) -> Pixels {
     size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
 }

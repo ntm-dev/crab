@@ -396,12 +396,7 @@ impl GitPanel {
                         .size(IconSize::XSmall)
                         .color(Color::Muted),
                     )
-                    .child(
-                        Label::new(header.title())
-                            .color(Color::Default)
-                            .weight(gpui::FontWeight::NORMAL)
-                            .size(LabelSize::Small),
-                    ),
+                    .child(Label::new(header.title()).color(Color::Default)),
             )
             .child(if section_is_empty {
                 gpui::Empty.into_any_element()
@@ -629,10 +624,78 @@ impl GitPanel {
         }
         let mut container = container.flex_1();
         container.style().flex_grow = Some(self.section_weights[index]);
-        match (0..index).rev().find(|upper| growing[*upper]) {
+        let position = self
+            .section_order
+            .iter()
+            .position(|section| *section == index)
+            .unwrap_or(index);
+        match self.section_order[..position]
+            .iter()
+            .rev()
+            .copied()
+            .find(|upper| growing[*upper])
+        {
             Some(upper) => container.child(self.render_section_sash(upper, index, cx)),
             None => container,
         }
+    }
+
+    pub(super) fn section_drag_handle(
+        &self,
+        header: gpui::Stateful<Div>,
+        section: usize,
+        label: SharedString,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let position = |order: &[usize; 4], target: usize| {
+            order
+                .iter()
+                .position(|candidate| *candidate == target)
+                .unwrap_or(target)
+        };
+        let order = self.section_order;
+        let own_position = position(&order, section);
+        header
+            .on_drag(DraggedGitSection { section, label }, |dragged, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| dragged.clone())
+            })
+            .drag_over::<DraggedGitSection>(move |style, dragged, _, cx| {
+                let colors = cx.theme().colors();
+                let style = style
+                    .bg(colors.drop_target_background)
+                    .border_color(colors.drop_target_border);
+                if own_position < position(&order, dragged.section) {
+                    style.border_t_2()
+                } else {
+                    style.border_b_2()
+                }
+            })
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedGitSection, _, cx| {
+                    this.move_section(dragged.section, section, cx);
+                }),
+            )
+    }
+
+    fn move_section(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to {
+            return;
+        }
+        let (Some(from_position), Some(to_position)) = (
+            self.section_order
+                .iter()
+                .position(|section| *section == from),
+            self.section_order.iter().position(|section| *section == to),
+        ) else {
+            return;
+        };
+        let mut order = Vec::from(self.section_order);
+        let moved = order.remove(from_position);
+        order.insert(to_position, moved);
+        self.section_order.copy_from_slice(&order);
+        self.serialize(cx);
+        cx.notify();
     }
 
     pub(super) fn render_section_sash(
@@ -644,13 +707,14 @@ impl GitPanel {
         let sash_color = cx.theme().colors().border_focused;
         let dragging = self.sash_drag.is_some_and(|drag| drag.lower == lower)
             && cx.active_drag_value::<DraggedSash>().is_some();
-        div()
+        let sash = div()
             .id(("section-sash", lower))
             .absolute()
             .top_0()
             .left_0()
             .right_0()
             .h(px(4.))
+            .occlude()
             .cursor_row_resize()
             .hover(move |style| style.bg(sash_color))
             .when(dragging, move |style| style.bg(sash_color))
@@ -678,7 +742,8 @@ impl GitPanel {
                         lower_height: bounds[lower].size.height,
                     });
                 }),
-            )
+            );
+        gpui::deferred(sash).with_priority(1)
     }
 
     pub(super) fn resize_sections(&mut self, y: Pixels, cx: &mut Context<Self>) {
@@ -693,6 +758,7 @@ impl GitPanel {
         let upper = (drag.upper_height + (y - drag.start_y)).clamp(min, total - min);
         self.section_weights[drag.upper] = f32::from(upper);
         self.section_weights[drag.lower] = f32::from(total - upper);
+        self.serialize(cx);
         cx.notify();
     }
 

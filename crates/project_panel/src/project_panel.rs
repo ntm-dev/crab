@@ -27,7 +27,7 @@ use gpui::{
     PathPromptOptions, Pixels, Point, PromptButton, PromptLevel, Render, ScrollHandle,
     ScrollStrategy, Stateful,
     Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, anchored,
-    deferred, div, hsla, linear_color_stop, linear_gradient, point, px, size, transparent_white,
+    canvas, deferred, div, hsla, linear_color_stop, linear_gradient, point, px, size, transparent_white,
     uniform_list,
 };
 use i18n::{n, t, tc};
@@ -44,7 +44,8 @@ use project::{
 use project_panel_settings::ProjectPanelSettings;
 use rayon::slice::ParallelSliceMut;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use db::kvp::KeyValueStore;
+use serde::{Deserialize, Serialize};
 use settings::{
     DockSide, ProjectPanelEntrySpacing, ProjectPanelOpenMode, Settings, SettingsStore,
     ShowDiagnostics, ShowIndentGuides, update_settings_file,
@@ -185,10 +186,96 @@ pub struct ProjectPanel {
     outline_panel: Option<Entity<outline_panel::OutlinePanel>>,
     outline_expanded: bool,
     open_editors_scroll_handle: ScrollHandle,
+    open_editors_height: Option<Pixels>,
+    open_editors_measured_height: std::rc::Rc<std::cell::Cell<Pixels>>,
+    outline_height: Pixels,
+    section_drag: Option<SectionDrag>,
+    section_order: Vec<ExplorerSection>,
+    pending_layout_serialization: Task<()>,
     /// The active item the "Open Editors" list was last scrolled to, so the list only
     /// jumps to an item when it becomes active and not on every render.
     open_editors_revealed_item: std::cell::Cell<Option<EntityId>>,
     state: State,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionSash {
+    OpenEditors,
+    Outline,
+}
+
+#[derive(Clone, Copy)]
+struct SectionDrag {
+    sash: SectionSash,
+    grow_down: bool,
+    start_y: Pixels,
+    start_height: Pixels,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExplorerSection {
+    OpenEditors,
+    Tree,
+    Outline,
+}
+
+impl ExplorerSection {
+    fn index(self) -> u8 {
+        match self {
+            ExplorerSection::OpenEditors => 0,
+            ExplorerSection::Tree => 1,
+            ExplorerSection::Outline => 2,
+        }
+    }
+
+    fn from_index(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(ExplorerSection::OpenEditors),
+            1 => Some(ExplorerSection::Tree),
+            2 => Some(ExplorerSection::Outline),
+            _ => None,
+        }
+    }
+}
+
+const EXPLORER_LAYOUT_KEY: &str = "ProjectPanelLayout";
+
+#[derive(Default, Serialize, Deserialize)]
+struct SerializedExplorerLayout {
+    #[serde(default)]
+    section_order: Vec<u8>,
+    #[serde(default)]
+    open_editors_height: Option<f32>,
+    #[serde(default)]
+    outline_height: Option<f32>,
+}
+
+#[derive(Clone)]
+struct DraggedExplorerSection {
+    section: ExplorerSection,
+    title: SharedString,
+}
+
+impl Render for DraggedExplorerSection {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        h_flex()
+            .h(ui::scaled_px(22.))
+            .px_2()
+            .bg(colors.elevated_surface_background)
+            .border_1()
+            .border_color(colors.border_focused)
+            .child(Label::section_header(self.title.clone()))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DraggedSectionSash;
+
+impl Render for DraggedSectionSash {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
 }
 
 struct UpdateVisibleEntriesTask {
@@ -972,6 +1059,16 @@ impl ProjectPanel {
                 outline_panel: None,
                 outline_expanded: false,
                 open_editors_scroll_handle: ScrollHandle::new(),
+                open_editors_height: None,
+                open_editors_measured_height: Default::default(),
+                outline_height: px(300.),
+                section_drag: None,
+                section_order: vec![
+                    ExplorerSection::OpenEditors,
+                    ExplorerSection::Tree,
+                    ExplorerSection::Outline,
+                ],
+                pending_layout_serialization: Task::ready(()),
                 open_editors_revealed_item: Default::default(),
             };
             this.update_visible_entries(None, false, false, window, cx);
@@ -1072,9 +1169,58 @@ impl ProjectPanel {
         workspace: WeakEntity<Workspace>,
         mut cx: AsyncWindowContext,
     ) -> Result<Entity<Self>> {
+        let kvp = workspace.read_with(&cx, |_, cx| KeyValueStore::global(cx))?;
+        let layout = cx
+            .background_spawn(async move { kvp.read_kvp(EXPLORER_LAYOUT_KEY) })
+            .await
+            .log_err()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<SerializedExplorerLayout>(&raw).log_err());
         workspace.update_in(&mut cx, |workspace, window, cx| {
-            ProjectPanel::new(workspace, window, cx)
+            let panel = ProjectPanel::new(workspace, window, cx);
+            if let Some(layout) = layout {
+                panel.update(cx, |panel, _| panel.apply_layout(layout));
+            }
+            panel
         })
+    }
+
+    fn apply_layout(&mut self, layout: SerializedExplorerLayout) {
+        let mut order: Vec<ExplorerSection> = Vec::new();
+        for index in layout.section_order {
+            if let Some(section) = ExplorerSection::from_index(index)
+                && !order.contains(&section)
+            {
+                order.push(section);
+            }
+        }
+        if order.len() == 3 {
+            self.section_order = order;
+        }
+        if let Some(height) = layout.open_editors_height {
+            self.open_editors_height = Some(px(height.clamp(22., 800.)));
+        }
+        if let Some(height) = layout.outline_height {
+            self.outline_height = px(height.clamp(48., 1000.));
+        }
+    }
+
+    fn serialize_layout(&mut self, cx: &mut Context<Self>) {
+        let layout = SerializedExplorerLayout {
+            section_order: self.section_order.iter().map(|s| s.index()).collect(),
+            open_editors_height: self.open_editors_height.map(f32::from),
+            outline_height: Some(f32::from(self.outline_height)),
+        };
+        let kvp = KeyValueStore::global(cx);
+        self.pending_layout_serialization = cx.background_spawn(async move {
+            let result: Result<()> = async {
+                let raw = serde_json::to_string(&layout)?;
+                kvp.write_kvp(EXPLORER_LAYOUT_KEY.to_string(), raw).await?;
+                Ok(())
+            }
+            .await;
+            result.log_err();
+        });
     }
 
     fn update_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -1742,6 +1888,7 @@ impl ProjectPanel {
     /// VS Code-style "OPEN EDITORS" section listing the files open in every pane.
     fn render_open_editors(
         &self,
+        grow_down: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1905,7 +2052,7 @@ impl ProjectPanel {
         }
         v_flex()
             .w_full()
-            .child(
+            .child(self.section_header_draggable(
                 h_flex()
                     .id("open-editors-header")
                     .w_full()
@@ -1922,25 +2069,52 @@ impl ProjectPanel {
                         .size(IconSize::Small)
                         .color(Color::Muted),
                     )
-                    .child(
-                        Label::new(t!("Open Editors"))
-                            .weight(FontWeight::SEMIBOLD),
-                    )
+                    .child(Label::section_header(t!("Open Editors")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_editors_expanded = !this.open_editors_expanded;
                         cx.notify();
                     })),
-            )
+                ExplorerSection::OpenEditors,
+                SharedString::from(t!("Open Editors").to_string()),
+                cx,
+            ))
             .child(
                 v_flex()
-                    .id("open-editors-list")
                     .relative()
                     .w_full()
-                    .max_h(ui::scaled_px(OPEN_EDITORS_ROW_HEIGHT * OPEN_EDITORS_MAX_VISIBLE_ROWS))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.open_editors_scroll_handle)
-                    .children(rows)
-                    .vertical_scrollbar_for(&self.open_editors_scroll_handle, window, cx),
+                    .child(
+                        v_flex()
+                            .id("open-editors-list")
+                            .relative()
+                            .w_full()
+                            .max_h(ui::scaled_px(
+                                OPEN_EDITORS_ROW_HEIGHT * OPEN_EDITORS_MAX_VISIBLE_ROWS,
+                            ))
+                            .when_some(self.open_editors_height, |this, height| this.max_h(height))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.open_editors_scroll_handle)
+                            .children(rows)
+                            .vertical_scrollbar_for(&self.open_editors_scroll_handle, window, cx),
+                    )
+                    .child(
+                        canvas(
+                            {
+                                let measured = self.open_editors_measured_height.clone();
+                                move |bounds, _, _| measured.set(bounds.size.height)
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .when(expanded, |this| {
+                        this.child(self.render_section_sash(
+                            SectionSash::OpenEditors,
+                            px(0.),
+                            grow_down,
+                            cx,
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -1960,15 +2134,175 @@ impl ProjectPanel {
         cx.notify();
     }
 
-    fn render_outline_section(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn render_section_sash(
+        &self,
+        sash: SectionSash,
+        start_height: Pixels,
+        grow_down: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sash_color = cx.theme().colors().border_focused;
+        let dragging = self.section_drag.is_some_and(|drag| drag.sash == sash)
+            && cx.active_drag_value::<DraggedSectionSash>().is_some();
+        let id = match sash {
+            SectionSash::OpenEditors => "open-editors-sash",
+            SectionSash::Outline => "outline-sash",
+        };
+        let sash_element = div()
+            .id(id)
+            .absolute()
+            .left_0()
+            .right_0()
+            .h(px(4.))
+            .map(|this| {
+                if grow_down {
+                    this.bottom_0()
+                } else {
+                    this.top_0()
+                }
+            })
+            .occlude()
+            .cursor_row_resize()
+            .hover(move |style| style.bg(sash_color))
+            .when(dragging, move |style| style.bg(sash_color))
+            .on_drag(DraggedSectionSash, |dragged, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| *dragged)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let start_height = match sash {
+                        SectionSash::OpenEditors => this.open_editors_measured_height.get(),
+                        SectionSash::Outline => start_height,
+                    };
+                    this.section_drag = Some(SectionDrag {
+                        sash,
+                        grow_down,
+                        start_y: event.position.y,
+                        start_height,
+                    });
+                }),
+            );
+        deferred(sash_element).with_priority(1)
+    }
+
+    fn resize_section(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = self.section_drag else {
+            return;
+        };
+        let delta = if drag.grow_down {
+            y - drag.start_y
+        } else {
+            drag.start_y - y
+        };
+        match drag.sash {
+            SectionSash::OpenEditors => {
+                self.open_editors_height =
+                    Some((drag.start_height + delta).clamp(px(22.), px(800.)));
+            }
+            SectionSash::Outline => {
+                self.outline_height = (drag.start_height + delta).clamp(px(48.), px(1000.));
+            }
+        }
+        self.serialize_layout(cx);
+        cx.notify();
+    }
+
+    fn move_section(
+        &mut self,
+        dragged: ExplorerSection,
+        target: ExplorerSection,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged == target {
+            return;
+        }
+        let Some(from) = self.section_order.iter().position(|s| *s == dragged) else {
+            return;
+        };
+        let Some(to) = self.section_order.iter().position(|s| *s == target) else {
+            return;
+        };
+        self.section_order.remove(from);
+        self.section_order.insert(to, dragged);
+        self.serialize_layout(cx);
+        cx.notify();
+    }
+
+    fn section_header_draggable(
+        &self,
+        header: Stateful<Div>,
+        section: ExplorerSection,
+        title: SharedString,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let drop_color = cx.theme().colors().drop_target_background;
+        header
+            .on_drag(
+                DraggedExplorerSection { section, title },
+                |dragged, _, _, cx| cx.new(|_| dragged.clone()),
+            )
+            .drag_over::<DraggedExplorerSection>(move |style, _, _, _| style.bg(drop_color))
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedExplorerSection, _, cx| {
+                    this.move_section(dragged.section, section, cx);
+                }),
+            )
+    }
+
+    fn render_sections_around_tree(
+        &self,
+        has_worktree: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let tree_ix = self
+            .section_order
+            .iter()
+            .position(|s| *s == ExplorerSection::Tree)
+            .unwrap_or(0);
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for (ix, section) in self.section_order.clone().into_iter().enumerate() {
+            let grow_down = ix < tree_ix;
+            let element = match section {
+                ExplorerSection::OpenEditors => {
+                    has_worktree.then(|| self.render_open_editors(grow_down, window, cx))
+                }
+                ExplorerSection::Outline => self.render_outline_section(grow_down, cx),
+                ExplorerSection::Tree => None,
+            };
+            if let Some(element) = element {
+                if grow_down {
+                    before.push(element);
+                } else {
+                    after.push(element);
+                }
+            }
+        }
+        (before, after)
+    }
+
+    fn render_outline_section(
+        &self,
+        grow_down: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let outline = self.outline_panel.clone()?;
         let expanded = self.outline_expanded;
         let toggled = outline.clone();
+        let outline_height = self.outline_height;
+        let sash = expanded
+            .then(|| self.render_section_sash(SectionSash::Outline, outline_height, grow_down, cx));
         Some(
             v_flex()
+                .relative()
                 .w_full()
                 .flex_none()
-                .child(
+                .children(sash)
+                .child(self.section_header_draggable(
                     h_flex()
                         .id("outline-section-header")
                         .w_full()
@@ -1995,17 +2329,17 @@ impl ProjectPanel {
                             .size(IconSize::Small)
                             .color(Color::Muted),
                         )
-                        .child(
-                            Label::new(t!("Outline"))
-                                .weight(FontWeight::SEMIBOLD),
-                        ),
-                )
+                        .child(Label::section_header(t!("Outline"))),
+                    ExplorerSection::Outline,
+                    SharedString::from(t!("Outline").to_string()),
+                    cx,
+                ))
                 .when(expanded, |this| {
                     this.child(
                         div()
                             .relative()
                             .w_full()
-                            .h(ui::scaled_px(300.))
+                            .h(outline_height)
                             .overflow_hidden()
                             .child(outline),
                     )
@@ -2015,7 +2349,6 @@ impl ProjectPanel {
     }
 
     fn render_explorer_header(&self, cx: &Context<Self>) -> impl IntoElement {
-        // VS Code shows the workspace (root folder) name in upper case.
         let title = {
             let project = self.project.read(cx);
             let mut worktrees = project.visible_worktrees(cx);
@@ -2023,11 +2356,12 @@ impl ProjectPanel {
                 (Some(worktree), None) => {
                     worktree.read(cx).root_name_str().to_string()
                 }
-                _ => t!("FOLDERS").to_string(),
+                _ => t!("Folders").to_string(),
             }
         };
         let explorer_expanded = self.explorer_expanded;
-        h_flex()
+        let drag_title = SharedString::from(title.clone());
+        let header = h_flex()
             .id("explorer-header")
             .w_full()
             .h(ui::scaled_px(22.))
@@ -2049,11 +2383,7 @@ impl ProjectPanel {
                 .size(IconSize::Small)
                 .color(Color::Muted),
             )
-            .child(
-                Label::new(title)
-                    .weight(FontWeight::SEMIBOLD)
-                    .truncate(),
-            )
+            .child(Label::section_header(title).truncate())
             .child(div().flex_1())
             .child(
                 IconButton::new("explorer-new-file", IconName::NewFile)
@@ -2094,7 +2424,8 @@ impl ProjectPanel {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.collapse_all_entries(&CollapseAllEntries, window, cx);
                     })),
-            )
+            );
+        self.section_header_draggable(header, ExplorerSection::Tree, drag_title, cx)
     }
 
     fn render_explorer_more_actions(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -5242,7 +5573,7 @@ impl ProjectPanel {
             .visible_worktrees(cx)
             .map(|worktree| worktree.read(cx).snapshot())
             .collect();
-        let hide_root = settings.hide_root && visible_worktrees.len() == 1;
+        let hide_root = visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
@@ -8194,7 +8525,8 @@ impl Render for ProjectPanel {
 
         let has_worktree = !self.state.visible_entries.is_empty();
         // Built before `project` below borrows `cx`.
-        let open_editors = has_worktree.then(|| self.render_open_editors(window, cx));
+        let (sections_before, sections_after) =
+            self.render_sections_around_tree(has_worktree, window, cx);
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
         let indent_size = panel_settings.indent_size;
@@ -8301,6 +8633,9 @@ impl Render for ProjectPanel {
                             this.clear_drag_state(cx);
                         }))
                 })
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<DraggedSectionSash>, _, cx| {
+                    this.resize_section(event.event.position.y, cx);
+                }))
                 .size_full()
                 .relative()
                 .on_modifiers_changed(cx.listener(
@@ -8391,7 +8726,7 @@ impl Render for ProjectPanel {
                                 .child(Label::new(t!("Explorer")))
                                 .child(self.render_explorer_more_actions(cx)),
                         )
-                        .children(open_editors)
+                        .children(sections_before)
                         .child(self.render_explorer_header(cx))
                         .child(v_flex().id("project-panel-scroll-area").flex_1().min_h_0().w_full().relative()
                         .when(!self.explorer_expanded, |this| this.hidden())
@@ -8813,7 +9148,7 @@ impl Render for ProjectPanel {
                             window,
                             cx,
                         ))
-                        .children(self.render_outline_section(cx))
+                        .children(sections_after)
                         .size_full(),
                 )
                 .children(self.context_menu.as_ref().map(|context_menu| {

@@ -1109,7 +1109,7 @@ impl GitPanel {
                             .flex_shrink_0()
                             .max_w_full()
                             .overflow_hidden()
-                            .child(Label::new(subject).size(LabelSize::Small).truncate()),
+                            .child(Label::new(subject).truncate()),
                     )
                     .child({
                         let mut meta = h_flex()
@@ -1131,7 +1131,7 @@ impl GitPanel {
                                 this.child(
                                     div().flex_none().relative().top(px(0.75)).child(
                                         Label::new(relative_time)
-                                            .size(LabelSize::XSmall)
+                                            .size(LabelSize::Custom(gpui::rems(0.9)))
                                             .color(Color::Muted)
                                             .single_line(),
                                     ),
@@ -1141,7 +1141,7 @@ impl GitPanel {
                                 this.child(
                                     div().flex_none().relative().top(px(0.75)).child(
                                         Label::new(author_name.clone())
-                                            .size(LabelSize::XSmall)
+                                            .size(LabelSize::Custom(gpui::rems(0.9)))
                                             .color(Color::Muted)
                                             .single_line(),
                                     ),
@@ -1165,7 +1165,7 @@ impl GitPanel {
                     .when(commit == 0, |this| {
                         this.child(
                             IconButton::new(("commit-history-undo", row_index), IconName::Undo)
-                                .icon_size(IconSize::XSmall)
+                                .icon_size(IconSize::Medium)
                                 .tooltip(Tooltip::text(t!("Undo Commit")))
                                 .on_click(move |_, window, cx| {
                                     window.dispatch_action(git::Uncommit.boxed_clone(), cx);
@@ -1176,7 +1176,7 @@ impl GitPanel {
                     .when(commit == 0 && is_unpushed, |this| {
                         this.child(
                             IconButton::new(("commit-history-push", row_index), IconName::ArrowUp)
-                                .icon_size(IconSize::XSmall)
+                                .icon_size(IconSize::Medium)
                                 .tooltip(Tooltip::text(t!("Push")))
                                 .on_click(move |_, window, cx| {
                                     window.dispatch_action(git::Push.boxed_clone(), cx);
@@ -1189,7 +1189,7 @@ impl GitPanel {
                             ("commit-history-open-changes", row_index),
                             IconName::DiffMultiple,
                         )
-                        .icon_size(IconSize::XSmall)
+                        .icon_size(IconSize::Medium)
                         .tooltip(Tooltip::text(t!("Open All Changes")))
                         .on_click({
                             let sha = sha_string.clone();
@@ -1211,7 +1211,7 @@ impl GitPanel {
                     )
                     .child(
                         IconButton::new(("commit-history-copy", row_index), IconName::Copy)
-                            .icon_size(IconSize::XSmall)
+                            .icon_size(IconSize::Medium)
                             .tooltip(Tooltip::text(t!("Copy Commit SHA")))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_sha.clone()));
@@ -1221,7 +1221,8 @@ impl GitPanel {
                     .when_some(remote_commit_link, |this, (provider_name, url)| {
                         this.child(
                             IconButton::new(("commit-history-remote", row_index), IconName::Globe)
-                                .icon_size(IconSize::XSmall)
+                                .icon_size(IconSize::Medium)
+                                .icon_color(Color::Accent)
                                 .tooltip(Tooltip::text(t!(
                                     "Open Commit on {provider}",
                                     provider = provider_name
@@ -1344,7 +1345,6 @@ impl GitPanel {
                     .child(
                         div().min_w_0().child(
                             Label::new(file_name)
-                                .size(LabelSize::Small)
                                 .color(status_color)
                                 .when(file.status == StatusCode::Deleted, Label::strikethrough)
                                 .truncate(),
@@ -1354,7 +1354,7 @@ impl GitPanel {
                         this.child(
                             div().min_w_0().flex_1().relative().top(px(0.75)).child(
                                 Label::new(directory)
-                                    .size(LabelSize::XSmall)
+                                    .size(LabelSize::Custom(gpui::rems(0.9)))
                                     .color(Color::Muted)
                                     .truncate_start(),
                             ),
@@ -1582,11 +1582,7 @@ impl GitPanel {
             .border_color(gpui::transparent_black())
             .hover(|s| s.bg(cx.theme().colors().element_hover))
             .child(self.history_folder_indicators(&path, collapsed, cx))
-            .child(
-                div()
-                    .min_w_0()
-                    .child(Label::new(name).size(LabelSize::Small).truncate()),
-            )
+            .child(div().min_w_0().child(Label::new(name).truncate()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {

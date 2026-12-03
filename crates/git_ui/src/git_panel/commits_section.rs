@@ -10,14 +10,20 @@ impl GitPanel {
         let collapsed = self.commits_collapsed;
         let colors = cx.theme().colors();
         let hover_bg = colors.ghost_element_hover;
+        let border_variant = colors.border_variant;
         let branch_name: Option<SharedString> = repo
             .read(cx)
             .branch
             .as_ref()
             .map(|branch| branch.name().to_string().into());
 
-        let header = h_flex()
-            .id("commits-header")
+        let header = self
+            .section_drag_handle(
+                h_flex().id("commits-header"),
+                SECTION_COMMITS,
+                t!("Commits").into(),
+                cx,
+            )
             .h(self.list_item_height())
             .w_full()
             .pl_2p5()
@@ -25,7 +31,7 @@ impl GitPanel {
             .gap_1()
             .cursor_pointer()
             .border_t_1()
-            .border_color(colors.border_variant)
+            .border_color(border_variant)
             .hover(|style| style.bg(hover_bg))
             .items_baseline()
             .child(
@@ -39,11 +45,7 @@ impl GitPanel {
                     .color(Color::Muted),
                 ),
             )
-            .child(
-                Label::new(t!("Commits"))
-                    .weight(gpui::FontWeight::BOLD)
-                    .size(LabelSize::Small),
-            )
+            .child(Label::section_header(t!("Commits")))
             .children(branch_name.clone().map(|name| {
                 Label::new(name)
                     .size(LabelSize::Small)

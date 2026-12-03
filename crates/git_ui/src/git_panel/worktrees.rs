@@ -31,8 +31,13 @@ impl GitPanel {
         let hover_bg = colors.ghost_element_hover;
         let border_variant = colors.border_variant;
 
-        let header = h_flex()
-            .id("worktrees-header")
+        let header = self
+            .section_drag_handle(
+                h_flex().id("worktrees-header"),
+                SECTION_WORKTREES,
+                t!("Worktrees").into(),
+                cx,
+            )
             .h(self.list_item_height())
             .w_full()
             .pl_2p5()
@@ -49,11 +54,7 @@ impl GitPanel {
                 .size(IconSize::XSmall)
                 .color(Color::Muted),
             )
-            .child(
-                Label::new(t!("Worktrees"))
-                    .weight(gpui::FontWeight::BOLD)
-                    .size(LabelSize::Small),
-            )
+            .child(Label::section_header(t!("Worktrees")))
             .child(
                 div().relative().top(px(0.75)).child(
                     Label::new(self.worktrees.len().to_string())

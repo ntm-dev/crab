@@ -2029,7 +2029,7 @@ impl Render for DebugPanel {
                                 .justify_between()
                                 .border_b_1()
                                 .border_color(cx.theme().colors().border_variant)
-                                .child(Label::new(t!("Breakpoints")).size(LabelSize::Small))
+                                .child(Label::section_header(t!("Breakpoints")))
                                 .child(
                                     h_flex().visible_on_hover("base-breakpoint-list").child(
                                         self.breakpoint_list.read(cx).render_control_strip(),

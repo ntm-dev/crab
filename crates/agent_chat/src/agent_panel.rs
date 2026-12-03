@@ -587,8 +587,7 @@ impl AgentPanel {
                             .gap(px(SPACE_SM))
                             .px(px(SPACE_SM))
                             .text_size(ui(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.text.opacity(0.8))
+                            .text_color(colors.text)
                             .child(faded_label(
                                 "agent-panel-title",
                                 false,
@@ -1017,7 +1016,7 @@ impl AgentPanel {
             false,
             div()
                 .text_size(ui(12.))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(faint)
                 .child(label),
         );

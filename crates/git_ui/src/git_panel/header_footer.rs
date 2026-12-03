@@ -267,16 +267,17 @@ impl GitPanel {
                 .w_full()
                 .flex_none()
                 .child(
-                    h_flex()
-                        .h(self.list_item_height())
-                        .w_full()
-                        .pl_2p5()
-                        .pr_2()
-                        .child(
-                            Label::new(t!("Source Control"))
-                                .weight(gpui::FontWeight::BOLD)
-                                .size(LabelSize::Small),
-                        ),
+                    self.section_drag_handle(
+                        h_flex().id("changes-title-header"),
+                        SECTION_CHANGES,
+                        t!("Changes").into(),
+                        cx,
+                    )
+                    .h(self.list_item_height())
+                    .w_full()
+                    .pl_2p5()
+                    .pr_2()
+                    .child(Label::new(t!("Source Control"))),
                 )
                 .child(
                     h_flex()
@@ -305,11 +306,7 @@ impl GitPanel {
                                     .size(IconSize::XSmall)
                                     .color(Color::Muted),
                                 )
-                                .child(
-                                    Label::new(t!("Changes"))
-                                        .weight(gpui::FontWeight::BOLD)
-                                        .size(LabelSize::Small),
-                                )
+                                .child(Label::new(t!("Changes")))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.changes_collapsed = !this.changes_collapsed;
                                     cx.notify();

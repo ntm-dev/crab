@@ -946,33 +946,31 @@ fn register_actions(
         })
         .register_action({
             let fs = app_state.fs.clone();
-            move |_, action: &crab_actions::IncreaseUiFontSize, _window, cx| {
+            move |workspace, action: &crab_actions::IncreaseUiFontSize, _window, cx| {
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, cx| {
                         let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx) + px(1.0);
-                        let _ = settings
-                            .theme
-                            .ui_font_size
-                            .insert(f32::from(theme_settings::clamp_font_size(ui_font_size)).into());
+                        let _ = settings.theme.ui_font_size.insert(
+                            f32::from(theme_settings::clamp_ui_font_size(ui_font_size)).into(),
+                        );
                     });
                 } else {
-                    theme_settings::adjust_ui_font_size(cx, |size| size + px(1.0));
+                    zoom_with_limit_toast(workspace, px(1.0), false, cx);
                 }
             }
         })
         .register_action({
             let fs = app_state.fs.clone();
-            move |_, action: &crab_actions::DecreaseUiFontSize, _window, cx| {
+            move |workspace, action: &crab_actions::DecreaseUiFontSize, _window, cx| {
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, cx| {
                         let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx) - px(1.0);
-                        let _ = settings
-                            .theme
-                            .ui_font_size
-                            .insert(f32::from(theme_settings::clamp_font_size(ui_font_size)).into());
+                        let _ = settings.theme.ui_font_size.insert(
+                            f32::from(theme_settings::clamp_ui_font_size(ui_font_size)).into(),
+                        );
                     });
                 } else {
-                    theme_settings::adjust_ui_font_size(cx, |size| size - px(1.0));
+                    zoom_with_limit_toast(workspace, px(-1.0), false, cx);
                 }
             }
         })
@@ -985,12 +983,15 @@ fn register_actions(
                     });
                 } else {
                     theme_settings::reset_ui_font_size(cx);
+                    update_settings_file(fs.clone(), cx, move |settings, _| {
+                        settings.theme.ui_font_size = None;
+                    });
                 }
             }
         })
         .register_action({
             let fs = app_state.fs.clone();
-            move |_, action: &crab_actions::IncreaseBufferFontSize, _window, cx| {
+            move |workspace, action: &crab_actions::IncreaseBufferFontSize, _window, cx| {
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, cx| {
                         let buffer_font_size =
@@ -1001,14 +1002,13 @@ fn register_actions(
                             .insert(f32::from(theme_settings::clamp_font_size(buffer_font_size)).into());
                     });
                 } else {
-                    theme_settings::increase_buffer_font_size(cx);
-                    theme_settings::adjust_ui_font_size(cx, |size| size + px(1.0));
+                    zoom_with_limit_toast(workspace, px(1.0), true, cx);
                 }
             }
         })
         .register_action({
             let fs = app_state.fs.clone();
-            move |_, action: &crab_actions::DecreaseBufferFontSize, _window, cx| {
+            move |workspace, action: &crab_actions::DecreaseBufferFontSize, _window, cx| {
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, cx| {
                         let buffer_font_size =
@@ -1019,8 +1019,7 @@ fn register_actions(
                             .insert(f32::from(theme_settings::clamp_font_size(buffer_font_size)).into());
                     });
                 } else {
-                    theme_settings::decrease_buffer_font_size(cx);
-                    theme_settings::adjust_ui_font_size(cx, |size| size - px(1.0));
+                    zoom_with_limit_toast(workspace, px(-1.0), true, cx);
                 }
             }
         })
@@ -1034,6 +1033,10 @@ fn register_actions(
                 } else {
                     theme_settings::reset_buffer_font_size(cx);
                     theme_settings::reset_ui_font_size(cx);
+                    update_settings_file(fs.clone(), cx, move |settings, _| {
+                        settings.theme.buffer_font_size = None;
+                        settings.theme.ui_font_size = None;
+                    });
                 }
             }
         })
@@ -1048,6 +1051,10 @@ fn register_actions(
                 } else {
                     theme_settings::reset_ui_font_size(cx);
                     theme_settings::reset_buffer_font_size(cx);
+                    update_settings_file(fs.clone(), cx, move |settings, _| {
+                        settings.theme.ui_font_size = None;
+                        settings.theme.buffer_font_size = None;
+                    });
                 }
             }
         })
@@ -1297,6 +1304,44 @@ fn register_actions(
         workspace.show_error(DebugError, cx);
         workspace.show_error(SecondDebugError, cx);
     });
+}
+
+fn zoom_with_limit_toast(
+    workspace: &mut Workspace,
+    delta: Pixels,
+    with_buffer: bool,
+    cx: &mut Context<Workspace>,
+) {
+    struct ZoomLimit;
+
+    let before = ThemeSettings::get_global(cx).ui_font_size(cx);
+    theme_settings::adjust_ui_font_size(cx, |size| size + delta);
+    let after = ThemeSettings::get_global(cx).ui_font_size(cx);
+    if after != before {
+        if with_buffer {
+            theme_settings::adjust_buffer_font_size(cx, |size| size + delta);
+        }
+        let ui_size = f32::from(after);
+        let buffer_size = f32::from(ThemeSettings::get_global(cx).buffer_font_size(cx));
+        let fs = workspace.app_state().fs.clone();
+        update_settings_file(fs, cx, move |settings, _| {
+            let _ = settings.theme.ui_font_size.insert(ui_size.into());
+            if with_buffer {
+                let _ = settings.theme.buffer_font_size.insert(buffer_size.into());
+            }
+        });
+        return;
+    }
+    let size = f32::from(after);
+    let message = if delta > px(0.) {
+        t!("Maximum zoom level reached ({size}px).", size = size)
+    } else {
+        t!("Minimum zoom level reached ({size}px).", size = size)
+    };
+    workspace.show_toast(
+        Toast::new(NotificationId::unique::<ZoomLimit>(), message.to_string()).autohide(),
+        cx,
+    );
 }
 
 fn initialize_pane(

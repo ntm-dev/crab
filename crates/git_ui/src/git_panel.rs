@@ -677,6 +677,10 @@ struct SerializedGitPanel {
     signoff_enabled: bool,
     #[serde(default)]
     commit_messages: BTreeMap<String, SerializedCommitMessage>,
+    #[serde(default)]
+    section_order: Option<[usize; 4]>,
+    #[serde(default)]
+    section_weights: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -817,6 +821,7 @@ enum HistoryCommitFiles {
 }
 
 const DEFAULT_SECTION_WEIGHTS: [f32; 4] = [4., 3., 1., 1.];
+const DEFAULT_SECTION_ORDER: [usize; 4] = [0, 1, 2, 3];
 const SECTION_MIN_HEIGHT: f32 = 48.;
 const SECTION_CHANGES: usize = 0;
 const SECTION_COMMITS: usize = 1;
@@ -830,6 +835,23 @@ struct SashDrag {
     start_y: Pixels,
     upper_height: Pixels,
     lower_height: Pixels,
+}
+
+#[derive(Clone)]
+struct DraggedGitSection {
+    section: usize,
+    label: SharedString,
+}
+
+impl Render for DraggedGitSection {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().colors().elevated_surface_background)
+            .child(Label::section_header(self.label.clone()))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1402,6 +1424,7 @@ pub struct GitPanel {
     worktrees: Vec<GitWorktree>,
     worktrees_task: Task<()>,
     section_weights: [f32; 4],
+    section_order: [usize; 4],
     section_bounds: Rc<Cell<[Bounds<Pixels>; 4]>>,
     sash_drag: Option<SashDrag>,
     expanded_stashes: HashMap<Oid, Option<Arc<[HistoryFile]>>>,
@@ -1597,6 +1620,25 @@ impl GitPanel {
         let initial_commit_message = active_draft
             .and_then(|draft| draft.message.clone())
             .unwrap_or_default();
+        let section_order = serialized_panel
+            .as_ref()
+            .and_then(|panel| panel.section_order)
+            .filter(|order| {
+                let mut seen = [false; 4];
+                order
+                    .iter()
+                    .all(|section| *section < 4 && !std::mem::replace(&mut seen[*section], true))
+            })
+            .unwrap_or(DEFAULT_SECTION_ORDER);
+        let section_weights = serialized_panel
+            .as_ref()
+            .and_then(|panel| panel.section_weights)
+            .filter(|weights| {
+                weights
+                    .iter()
+                    .all(|weight| weight.is_finite() && *weight > 0.)
+            })
+            .unwrap_or(DEFAULT_SECTION_WEIGHTS);
         let pending_commit_message_restores = serialized_panel
             .map(|panel| panel.commit_messages)
             .unwrap_or_default();
@@ -1723,7 +1765,8 @@ impl GitPanel {
                 worktrees_collapsed: false,
                 worktrees: Vec::new(),
                 worktrees_task: Task::ready(()),
-                section_weights: DEFAULT_SECTION_WEIGHTS,
+                section_weights,
+                section_order,
                 section_bounds: Rc::new(Cell::new([Bounds::default(); 4])),
                 sash_drag: None,
                 expanded_stashes: HashMap::default(),
@@ -1911,6 +1954,8 @@ impl GitPanel {
     fn serialize(&mut self, cx: &mut Context<Self>) {
         let signoff_enabled = self.signoff_enabled;
         let commit_messages = self.serialized_commit_messages(cx);
+        let section_order = Some(self.section_order);
+        let section_weights = Some(self.section_weights);
         let kvp = KeyValueStore::global(cx);
 
         self.pending_serialization = cx.spawn(async move |git_panel, cx| {
@@ -1937,6 +1982,8 @@ impl GitPanel {
                         serde_json::to_string(&SerializedGitPanel {
                             signoff_enabled,
                             commit_messages,
+                            section_order,
+                            section_weights,
                         })?,
                     )
                     .await?;
@@ -2239,7 +2286,7 @@ impl GitPanel {
                 );
             });
         } else {
-            theme_settings::adjust_git_commit_buffer_font_size(cx, |size| size + delta);
+            cx.propagate();
         }
     }
 
@@ -2255,6 +2302,7 @@ impl GitPanel {
             });
         } else {
             theme_settings::reset_git_commit_buffer_font_size(cx);
+            cx.propagate();
         }
     }
 
@@ -2621,12 +2669,18 @@ impl Render for GitPanel {
                                     })
                                 },
                             );
-                        this.child(changes_section)
-                            .when(!self.commit_editor_expanded, |this| {
-                                this.children(self.render_commits_section(window, cx))
-                            })
-                            .children(self.render_stashes_section(cx))
-                            .children(self.render_worktrees_section(cx))
+                        let mut sections: [Option<AnyElement>; 4] = [
+                            Some(changes_section.into_any_element()),
+                            if self.commit_editor_expanded {
+                                None
+                            } else {
+                                self.render_commits_section(window, cx)
+                            },
+                            self.render_stashes_section(cx),
+                            self.render_worktrees_section(cx),
+                        ];
+                        let ordered = self.section_order.map(|index| sections[index].take());
+                        this.children(ordered.into_iter().flatten())
                             .when(self.amend_pending, |this| {
                                 this.child(self.render_pending_amend(cx))
                             })

@@ -183,5 +183,7 @@
   "inotify_init returned {error}\n\nThis may be due to system-wide limits on inotify instances. For troubleshooting see: https://zed.dev/docs/linux": "inotify_init trả về {error}\n\nCó thể do giới hạn của hệ thống về số phiên bản inotify. Xem hướng dẫn khắc phục tại: https://zed.dev/docs/linux",
   "navigation|Back": "Quay lại",
   "crab:// links will now open in {app_name}.": "Các liên kết crab:// bây giờ sẽ mở trong {app_name}.",
+  "Maximum zoom level reached ({size}px).": "Đã đạt mức thu phóng tối đa ({size}px).",
+  "Minimum zoom level reached ({size}px).": "Đã đạt mức thu phóng tối thiểu ({size}px).",
   "{keystroke} to open in a split": "{keystroke} để mở trong ngăn chia"
 }

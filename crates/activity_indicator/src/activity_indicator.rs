@@ -888,6 +888,84 @@ impl Render for ActivityIndicator {
     }
 }
 
+#[derive(IntoElement, RegisterComponent)]
+struct ActivityIndicatorPreview;
+
+impl RenderOnce for ActivityIndicatorPreview {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Component for ActivityIndicatorPreview {
+    fn scope() -> ComponentScope {
+        ComponentScope::Status
+    }
+
+    fn name() -> &'static str {
+        "ActivityIndicator"
+    }
+
+    fn description() -> &'static str {
+        "Status bar item showing workspace activity such as indexing, language server progress, and errors."
+    }
+
+    fn preview(_window: &mut Window, _cx: &mut App) -> AnyElement {
+        fn spinner(id: &'static str, message: &'static str) -> AnyElement {
+            Button::new(id, message)
+                .label_size(LabelSize::Default)
+                .loading(true)
+                .into_any_element()
+        }
+
+        fn icon(id: &'static str, message: &'static str, icon: IconName) -> AnyElement {
+            Button::new(id, message)
+                .label_size(LabelSize::Default)
+                .start_icon(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                .into_any_element()
+        }
+
+        v_flex()
+            .gap_6()
+            .child(example_group_with_title(
+                "In Progress",
+                vec![
+                    single_example(
+                        "Indexing workspace",
+                        spinner("indexing", "Indexing workspace…"),
+                    ),
+                    single_example(
+                        "Language server starting",
+                        spinner("server-starting", "Starting rust-analyzer…"),
+                    ),
+                    single_example(
+                        "Language server progress",
+                        spinner("server-progress", "rust-analyzer: Building (42%)"),
+                    ),
+                    single_example(
+                        "Installing extension",
+                        spinner("extension", "Installing extension…"),
+                    ),
+                ],
+            ))
+            .child(example_group_with_title(
+                "Status",
+                vec![
+                    single_example(
+                        "Warning",
+                        icon("warning", "Language server warning", IconName::Warning),
+                    ),
+                    single_example(
+                        "Error",
+                        icon("error", "Language server failed", IconName::XCircle),
+                    ),
+                    single_example("Done", icon("done", "Checked for updates", IconName::Check)),
+                ],
+            ))
+            .into_any_element()
+    }
+}
+
 impl StatusItemView for ActivityIndicator {
     fn set_active_pane_item(
         &mut self,

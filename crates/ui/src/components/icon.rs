@@ -89,7 +89,10 @@ impl IconSize {
     pub fn square_components(&self, window: &mut Window, cx: &mut App) -> (Pixels, Pixels) {
         let icon_size = match self {
             IconSize::Custom(size) => size.to_pixels(window.rem_size()),
-            _ => px(self.rems().0 * crate::BASE_REM_SIZE_IN_PX),
+            _ => {
+                px(self.rems().0 * crate::BASE_REM_SIZE_IN_PX / crate::REFERENCE_UI_FONT_SIZE)
+                    * f32::from(window.rem_size())
+            }
         };
         let padding = match self {
             IconSize::Indicator => DynamicSpacing::Base00.px(cx),
@@ -300,7 +303,8 @@ impl Asset for EmbeddedSvgIcon {
 impl RenderOnce for Icon {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         if self.scale_to_px {
-            self.size = rems(self.size.0 * crate::BASE_REM_SIZE_IN_PX / f32::from(window.rem_size()));
+            self.size =
+                rems(self.size.0 * crate::BASE_REM_SIZE_IN_PX / crate::REFERENCE_UI_FONT_SIZE);
         }
         match self.source {
             IconSource::Embedded(path) => svg()

@@ -583,11 +583,7 @@ fn render_debugger_tab_bar(
                             .color(Color::Muted),
                         )
                         .when_some(single_label, |this, label| {
-                            this.child(
-                                Label::new(label)
-                                    .size(LabelSize::Small)
-                                    .weight(gpui::FontWeight::SEMIBOLD),
-                            )
+                            this.child(Label::section_header(label))
                         })
                         .on_click(cx.listener(move |pane, _, _, cx| {
                             let size = if pane.fixed_main_size().is_some() {

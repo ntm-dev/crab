@@ -98,6 +98,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "auto_update",
+ "component",
  "editor",
  "extension_host",
  "fs",
@@ -9606,6 +9607,7 @@ dependencies = [
  "collections",
  "crab_actions",
  "criterion",
+ "db",
  "editor",
  "file_icons",
  "fs",

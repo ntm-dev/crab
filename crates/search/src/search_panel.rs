@@ -1453,12 +1453,10 @@ impl SearchPanel {
             .gap_2()
             .justify_between()
             .child(
-                div().min_w_0().overflow_hidden().child(
-                    Label::new(t!("Search"))
-                        .weight(gpui::FontWeight::SEMIBOLD)
-                        .single_line()
-                        .truncate(),
-                ),
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(Label::new(t!("Search")).single_line().truncate()),
             )
             .child(
                 h_flex()

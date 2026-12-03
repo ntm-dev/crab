@@ -94,14 +94,16 @@ pub(crate) fn commit_tag_chips(
     Some(
         h_flex()
             .gap_2()
-            .children(refs.iter().map(|commit_ref| {
-                let icon = match commit_ref.kind {
-                    CommitRefKind::Current => IconName::Target,
-                    CommitRefKind::Local => IconName::GitBranch,
-                    CommitRefKind::Remote => remote_icon,
-                    CommitRefKind::Tag => IconName::Tag,
+            .children(refs.iter().enumerate().map(|(ix, commit_ref)| {
+                let (icon, tooltip) = match commit_ref.kind {
+                    CommitRefKind::Current => (IconName::Target, t!("Current Branch")),
+                    CommitRefKind::Local => (IconName::GitBranch, t!("Local Branch")),
+                    CommitRefKind::Remote => (remote_icon, t!("Remote Branch")),
+                    CommitRefKind::Tag => (IconName::Tag, t!("Tag")),
                 };
                 h_flex()
+                    .id(("commit-ref", ix))
+                    .tooltip(Tooltip::text(tooltip))
                     .gap_0p5()
                     .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
                     .child(
@@ -772,6 +774,35 @@ impl CommitHover {
         let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
         let message_max_height = window.line_height() * 12 + (ui_font_size / 0.4);
         let message_max_width = (window.viewport_size().width * 0.66).max(px(500.));
+        let message_width = self
+            .details
+            .as_ref()
+            .map(|details| {
+                let style = hover_markdown_style(window, cx).base_text_style;
+                let font = style.font();
+                let color = style.color;
+                let widest = details
+                    .message
+                    .lines()
+                    .map(|line| {
+                        let text: SharedString = line.to_string().into();
+                        let run = gpui::TextRun {
+                            len: text.len(),
+                            font: font.clone(),
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        window
+                            .text_system()
+                            .shape_line(text, ui_font_size, &[run], None)
+                            .width
+                    })
+                    .fold(px(0.), Pixels::max);
+                (widest + px(12.)).min(message_max_width)
+            })
+            .unwrap_or(px(0.));
         let boundary_notice = self
             .boundary
             .then(|| {
@@ -799,6 +830,7 @@ impl CommitHover {
                                 .id("inline-blame-commit-message")
                                 .track_scroll(&scroll_handle)
                                 .py_1p5()
+                                .w(message_width)
                                 .max_w(message_max_width)
                                 .max_h(message_max_height)
                                 .overflow_y_scroll()
@@ -1042,7 +1074,7 @@ impl CommitHover {
                 this.child(
                     IconButton::new("view-on-provider", IconName::Globe)
                         .icon_size(IconSize::Small)
-                        .icon_color(Color::Muted)
+                        .icon_color(Color::Accent)
                         .tooltip(Tooltip::text(t!(
                             "View on {provider}",
                             provider = provider_name
@@ -1059,12 +1091,13 @@ impl CommitHover {
                         "pull-request-button",
                         t!("PR #{number}", number = pr.number),
                     )
-                    .color(Color::Muted)
+                    .color(Color::Accent)
                     .start_icon(
                         Icon::new(IconName::PullRequest)
                             .size(IconSize::Small)
-                            .color(Color::Muted),
+                            .color(Color::Accent),
                     )
+                    .tooltip(Tooltip::text(t!("Open Pull Request")))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         cx.open_url(pr.url.as_str())

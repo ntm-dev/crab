@@ -41,6 +41,12 @@ pub struct Label {
 }
 
 impl Label {
+    pub fn section_header(label: impl Into<SharedString>) -> Self {
+        Self::new(label)
+            .size(LabelSize::Custom(gpui::rems(12_f32 / 13_f32)))
+            .weight(gpui::FontWeight::SEMIBOLD)
+    }
+
     /// Creates a new [`Label`] with the given text.
     ///
     /// # Examples
