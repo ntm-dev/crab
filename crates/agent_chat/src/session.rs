@@ -833,6 +833,7 @@ pub struct AgentSession {
     /// The worktree as it was when the running turn began; `None` for chats without their own worktree.
     turn_snapshot: Option<(i64, Shared<Task<Option<String>>>)>,
     turn_history_task: Task<()>,
+    turn_edits: Vec<turn_history::TurnRecord>,
     save_entries_task: Task<()>,
 }
 
@@ -867,7 +868,7 @@ impl AgentSession {
                 (saved.id, subagent)
             })
             .collect();
-        Self {
+        let mut session = Self {
             directory,
             working_since: None,
             run_failed: false,
@@ -906,8 +907,41 @@ impl AgentSession {
             save_metadata_task: Task::ready(()),
             turn_snapshot: None,
             turn_history_task: Task::ready(()),
+            turn_edits: Vec::new(),
             save_entries_task: Task::ready(()),
-        }
+        };
+        session.reload_turn_edits(cx);
+        session
+    }
+
+    /// What each agent turn changed in this chat's worktree, oldest first.
+    pub fn turn_edits(&self) -> &[turn_history::TurnRecord] {
+        &self.turn_edits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_turn_history_task(&mut self) -> Task<()> {
+        std::mem::replace(&mut self.turn_history_task, Task::ready(()))
+    }
+
+    pub(crate) fn reload_turn_edits(&mut self, cx: &mut Context<Self>) {
+        let directory = self.directory.clone();
+        let id = self.metadata.id.clone();
+        cx.spawn(async move |this, cx| {
+            let turns = cx
+                .background_spawn(async move { turn_history::load_turns(&directory, &id).log_err() })
+                .await;
+            if let Some(turns) = turns {
+                this.update(cx, |this, cx| {
+                    if this.turn_edits != turns {
+                        this.turn_edits = turns;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     pub fn metadata(&self) -> &SessionMetadata {
@@ -1466,14 +1500,19 @@ impl AgentSession {
         let directory = self.directory.clone();
         let id = self.metadata.id.clone();
         let previous = std::mem::replace(&mut self.turn_history_task, Task::ready(()));
-        self.turn_history_task = cx.background_spawn(async move {
-            previous.await;
-            let Some(base_commit) = base.await else {
-                return;
-            };
-            turn_history::record_turn(&directory, &id, &worktree, started_at, base_commit)
-                .await
-                .log_err();
+        self.turn_history_task = cx.spawn(async move |this, cx| {
+            let recorded = cx
+                .background_spawn(async move {
+                    previous.await;
+                    let base_commit = base.await?;
+                    turn_history::record_turn(&directory, &id, &worktree, started_at, base_commit)
+                        .await
+                        .log_err()
+                })
+                .await;
+            if recorded.is_some() {
+                this.update(cx, |this, cx| this.reload_turn_edits(cx)).ok();
+            }
         });
     }
 

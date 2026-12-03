@@ -196,6 +196,82 @@ pub(crate) fn append_turn(directory: &Path, session_id: &str, record: TurnRecord
     Ok(())
 }
 
+/// Everything the agent changed between two points of a chat: one or more consecutive turns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnChanges {
+    pub base_commit: String,
+    pub commit: String,
+    pub files: Vec<FileChange>,
+}
+
+/// Merges the turns that started in `[from, until)` into one set of changes. A message sent while
+/// the agent is working starts no turn of its own, so one chat message can span several records.
+pub(crate) fn changes_started_between(
+    turns: &[TurnRecord],
+    from: i64,
+    until: Option<i64>,
+) -> Option<TurnChanges> {
+    let selected: Vec<&TurnRecord> = turns
+        .iter()
+        .filter(|turn| turn.started_at >= from && until.is_none_or(|until| turn.started_at < until))
+        .collect();
+    let (first, last) = (selected.first()?, selected.last()?);
+    let mut files: Vec<FileChange> = Vec::new();
+    for change in selected.iter().flat_map(|turn| &turn.files) {
+        match files.iter_mut().find(|file| file.path == change.path) {
+            Some(file) => {
+                file.added = file
+                    .added
+                    .zip(change.added)
+                    .map(|(left, right)| left + right);
+                file.removed = file
+                    .removed
+                    .zip(change.removed)
+                    .map(|(left, right)| left + right);
+            }
+            None => files.push(change.clone()),
+        }
+    }
+    Some(TurnChanges {
+        base_commit: first.base_commit.clone(),
+        commit: last.commit.clone(),
+        files,
+    })
+}
+
+/// The file's text before and after a range of turns, for showing a diff. Binary files have none.
+pub(crate) async fn file_before_after(
+    worktree: &Path,
+    base_commit: &str,
+    commit: &str,
+    path: &str,
+) -> Result<(Option<String>, String)> {
+    async fn show(worktree: &Path, commit: &str, path: &str) -> Result<Option<String>> {
+        let object = format!("{commit}:{path}");
+        match run_git(worktree, None, &["show", &object]).await {
+            Ok(bytes) => {
+                ensure!(!bytes.contains(&0), "{path} is a binary file");
+                Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+            }
+            // A file the turn created has no earlier version, and a deleted one has no later one.
+            Err(_) if !tree_has(worktree, commit, path).await => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    async fn tree_has(worktree: &Path, commit: &str, path: &str) -> bool {
+        run_git(
+            worktree,
+            None,
+            &["cat-file", "-e", &format!("{commit}:{path}")],
+        )
+        .await
+        .is_ok()
+    }
+    let before = show(worktree, base_commit, path).await?;
+    let after = show(worktree, commit, path).await?.unwrap_or_default();
+    Ok((before, after))
+}
+
 /// Turns that changed `path` (relative to the worktree), oldest first: the data behind
 /// "which conversation turn wrote this file".
 pub(crate) fn turns_touching_file(
@@ -370,6 +446,76 @@ mod tests {
         };
         assert_eq!(touching("x"), [2, 3]);
         assert!(touching("other").is_empty());
+    }
+
+    #[test]
+    fn changes_merge_the_turns_of_one_message_and_exclude_the_next() {
+        let change = |path: &str, added| FileChange {
+            path: path.into(),
+            added: Some(added),
+            removed: Some(0),
+        };
+        let turn = |started_at, base: &str, commit: &str, files| TurnRecord {
+            started_at,
+            base_commit: base.into(),
+            commit: commit.into(),
+            files,
+        };
+        let turns = [
+            turn(10, "a", "b", vec![change("x", 1)]),
+            turn(12, "b", "c", vec![change("x", 2), change("y", 5)]),
+            turn(20, "c", "d", vec![change("z", 1)]),
+        ];
+
+        let merged = changes_started_between(&turns, 10, Some(20)).expect("two turns match");
+
+        assert_eq!(merged.base_commit, "a");
+        assert_eq!(merged.commit, "c");
+        assert_eq!(merged.files, [change("x", 3), change("y", 5)]);
+        assert!(changes_started_between(&turns, 21, None).is_none());
+        assert_eq!(
+            changes_started_between(&turns, 20, None)
+                .expect("last")
+                .files,
+            [change("z", 1)]
+        );
+    }
+
+    #[gpui::test]
+    async fn file_before_after_reads_both_versions_and_handles_new_and_deleted_files(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let repository = git_repository();
+        let root = repository.path();
+        std::fs::write(root.join("old.txt"), "one\n").expect("write");
+        std::fs::write(root.join("gone.txt"), "bye\n").expect("write");
+        let before = snapshot_commit(root, "chat", None, "before")
+            .await
+            .expect("before");
+        std::fs::write(root.join("old.txt"), "one\ntwo\n").expect("write");
+        std::fs::write(root.join("new.txt"), "fresh\n").expect("write");
+        std::fs::write(root.join("blob.bin"), [0u8, 1, 2]).expect("write");
+        std::fs::remove_file(root.join("gone.txt")).expect("remove");
+        let after = snapshot_commit(root, "chat", None, "after")
+            .await
+            .expect("after");
+
+        let edited = file_before_after(root, &before, &after, "old.txt").await;
+        let created = file_before_after(root, &before, &after, "new.txt").await;
+        let deleted = file_before_after(root, &before, &after, "gone.txt").await;
+        let binary = file_before_after(root, &before, &after, "blob.bin").await;
+
+        assert_eq!(
+            edited.expect("edited"),
+            (Some("one\n".to_string()), "one\ntwo\n".to_string())
+        );
+        assert_eq!(created.expect("created"), (None, "fresh\n".to_string()));
+        assert_eq!(
+            deleted.expect("deleted"),
+            (Some("bye\n".to_string()), String::new())
+        );
+        assert!(binary.is_err());
     }
 
     #[gpui::test]

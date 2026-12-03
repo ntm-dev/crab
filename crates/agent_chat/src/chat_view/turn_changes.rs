@@ -1,0 +1,345 @@
+use super::{ChatView, Entry};
+use crate::{
+    chat_style::{text_faint, ui},
+    turn_history::{self, FileChange, TurnChanges},
+};
+use agent_harness::ToolDiff;
+use collections::{HashMap, HashSet};
+use gpui::{
+    AnyElement, Context, ElementId, IntoElement, ParentElement, SharedString, Styled, div, px,
+};
+use i18n::t;
+use std::path::PathBuf;
+use theme::ActiveTheme as _;
+use ui::prelude::*;
+use util::ResultExt as _;
+
+/// Which turn summaries are expanded, and the text of the files whose diff was opened.
+#[derive(Default)]
+pub(super) struct TurnChangesState {
+    expanded_turns: HashSet<usize>,
+    opened_files: HashSet<String>,
+    /// `None` once loading failed or the file is binary.
+    diffs: HashMap<String, Option<ToolDiff>>,
+}
+
+fn file_key(changes: &TurnChanges, path: &str) -> String {
+    format!("turn:{}:{}:{path}", changes.base_commit, changes.commit)
+}
+
+impl ChatView {
+    /// The files the agent changed while answering the message that starts `turn_index`.
+    fn changes_of_turn(&self, turn_index: usize, cx: &Context<Self>) -> Option<TurnChanges> {
+        if self.subagent.is_some() {
+            return None;
+        }
+        let entries = self.entries(cx);
+        let at_of = |turn: usize| {
+            let user = self.turns.get(turn)?.user?;
+            match entries.get(user)? {
+                Entry::User { at, .. } => Some(*at),
+                _ => None,
+            }
+        };
+        let from = at_of(turn_index)?;
+        let until = at_of(turn_index + 1);
+        let session = self.session.read(cx);
+        turn_history::changes_started_between(session.turn_edits(), from, until)
+            .filter(|changes| !changes.files.is_empty())
+    }
+
+    pub(super) fn render_turn_changes(
+        &self,
+        turn_index: usize,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let changes = self.changes_of_turn(turn_index, cx)?;
+        let faint = text_faint(cx);
+        let open = self.turn_changes.expanded_turns.contains(&turn_index);
+        let count = changes.files.len();
+        let label = t!("{count} files changed", count = count).to_string();
+        let header = self
+            .group_header(
+                ("agent-turn-changes", turn_index).into(),
+                open,
+                SharedString::from(label).into_any_element(),
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let expanded = &mut this.turn_changes.expanded_turns;
+                if !expanded.remove(&turn_index) {
+                    expanded.insert(turn_index);
+                }
+                cx.notify();
+            }));
+        let rows: Vec<AnyElement> = if open {
+            changes
+                .files
+                .iter()
+                .map(|file| self.render_changed_file(&changes, file, faint, cx))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .child(header)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    fn render_changed_file(
+        &self,
+        changes: &TurnChanges,
+        file: &FileChange,
+        faint: gpui::Hsla,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let key = file_key(changes, &file.path);
+        let open = self.turn_changes.opened_files.contains(&key);
+        let counts = match (file.added, file.removed) {
+            (Some(added), Some(removed)) => format!("+{added} \u{2212}{removed}"),
+            _ => t!("binary").to_string(),
+        };
+        let row = h_flex()
+            .id(ElementId::from(SharedString::from(format!(
+                "agent-changed-{key}"
+            ))))
+            .w_full()
+            .min_w_0()
+            .gap(px(8.))
+            .pl(px(24.))
+            .h(px(24.))
+            .cursor_pointer()
+            .text_size(ui(12.))
+            .text_color(cx.theme().colors().text_muted)
+            .hover(|style| style.text_color(cx.theme().colors().text))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(file.path.clone()),
+            )
+            .child(div().flex_none().text_color(faint).child(counts))
+            .on_click({
+                let (changes, path, key) = (changes.clone(), file.path.clone(), key.clone());
+                cx.listener(move |this, _, _, cx| {
+                    if !this.turn_changes.opened_files.remove(&key) {
+                        this.turn_changes.opened_files.insert(key.clone());
+                        this.load_turn_file_diff(&changes, &path, cx);
+                    }
+                    cx.notify();
+                })
+            });
+        let diff = open.then(|| match self.turn_changes.diffs.get(&key) {
+            Some(Some(diff)) => self.render_diff(&self.diff_view(&key, diff, cx), cx),
+            Some(None) => div()
+                .pl(px(24.))
+                .text_size(ui(12.))
+                .text_color(faint)
+                .child(t!("This file can't be shown as text.").to_string())
+                .into_any_element(),
+            None => div()
+                .pl(px(24.))
+                .text_size(ui(12.))
+                .text_color(faint)
+                .child(t!("Loading…").to_string())
+                .into_any_element(),
+        });
+        v_flex()
+            .w_full()
+            .child(row)
+            .children(diff)
+            .into_any_element()
+    }
+
+    fn load_turn_file_diff(&mut self, changes: &TurnChanges, path: &str, cx: &mut Context<Self>) {
+        let key = file_key(changes, path);
+        if self.turn_changes.diffs.contains_key(&key) {
+            return;
+        }
+        let metadata = self.session.read(cx).metadata();
+        // The worktree may be gone; the history lives in the repository the project root is in.
+        let repository: PathBuf = if metadata.cwd.is_dir() {
+            metadata.cwd.clone()
+        } else {
+            metadata.project_root().to_path_buf()
+        };
+        let (base_commit, commit, path) = (
+            changes.base_commit.clone(),
+            changes.commit.clone(),
+            path.to_string(),
+        );
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move {
+                        turn_history::file_before_after(&repository, &base_commit, &commit, &path)
+                            .await
+                            .log_err()
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let diff = loaded.map(|(old_text, new_text)| ToolDiff {
+                    path,
+                    old_text,
+                    new_text,
+                });
+                this.turn_changes.diffs.insert(key, diff);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AgentKind,
+        session::tests::{new_store, run_until},
+    };
+    use gpui::TestAppContext;
+    use project::FakeFs;
+
+    fn git(directory: &std::path::Path, arguments: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
+            .args(arguments)
+            .current_dir(directory)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    }
+
+    #[gpui::test]
+    async fn a_chat_turn_lists_its_changed_files_and_opens_their_diff(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let history = tempfile::tempdir().expect("temporary directory");
+        let repository = tempfile::tempdir().expect("temporary directory");
+        git(repository.path(), &["init", "-b", "main"]);
+        git(
+            repository.path(),
+            &["commit", "--allow-empty", "-m", "initial"],
+        );
+        let project_root = repository.path().join("project");
+        std::fs::create_dir(&project_root).expect("project directory");
+        let store = new_store(history.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session_in(
+                AgentKind::Claude,
+                repository.path().to_path_buf(),
+                Some(project_root),
+                None,
+                None,
+                cx,
+            )
+        });
+        let id = session.read_with(cx, |session, _| session.metadata().id.clone());
+        session.update(cx, |session, cx| session.send_message("scenario:happy", cx));
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| {
+                !session.is_working() && !session.entries().is_empty()
+            })
+        });
+        // The chat's own turn records itself too; let it finish so it cannot see the file below.
+        let own_recording = session.update(cx, |session, _| session.take_turn_history_task());
+        own_recording.await;
+        let message_at = session.read_with(cx, |session, _| {
+            session
+                .entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    Entry::User { at, .. } => Some(*at),
+                    _ => None,
+                })
+                .expect("the user message is in the transcript")
+        });
+        let base = turn_history::begin_turn(repository.path(), &id, None, message_at)
+            .await
+            .expect("turn begins");
+        std::fs::write(
+            repository.path().join("agent.txt"),
+            "written by the agent\n",
+        )
+        .expect("file is written");
+        turn_history::record_turn(history.path(), &id, repository.path(), message_at, base)
+            .await
+            .expect("turn is recorded");
+        session.update(cx, |session, cx| session.reload_turn_edits(cx));
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| !session.turn_edits().is_empty())
+        });
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let chat = workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.entity().downgrade();
+            let chat = cx.new(|cx| {
+                ChatView::new(
+                    session.clone(),
+                    store.clone(),
+                    project.clone(),
+                    weak,
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(Box::new(chat.clone()), None, true, window, cx);
+            chat
+        });
+
+        let changes = chat
+            .update(cx, |chat, cx| chat.changes_of_turn(0, cx))
+            .expect("the first message's turn changed files");
+        assert_eq!(
+            changes.files,
+            [FileChange {
+                path: "agent.txt".into(),
+                added: Some(1),
+                removed: Some(0),
+            }]
+        );
+        assert!(
+            chat.update(cx, |chat, cx| chat.render_turn_changes(0, cx))
+                .is_some()
+        );
+        assert!(
+            chat.update(cx, |chat, cx| chat.changes_of_turn(1, cx))
+                .is_none(),
+            "there is no second message"
+        );
+
+        chat.update(cx, |chat, cx| {
+            chat.load_turn_file_diff(&changes, "agent.txt", cx)
+        });
+        let key = file_key(&changes, "agent.txt");
+        run_until(cx, |cx| {
+            chat.read_with(cx, |chat, _| chat.turn_changes.diffs.contains_key(&key))
+        });
+        let diff = chat.read_with(cx, |chat, _| chat.turn_changes.diffs[&key].clone());
+        assert_eq!(
+            diff,
+            Some(ToolDiff {
+                path: "agent.txt".into(),
+                old_text: None,
+                new_text: "written by the agent\n".into(),
+            })
+        );
+    }
+}
