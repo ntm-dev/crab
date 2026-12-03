@@ -121,6 +121,19 @@ pub(crate) fn append_turn(directory: &Path, session_id: &str, record: TurnRecord
     Ok(())
 }
 
+/// Turns that changed `path` (relative to the worktree), oldest first: the data behind
+/// "which conversation turn wrote this file".
+pub(crate) fn turns_touching_file(
+    directory: &Path,
+    session_id: &str,
+    path: &str,
+) -> Result<Vec<TurnRecord>> {
+    Ok(load_turns(directory, session_id)?
+        .into_iter()
+        .filter(|turn| turn.files.iter().any(|file| file.path == path))
+        .collect())
+}
+
 pub(crate) fn load_turns(directory: &Path, session_id: &str) -> Result<Vec<TurnRecord>> {
     match std::fs::read(turn_history_path(directory, session_id)) {
         Ok(json) => Ok(serde_json::from_slice(&json)?),
@@ -272,6 +285,16 @@ mod tests {
             turns.iter().map(|turn| turn.started_at).collect::<Vec<_>>(),
             [2, 3]
         );
+
+        let touching = |path| {
+            turns_touching_file(directory.path(), "chat", path)
+                .expect("lookup")
+                .iter()
+                .map(|turn| turn.started_at)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(touching("x"), [2, 3]);
+        assert!(touching("other").is_empty());
     }
 
     #[gpui::test]

@@ -831,7 +831,7 @@ pub struct AgentSession {
     languages: Arc<LanguageRegistry>,
     save_metadata_task: Task<()>,
     /// The worktree as it was when the running turn began; `None` for chats without their own worktree.
-    turn_snapshot: Option<(i64, Task<Option<String>>)>,
+    turn_snapshot: Option<(i64, Shared<Task<Option<String>>>)>,
     turn_history_task: Task<()>,
     save_entries_task: Task<()>,
 }
@@ -1442,9 +1442,9 @@ impl AgentSession {
             return;
         }
         let worktree = self.metadata.cwd.clone();
-        let snapshot = cx.background_spawn(async move {
-            turn_history::snapshot_tree(&worktree).await.log_err()
-        });
+        let snapshot = cx
+            .background_spawn(async move { turn_history::snapshot_tree(&worktree).await.log_err() })
+            .shared();
         self.turn_snapshot = Some((now(), snapshot));
     }
 
@@ -6064,16 +6064,21 @@ done
         });
         let id = session_id(&session, cx);
 
-        session.update(cx, |session, cx| session.begin_turn_snapshot(cx));
+        session.update(cx, |session, cx| {
+            session.send_message("scenario:interrupt", cx)
+        });
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| session.run.is_some())
+        });
         let (_, base) = session
-            .update(cx, |session, _| session.turn_snapshot.take())
-            .expect("a chat with its own worktree takes a snapshot");
-        let base_tree = base.await.expect("snapshot succeeds");
+            .read_with(cx, |session, _| session.turn_snapshot.clone())
+            .expect("a chat with its own worktree takes a snapshot when the turn starts");
+        base.await.expect("snapshot succeeds");
         std::fs::write(repository.path().join("agent.txt"), "written by the agent\n")
             .expect("file is written");
-        session.update(cx, |session, cx| {
-            session.turn_snapshot = Some((7, Task::ready(Some(base_tree))));
-            session.end_turn_snapshot(cx);
+        session.update(cx, |session, cx| session.stop(cx));
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| !session.is_working())
         });
         let recording = session.update(cx, |session, _| {
             std::mem::replace(&mut session.turn_history_task, Task::ready(()))
@@ -6082,7 +6087,6 @@ done
 
         let turns = turn_history::load_turns(history.path(), &id).expect("history loads");
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].started_at, 7);
         assert_eq!(
             turns[0].files,
             [turn_history::FileChange {
