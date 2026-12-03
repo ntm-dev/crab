@@ -1,6 +1,7 @@
 use crate::{
     AgentChatSettings, AgentKind, CleanUpWorktrees, ContinueSavedChat, NewChatInWorktree,
-    NewClaudeChat, NewCodexChat, NewOpencodeChat, ToggleFocus, TraceLineToChat,
+    AnnotateLine, NewClaudeChat, NewCodexChat, NewOpencodeChat, ResolveLineNotes, ShowLineNotes,
+    ToggleFocus, TraceLineToChat,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash},
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ForkWorktree, SessionSummary},
@@ -98,6 +99,15 @@ pub fn init(cx: &mut App) {
                 if agent_chat_enabled(cx) {
                     crate::trace_line::trace_line_to_chat(workspace, window, cx);
                 }
+            })
+            .register_action(|workspace, _: &AnnotateLine, window, cx| {
+                crate::annotate_line::annotate_line(workspace, window, cx);
+            })
+            .register_action(|workspace, _: &ShowLineNotes, window, cx| {
+                crate::annotate_line::show_line_notes(workspace, false, window, cx);
+            })
+            .register_action(|workspace, _: &ResolveLineNotes, window, cx| {
+                crate::annotate_line::show_line_notes(workspace, true, window, cx);
             })
             .register_action(|workspace, _: &ContinueSavedChat, window, cx| {
                 if agent_chat_enabled(cx) {

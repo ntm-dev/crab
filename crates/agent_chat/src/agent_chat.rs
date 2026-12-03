@@ -1,5 +1,6 @@
 mod agent_chat_settings;
 mod agent_panel;
+mod annotate_line;
 mod annotations;
 mod chat_panel;
 mod chat_style;
@@ -51,6 +52,12 @@ actions!(
         CleanUpWorktrees,
         /// Opens the chat message whose agent turn wrote the line at the cursor.
         TraceLineToChat,
+        /// Writes a note on the lines at the cursor or in the selection.
+        AnnotateLine,
+        /// Shows the notes on the lines at the cursor.
+        ShowLineNotes,
+        /// Marks the notes on the lines at the cursor as resolved.
+        ResolveLineNotes,
         /// Continues a chat started in Claude Code, Codex or OpenCode.
         ContinueSavedChat,
         /// Sends the message in the chat box.

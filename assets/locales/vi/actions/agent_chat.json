@@ -3,6 +3,10 @@
     "name": "Chấp nhận lệnh",
     "description": "Chọn lệnh đang được tô sáng trong menu lệnh gạch chéo."
   },
+  "agent_chat::AnnotateLine": {
+    "name": "Ghi chú cho dòng này",
+    "description": "Viết ghi chú gắn với dòng code tại con trỏ hoặc với đoạn đang chọn."
+  },
   "agent_chat::CleanUpWorktrees": {
     "name": "Dọn worktree không dùng",
     "description": "Xóa các worktree git do Crab tạo mà không còn cuộc trò chuyện nào dùng và không có thay đổi."
@@ -43,6 +47,10 @@
     "name": "Đổi tên cuộc trò chuyện",
     "description": "Đổi tên cuộc trò chuyện ngay trên tab."
   },
+  "agent_chat::ResolveLineNotes": {
+    "name": "Đánh dấu ghi chú đã xử lý",
+    "description": "Đánh dấu các ghi chú trên dòng code tại con trỏ là đã xử lý."
+  },
   "agent_chat::SelectNextCommand": {
     "name": "Chọn lệnh tiếp theo",
     "description": "Tô sáng lệnh tiếp theo trong menu lệnh gạch chéo."
@@ -54,6 +62,10 @@
   "agent_chat::Send": {
     "name": "Gửi",
     "description": "Gửi tin nhắn trong ô nhập của cuộc trò chuyện."
+  },
+  "agent_chat::ShowLineNotes": {
+    "name": "Xem ghi chú của dòng này",
+    "description": "Hiện các ghi chú gắn với dòng code tại con trỏ."
   },
   "agent_chat::Stop": {
     "name": "Dừng",

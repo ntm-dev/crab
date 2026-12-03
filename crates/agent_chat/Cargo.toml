@@ -53,6 +53,7 @@ time.workspace = true
 time_format.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 ui.workspace = true
+ui_input.workspace = true
 util.workspace = true
 usvg.workspace = true
 uuid.workspace = true

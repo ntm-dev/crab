@@ -195,6 +195,7 @@ dependencies = [
  "time_format",
  "tokio",
  "ui",
+ "ui_input",
  "usvg",
  "util",
  "uuid",
