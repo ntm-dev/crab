@@ -2,7 +2,7 @@ use super::{ChatView, Entry};
 use crate::{
     agent_panel::{TurnFork, fork_session_from_turn, open_chat},
     chat_style::{accent, text_faint, ui},
-    turn_history::{self, FileChange, TurnChanges},
+    turn_history::{self, DeclaredEdits, FileAttribution, FileChange, TurnChanges},
 };
 use agent_harness::ToolDiff;
 use collections::{HashMap, HashSet};
@@ -51,6 +51,30 @@ impl ChatView {
         let session = self.session.read(cx);
         turn_history::changes_started_between(session.turn_edits(), from, until)
             .filter(|changes| !changes.files.is_empty())
+    }
+
+    /// What the agent's own edit, write and patch tool calls named while answering this message.
+    fn declared_edits_of_turn(&self, turn_index: usize, cx: &Context<Self>) -> DeclaredEdits {
+        let entries = self.entries(cx);
+        let Some(start) = self.turns.get(turn_index).and_then(|turn| turn.user) else {
+            return DeclaredEdits::default();
+        };
+        let end = self
+            .turns
+            .get(turn_index + 1)
+            .and_then(|turn| turn.user)
+            .unwrap_or(entries.len())
+            .min(entries.len());
+        let calls = entries
+            .get(start..end)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Tool(tool) => Some(&tool.call),
+                _ => None,
+            });
+        let cwd = self.session.read(cx).metadata().cwd.clone();
+        DeclaredEdits::from_calls(calls, &cwd)
     }
 
     /// Scrolls to the message whose turn started at `started_at` and opens its changed files.
@@ -113,11 +137,12 @@ impl ChatView {
                 }
                 cx.notify();
             }));
+        let declared = self.declared_edits_of_turn(turn_index, cx);
         let mut rows: Vec<AnyElement> = if open {
             changes
                 .files
                 .iter()
-                .map(|file| self.render_changed_file(&changes, file, faint, cx))
+                .map(|file| self.render_changed_file(&changes, file, &declared, faint, cx))
                 .collect()
         } else {
             Vec::new()
@@ -346,9 +371,16 @@ impl ChatView {
         &self,
         changes: &TurnChanges,
         file: &FileChange,
+        declared: &DeclaredEdits,
         faint: gpui::Hsla,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let note = match declared.attribute(&file.path) {
+            FileAttribution::Agent => None,
+            FileAttribution::PatchUnknown => Some(t!("agent patch, file not named").to_string()),
+            FileAttribution::ShellOrUser => Some(t!("command or you").to_string()),
+            FileAttribution::NotAgent => Some(t!("not the agent: you").to_string()),
+        };
         let key = file_key(changes, &file.path);
         let open = self.turn_changes.opened_files.contains(&key);
         let counts = match (file.added, file.removed) {
@@ -375,6 +407,7 @@ impl ChatView {
                     .overflow_hidden()
                     .child(file.path.clone()),
             )
+            .children(note.map(|note| div().flex_none().text_color(faint).child(note)))
             .child(div().flex_none().text_color(faint).child(counts))
             .on_click({
                 let (changes, path, key) = (changes.clone(), file.path.clone(), key.clone());

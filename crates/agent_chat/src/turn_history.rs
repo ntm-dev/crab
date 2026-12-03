@@ -196,6 +196,74 @@ pub(crate) fn append_turn(directory: &Path, session_id: &str, record: TurnRecord
     Ok(())
 }
 
+/// Whether the agent said it edited a file, judged from its own tool calls in the turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileAttribution {
+    /// The agent used its edit or write tool on this file.
+    Agent,
+    /// The agent applied a patch without saying which files, so it may be the author.
+    PatchUnknown,
+    /// The agent ran shell commands, which can change files, or the user did.
+    ShellOrUser,
+    /// The agent neither edited this file nor ran commands: most likely the user.
+    NotAgent,
+}
+
+/// The file edits an agent declared during a turn: what its edit, write and patch tools named.
+#[derive(Default, Debug)]
+pub(crate) struct DeclaredEdits {
+    files: std::collections::HashSet<String>,
+    unknown_patch: bool,
+    ran_commands: bool,
+}
+
+impl DeclaredEdits {
+    /// Paths may be absolute or relative to the worktree; both are matched against worktree-relative
+    /// changed paths. Works the same for every agent: the harness turns Claude, Codex and OpenCode
+    /// tool calls into the same `ToolCall`.
+    pub(crate) fn from_calls<'a>(
+        calls: impl IntoIterator<Item = &'a agent_harness::ToolCall>,
+        worktree: &Path,
+    ) -> Self {
+        use agent_harness::ToolCall;
+        let mut declared = Self::default();
+        let relative = |path: &str| {
+            Path::new(path)
+                .strip_prefix(worktree)
+                .unwrap_or(Path::new(path))
+                .to_string_lossy()
+                .trim_start_matches("./")
+                .replace('\\', "/")
+        };
+        for call in calls {
+            match call {
+                ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
+                    declared.files.insert(relative(path));
+                }
+                ToolCall::ApplyPatch { path: Some(path) } => {
+                    declared.files.insert(relative(path));
+                }
+                ToolCall::ApplyPatch { path: None } => declared.unknown_patch = true,
+                ToolCall::Exec { .. } => declared.ran_commands = true,
+                _ => {}
+            }
+        }
+        declared
+    }
+
+    pub(crate) fn attribute(&self, path: &str) -> FileAttribution {
+        if self.files.contains(path) {
+            FileAttribution::Agent
+        } else if self.unknown_patch {
+            FileAttribution::PatchUnknown
+        } else if self.ran_commands {
+            FileAttribution::ShellOrUser
+        } else {
+            FileAttribution::NotAgent
+        }
+    }
+}
+
 /// Puts the worktree's files back to how they were at `target_commit`, a snapshot of this chat.
 ///
 /// What is there now is saved first as a snapshot commit on the chat's ref, so nothing is lost:
@@ -687,6 +755,47 @@ mod tests {
             "commits outside the chat's history are refused"
         );
         assert_eq!(read("a.txt").as_deref(), Some("agent version\nuser line\n"));
+    }
+
+    #[test]
+    fn declared_edits_tell_agent_files_from_the_users_for_every_agent() {
+        use agent_harness::ToolCall;
+        let worktree = Path::new("/work/tree");
+        let calls = [
+            ToolCall::EditFile {
+                path: "/work/tree/src/a.rs".into(),
+                old_string: None,
+                new_string: None,
+            },
+            ToolCall::WriteFile {
+                path: "./b.txt".into(),
+                content: None,
+            },
+            ToolCall::ApplyPatch {
+                path: Some("c.txt".into()),
+            },
+        ];
+
+        let only_edits = DeclaredEdits::from_calls(&calls, worktree);
+        assert_eq!(only_edits.attribute("src/a.rs"), FileAttribution::Agent);
+        assert_eq!(only_edits.attribute("b.txt"), FileAttribution::Agent);
+        assert_eq!(only_edits.attribute("c.txt"), FileAttribution::Agent);
+        assert_eq!(only_edits.attribute("d.txt"), FileAttribution::NotAgent);
+
+        let with_shell = DeclaredEdits::from_calls(
+            calls.iter().chain([&ToolCall::Exec {
+                command: "sed -i s/a/b/ d.txt".into(),
+            }]),
+            worktree,
+        );
+        assert_eq!(with_shell.attribute("d.txt"), FileAttribution::ShellOrUser);
+        assert_eq!(with_shell.attribute("src/a.rs"), FileAttribution::Agent);
+
+        let with_unknown_patch = DeclaredEdits::from_calls(
+            [&ToolCall::ApplyPatch { path: None }],
+            worktree,
+        );
+        assert_eq!(with_unknown_patch.attribute("any.txt"), FileAttribution::PatchUnknown);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use crate::{
     agent_panel::{chat_view_for, open_chat, store_for},
     turn_history::{self, LineOrigin},
 };
-use anyhow::{Context as _, Result};
+use anyhow::Context as _;
 use editor::Editor;
 use gpui::{AppContext as _, Context, TaskExt as _, Window};
 use i18n::t;
