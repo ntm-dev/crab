@@ -915,7 +915,7 @@ impl AgentSession {
     }
 
     /// What each agent turn changed in this chat's worktree, oldest first.
-    pub fn turn_edits(&self) -> &[turn_history::TurnRecord] {
+    pub(crate) fn turn_edits(&self) -> &[turn_history::TurnRecord] {
         &self.turn_edits
     }
 
@@ -2226,6 +2226,8 @@ pub struct ForkWorktree {
     pub path: PathBuf,
     pub branch: String,
     pub base_commit: Option<String>,
+    /// Keep only this many entries of the parent's transcript: forking from an earlier turn.
+    pub keep_entries: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3460,6 +3462,9 @@ impl AgentStore {
                         }
                         (parent.metadata.clone(), entries, parent.is_working())
                     });
+                if let Some(keep) = worktree.as_ref().and_then(|worktree| worktree.keep_entries) {
+                    entries.truncate(keep);
+                }
                 let mut metadata = SessionMetadata::new(
                     parent_metadata.kind,
                     parent_metadata.cwd.clone(),
@@ -5931,6 +5936,72 @@ done
         });
         assert_eq!(ids("gpt-6-astra", cx), ["gpt-6-astra", "gpt-6.1-sol"]);
         assert_eq!(ids("gpt-6.1-sol", cx), ["gpt-6.1-sol"]);
+    }
+
+    #[gpui::test]
+    async fn a_fork_from_a_turn_keeps_only_the_conversation_up_to_it(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let parent = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        parent.update(cx, |session, cx| session.send_message("scenario:happy", cx));
+        run_until(cx, |cx| parent.read_with(cx, |session, _| !session.is_working()));
+        parent.update(cx, |session, cx| session.send_message("scenario:happy again", cx));
+        run_until(cx, |cx| {
+            parent.read_with(cx, |session, _| {
+                !session.is_working()
+                    && session
+                        .entries()
+                        .iter()
+                        .filter(|entry| matches!(entry, Entry::User { .. }))
+                        .count()
+                        == 2
+            })
+        });
+        let second_user = parent.read_with(cx, |session, _| {
+            session
+                .entries()
+                .iter()
+                .rposition(|entry| matches!(entry, Entry::User { .. }))
+                .expect("second message")
+        });
+        let parent_id = session_id(&parent, cx);
+        let elsewhere = directory.path().join("forked-worktree");
+
+        let fork = store
+            .update(cx, |store, cx| {
+                store.fork_session_in(
+                    &parent_id,
+                    false,
+                    Some(ForkWorktree {
+                        path: elsewhere.clone(),
+                        branch: "forked".into(),
+                        base_commit: Some("abc123".into()),
+                        keep_entries: Some(second_user),
+                    }),
+                    cx,
+                )
+            })
+            .await
+            .expect("fork");
+
+        fork.read_with(cx, |fork, cx| {
+            let summary = summarize(fork.entries(), cx);
+            assert_eq!(summary.first().map(String::as_str), Some("user: scenario:happy"));
+            assert!(
+                !summary.iter().any(|line| line.contains("scenario:happy again")),
+                "{summary:?}"
+            );
+            assert!(summary.last().is_some_and(|last| last.starts_with("notice: Forked from")));
+            let metadata = fork.metadata();
+            assert_eq!(metadata.cwd, elsewhere);
+            assert_eq!(metadata.base_commit.as_deref(), Some("abc123"));
+            assert_eq!(metadata.branch.as_deref(), Some("forked"));
+            assert!(metadata.fork_source.is_none());
+            let context = metadata.fork_context.clone().expect("history");
+            assert!(context.contains("scenario:happy") && !context.contains("happy again"));
+        });
     }
 
     #[gpui::test]

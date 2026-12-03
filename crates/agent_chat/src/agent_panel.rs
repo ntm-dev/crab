@@ -5,7 +5,7 @@ use crate::{
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ForkWorktree, SessionSummary},
     session_worktree::{
-        RemovalOutcome, changed_file_count, create_session_worktree,
+        RemovalOutcome, changed_file_count, create_session_worktree, create_session_worktree_at,
         remove_orphaned_session_worktrees, remove_session_worktree,
     },
 };
@@ -337,6 +337,25 @@ pub(crate) fn fork_session_in_worktree(
     parent_id: String,
     cx: &mut App,
 ) -> Task<Result<Entity<AgentSession>>> {
+    fork_session_from_turn(project, store, parent_id, None, cx)
+}
+
+/// Where to fork a chat from: the worktree as it was at the end of a turn, and the transcript up to it.
+#[derive(Clone)]
+pub(crate) struct TurnFork {
+    pub commit: String,
+    pub keep_entries: usize,
+}
+
+/// Like `fork_session_in_worktree`, but with a `turn` the new worktree starts at the commit the
+/// turn ended on and the transcript is cut after that turn: the chat as it was then.
+pub(crate) fn fork_session_from_turn(
+    project: Entity<Project>,
+    store: Entity<AgentStore>,
+    parent_id: String,
+    turn: Option<TurnFork>,
+    cx: &mut App,
+) -> Task<Result<Entity<AgentSession>>> {
     if project.read(cx).is_via_remote_server() {
         return Task::ready(Err(anyhow!(
             t!("Agent chats only work in local projects for now.").to_string()
@@ -348,7 +367,16 @@ pub(crate) fn fork_session_in_worktree(
         )));
     };
     cx.spawn(async move |cx| {
-        let worktree = create_session_worktree(repository, cx).await?;
+        let (worktree, keep_entries) = match turn {
+            Some(TurnFork {
+                commit,
+                keep_entries,
+            }) => (
+                create_session_worktree_at(repository, commit, cx).await?,
+                Some(keep_entries),
+            ),
+            None => (create_session_worktree(repository, cx).await?, None),
+        };
         let forking = store.update(cx, |store, cx| {
             store.fork_session_in(
                 &parent_id,
@@ -357,6 +385,7 @@ pub(crate) fn fork_session_in_worktree(
                     path: worktree.path,
                     branch: worktree.branch,
                     base_commit: worktree.base_commit,
+                    keep_entries,
                 }),
                 cx,
             )

@@ -20,11 +20,21 @@ pub(crate) async fn create_session_worktree(
     repository: Entity<Repository>,
     cx: &mut AsyncApp,
 ) -> Result<SessionWorktree> {
-    create_with_rng(repository, &mut rand::rng(), cx).await
+    create_with_rng(repository, None, &mut rand::rng(), cx).await
+}
+
+/// Creates the worktree checked out at `base_sha` instead of the repository's HEAD.
+pub(crate) async fn create_session_worktree_at(
+    repository: Entity<Repository>,
+    base_sha: String,
+    cx: &mut AsyncApp,
+) -> Result<SessionWorktree> {
+    create_with_rng(repository, Some(base_sha), &mut rand::rng(), cx).await
 }
 
 async fn create_with_rng(
     repository: Entity<Repository>,
+    base_sha: Option<String>,
     rng: &mut impl Rng,
     cx: &mut AsyncApp,
 ) -> Result<SessionWorktree> {
@@ -52,10 +62,13 @@ async fn create_with_rng(
     let branch = generate_worktree_name(&existing_refs, rng)
         .context("could not find an unused worktree name")?;
 
-    let base_commit = repository
-        .update(cx, |repository, _| repository.head_sha())
-        .await
-        .context("reading HEAD was canceled")??;
+    let base_commit = match &base_sha {
+        Some(sha) => Some(sha.clone()),
+        None => repository
+            .update(cx, |repository, _| repository.head_sha())
+            .await
+            .context("reading HEAD was canceled")??,
+    };
 
     let directory_setting = cx.update(|cx| {
         ProjectSettings::get_global(cx)
@@ -68,7 +81,7 @@ async fn create_with_rng(
         let receiver = repository.create_worktree(
             CreateWorktreeTarget::NewBranch {
                 branch_name: branch.clone(),
-                base_sha: None,
+                base_sha: base_sha.clone(),
             },
             path.clone(),
         );
@@ -573,6 +586,7 @@ mod tests {
 
         let worktree = create_with_rng(
             repository,
+            None,
             &mut StdRng::seed_from_u64(7),
             &mut cx.to_async(),
         )

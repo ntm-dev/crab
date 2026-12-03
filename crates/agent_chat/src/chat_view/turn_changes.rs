@@ -1,18 +1,21 @@
 use super::{ChatView, Entry};
 use crate::{
-    chat_style::{text_faint, ui},
+    agent_panel::{TurnFork, fork_session_from_turn, open_chat},
+    chat_style::{accent, text_faint, ui},
     turn_history::{self, FileChange, TurnChanges},
 };
 use agent_harness::ToolDiff;
 use collections::{HashMap, HashSet};
 use gpui::{
-    AnyElement, Context, ElementId, IntoElement, ParentElement, SharedString, Styled, div, px,
+    AnyElement, Context, ElementId, IntoElement, ParentElement, SharedString, Styled, TaskExt as _,
+    div, px,
 };
 use i18n::t;
 use std::path::PathBuf;
 use theme::ActiveTheme as _;
 use ui::prelude::*;
 use util::ResultExt as _;
+use workspace::{Toast, notifications::NotificationId};
 
 /// Which turn summaries are expanded, and the text of the files whose diff was opened.
 #[derive(Default)]
@@ -108,7 +111,7 @@ impl ChatView {
                 }
                 cx.notify();
             }));
-        let rows: Vec<AnyElement> = if open {
+        let mut rows: Vec<AnyElement> = if open {
             changes
                 .files
                 .iter()
@@ -117,6 +120,9 @@ impl ChatView {
         } else {
             Vec::new()
         };
+        if open {
+            rows.push(self.render_fork_from_turn(turn_index, &changes, cx));
+        }
         Some(
             v_flex()
                 .w_full()
@@ -125,6 +131,72 @@ impl ChatView {
                 .children(rows)
                 .into_any_element(),
         )
+    }
+
+    /// A new chat in a new worktree that starts exactly where this turn ended, with the
+    /// conversation up to it: try a different next step without losing this one.
+    fn render_fork_from_turn(
+        &self,
+        turn_index: usize,
+        changes: &TurnChanges,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let keep_entries = self
+            .turns
+            .get(turn_index + 1)
+            .and_then(|turn| turn.user)
+            .unwrap_or_else(|| self.entries(cx).len());
+        let fork = TurnFork {
+            commit: changes.commit.clone(),
+            keep_entries,
+        };
+        let parent_id = self.session.read(cx).metadata().id.clone();
+        h_flex()
+            .id(("agent-fork-from-turn", turn_index))
+            .pl(px(24.))
+            .h(px(24.))
+            .cursor_pointer()
+            .text_size(ui(12.))
+            .text_color(accent(cx))
+            .child(t!("Fork from this turn in a new worktree").to_string())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let forking = fork_session_from_turn(
+                    this.project.clone(),
+                    this.store.clone(),
+                    parent_id.clone(),
+                    Some(fork.clone()),
+                    cx,
+                );
+                let workspace = this.workspace.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    match forking.await {
+                        Ok(session) => {
+                            workspace.update_in(cx, |workspace, window, cx| {
+                                open_chat(workspace, session, window, cx)
+                            })?;
+                        }
+                        Err(error) => {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.show_toast(
+                                    Toast::new(
+                                        NotificationId::unique::<TurnChangesState>(),
+                                        t!(
+                                            "Couldn't start a chat in a new worktree: {error}",
+                                            error = format!("{error:#}")
+                                        )
+                                        .to_string(),
+                                    )
+                                    .autohide(),
+                                    cx,
+                                )
+                            })?;
+                        }
+                    }
+                    anyhow::Ok(())
+                })
+                .detach_and_log_err(cx);
+            }))
+            .into_any_element()
     }
 
     fn render_changed_file(
