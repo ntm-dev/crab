@@ -19,6 +19,10 @@
     "name": "Chuyển cuộc trò chuyện về tab",
     "description": "Chuyển cuộc trò chuyện từ bảng trò chuyện về tab."
   },
+  "agent_chat::NewChatInWorktree": {
+    "name": "Cuộc trò chuyện mới trong worktree",
+    "description": "Bắt đầu cuộc trò chuyện mới trong worktree git riêng, dùng tác tử đầu tiên được bật."
+  },
   "agent_chat::NewClaudeChat": {
     "name": "Cuộc trò chuyện Claude mới",
     "description": "Bắt đầu cuộc trò chuyện Claude Code mới."
