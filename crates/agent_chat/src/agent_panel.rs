@@ -1,8 +1,8 @@
 use crate::{
     AgentChatSettings, AgentKind, CleanUpWorktrees, ContinueSavedChat, NewChatInWorktree,
-    AnnotateLine, ExportChatBundle, ImportChatBundle, NewClaudeChat, NewCodexChat,
-    NewOpencodeChat, ResolveLineNotes, ResumeWorkflow, RunWorkflow, ShowLineNotes,
-    ShowWorkflowStatus, ToggleFocus, TraceLineToChat,
+    AnnotateLine, ExportChatBundle, GenerateWorkflowFromSpec, ImportChatBundle, NewClaudeChat,
+    NewCodexChat, NewOpencodeChat, ResolveLineNotes, ResumeWorkflow, RunWorkflow, ShowLineNotes,
+    ShowWorkflowCanvas, ShowWorkflowStatus, ToggleFocus, TraceLineToChat,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash},
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ForkWorktree, SessionSummary},
@@ -107,6 +107,14 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &RunWorkflow, window, cx| {
                 if agent_chat_enabled(cx) {
                     crate::workflow_run::run_workflow(workspace, window, cx);
+                }
+            })
+            .register_action(|workspace, _: &ShowWorkflowCanvas, window, cx| {
+                crate::workflow_canvas::show_workflow_canvas(workspace, window, cx);
+            })
+            .register_action(|workspace, _: &GenerateWorkflowFromSpec, window, cx| {
+                if agent_chat_enabled(cx) {
+                    crate::workflow_run::generate_workflow_from_spec(workspace, window, cx);
                 }
             })
             .register_action(|workspace, _: &ExportChatBundle, window, cx| {

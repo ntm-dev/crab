@@ -35,7 +35,7 @@ struct Drivers(Vec<Entity<Driver>>);
 
 impl Global for Drivers {}
 
-struct Driver {
+pub(crate) struct Driver {
     run: Run,
     run_path: PathBuf,
     project: Entity<Project>,
@@ -93,6 +93,68 @@ fn truncated(text: &str) -> String {
     match text.char_indices().nth(SUMMARY_LIMIT) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),
+    }
+}
+
+const WORKFLOW_EXAMPLE: &str = r#"name = "Add login"
+
+[[task]]
+id = "api"
+prompt = "Write the login endpoint in src/api.rs, with tests"
+
+[[task]]
+id = "ui"
+agent = "claude"
+prompt = "Write the login form that calls the endpoint"
+depends_on = ["api"]
+retries = 1
+"#;
+
+/// What to ask an agent so it turns a spec into a workflow file `RunWorkflow` accepts.
+fn spec_prompt(spec: &str) -> String {
+    format!(
+        "Split the specification below into tasks for separate coding agents and write them to a \
+         file named workflow.toml in the project root. Rules:\n\
+         - One [[task]] per piece of work an agent can finish alone, small enough for one chat.\n\
+         - `id` is a short unique name. `prompt` says exactly what to do, with the files involved; \
+         the agent sees only this prompt and the reports of the tasks it depends on.\n\
+         - `depends_on` lists the ids of tasks that must be done first. Tasks with no dependency \
+         between them run in parallel, so only add a dependency when one task needs the other's code.\n\
+         - `agent` (claude, codex or opencode) and `retries` are optional.\n\
+         - No dependency loops. Write only the file, do not start the work.\n\n\
+         Format, as an example:\n\n```toml\n{WORKFLOW_EXAMPLE}```\n\nSpecification:\n\n{spec}"
+    )
+}
+
+/// Opens a chat that turns the spec in the active file into a workflow file.
+pub(crate) fn generate_workflow_from_spec(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let spec = workspace
+        .active_item_as::<Editor>(cx)
+        .and_then(|editor| {
+            editor.update(cx, |editor, cx| {
+                editor
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
+                    .map(|buffer| buffer.read(cx).text())
+            })
+        })
+        .filter(|spec| !spec.trim().is_empty());
+    let Some(spec) = spec else {
+        show(workspace, t!("Open a file first.").to_string(), cx);
+        return;
+    };
+    let Some(kind) = AgentChatSettings::get_global(cx).agents().first().copied() else {
+        show(workspace, t!("No agent is enabled.").to_string(), cx);
+        return;
+    };
+    if let Some(session) = crate::agent_panel::create_session(workspace, kind, cx) {
+        session.update(cx, |session, cx| session.send_message(spec_prompt(&spec), cx));
+        open_chat(workspace, session, window, cx);
     }
 }
 
@@ -431,23 +493,13 @@ pub(crate) fn show_workflow_status(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let live = cx
-        .has_global::<Drivers>()
-        .then(|| cx.global::<Drivers>().0.last().cloned())
-        .flatten();
-    let source = match live {
-        Some(driver) => StatusSource::Live(driver),
-        None => match Run::latest(&runs_directory()) {
-            Some((_, run)) => StatusSource::Saved(Box::new(run)),
-            None => {
-                show(
-                    workspace,
-                    t!("No workflow has been run yet.").to_string(),
-                    cx,
-                );
-                return;
-            }
-        },
+    let Some(source) = current_source(cx) else {
+        show(
+            workspace,
+            t!("No workflow has been run yet.").to_string(),
+            cx,
+        );
+        return;
     };
     let store = store_for(workspace, cx);
     let weak = cx.entity().downgrade();
@@ -456,9 +508,38 @@ pub(crate) fn show_workflow_status(
     });
 }
 
-enum StatusSource {
+/// The run to show: the one being carried out, or else the latest one saved.
+pub(crate) enum StatusSource {
     Live(Entity<Driver>),
     Saved(Box<Run>),
+}
+
+pub(crate) fn current_source(cx: &App) -> Option<StatusSource> {
+    let live = cx
+        .has_global::<Drivers>()
+        .then(|| cx.global::<Drivers>().0.last().cloned())
+        .flatten();
+    match live {
+        Some(driver) => Some(StatusSource::Live(driver)),
+        None => Run::latest(&runs_directory()).map(|(_, run)| StatusSource::Saved(Box::new(run))),
+    }
+}
+
+impl StatusSource {
+    pub(crate) fn run<'a>(&'a self, cx: &'a App) -> &'a Run {
+        match self {
+            StatusSource::Live(driver) => &driver.read(cx).run,
+            StatusSource::Saved(run) => run,
+        }
+    }
+
+    /// Re-renders `view` whenever a live run changes.
+    pub(crate) fn observe<V: 'static>(&self, cx: &mut Context<V>) -> Option<Subscription> {
+        match self {
+            StatusSource::Live(driver) => Some(cx.observe(driver, |_, _, cx| cx.notify())),
+            StatusSource::Saved(_) => None,
+        }
+    }
 }
 
 struct StatusModal {
@@ -477,10 +558,7 @@ impl StatusModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observation = match &source {
-            StatusSource::Live(driver) => Some(cx.observe(driver, |_, _, cx| cx.notify())),
-            StatusSource::Saved(_) => None,
-        };
+        let observation = source.observe(cx);
         Self {
             source,
             store,
@@ -491,10 +569,7 @@ impl StatusModal {
     }
 
     fn run<'a>(&'a self, cx: &'a App) -> &'a Run {
-        match &self.source {
-            StatusSource::Live(driver) => &driver.read(cx).run,
-            StatusSource::Saved(run) => run,
-        }
+        self.source.run(cx)
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -512,7 +587,7 @@ impl Focusable for StatusModal {
 
 impl ModalView for StatusModal {}
 
-fn status_label(status: Status) -> String {
+pub(crate) fn status_label(status: Status) -> String {
     match status {
         Status::Blocked => t!("waiting for other tasks"),
         Status::Ready => t!("ready to start"),
@@ -637,6 +712,17 @@ mod tests {
         assert!(prompt.contains("## Task `api`\nPOST /login is in src/api.rs\n"));
         assert!(prompt.ends_with("Your task:\nwrite the form"));
         assert_eq!(task_prompt(&run, "ghost"), "");
+    }
+
+    #[test]
+    fn the_example_in_the_spec_prompt_is_a_workflow_that_runs() {
+        let workflow = Workflow::parse(WORKFLOW_EXAMPLE).unwrap();
+        assert_eq!(workflow.tasks.len(), 2);
+        assert_eq!(workflow.tasks[1].depends_on, ["api"]);
+        let prompt = spec_prompt("Users can log in");
+        assert!(prompt.contains("workflow.toml"));
+        assert!(prompt.contains("```toml\nname = \"Add login\""));
+        assert!(prompt.ends_with("Specification:\n\nUsers can log in"));
     }
 
     #[test]

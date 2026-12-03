@@ -23,6 +23,10 @@
     "name": "Xuất cuộc trò chuyện thành gói",
     "description": "Lưu cuộc trò chuyện đang mở cùng ghi chú và các thay đổi của nó thành một tệp để mở trên máy khác."
   },
+  "agent_chat::GenerateWorkflowFromSpec": {
+    "name": "Tạo workflow từ đặc tả",
+    "description": "Mở một cuộc trò chuyện nhờ tác tử chia đặc tả trong tệp đang mở thành các tác vụ và ghi ra tệp workflow.toml."
+  },
   "agent_chat::ImportChatBundle": {
     "name": "Nhập cuộc trò chuyện từ gói",
     "description": "Mở một tệp gói cuộc trò chuyện thành cuộc trò chuyện mới trong worktree riêng."
@@ -82,6 +86,10 @@
   "agent_chat::ShowLineNotes": {
     "name": "Xem ghi chú của dòng này",
     "description": "Hiện các ghi chú gắn với dòng code tại con trỏ."
+  },
+  "agent_chat::ShowWorkflowCanvas": {
+    "name": "Xem sơ đồ workflow",
+    "description": "Vẽ các tác vụ của workflow gần nhất thành các ô nối với nhau theo phụ thuộc; kéo để di chuyển, nhấp để mở cuộc trò chuyện."
   },
   "agent_chat::ShowWorkflowStatus": {
     "name": "Xem trạng thái workflow",

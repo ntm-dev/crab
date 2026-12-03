@@ -132,6 +132,48 @@ impl Workflow {
         }
         None
     }
+
+    /// The tasks grouped by how many tasks they wait for in a row: layer 0 waits for nothing,
+    /// layer 1 only for layer 0, and so on. Inside a layer tasks keep the order they are listed in.
+    /// Meant for drawing the workflow left to right.
+    pub fn layers(&self) -> Vec<Vec<&str>> {
+        fn depth<'a>(
+            id: &'a str,
+            tasks: &BTreeMap<&'a str, &'a TaskSpec>,
+            known: &mut BTreeMap<&'a str, usize>,
+        ) -> usize {
+            if let Some(depth) = known.get(id) {
+                return *depth;
+            }
+            let value = tasks
+                .get(id)
+                .map(|task| {
+                    task.depends_on
+                        .iter()
+                        .map(|dependency| depth(dependency, tasks, known) + 1)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            known.insert(id, value);
+            value
+        }
+        let tasks: BTreeMap<&str, &TaskSpec> = self
+            .tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task))
+            .collect();
+        let mut known = BTreeMap::new();
+        let mut layers: Vec<Vec<&str>> = Vec::new();
+        for task in &self.tasks {
+            let layer = depth(&task.id, &tasks, &mut known);
+            if layers.len() <= layer {
+                layers.resize_with(layer + 1, Vec::new);
+            }
+            layers[layer].push(task.id.as_str());
+        }
+        layers
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +571,19 @@ depends_on = ["api", "ui"]
         run.finish("docs").unwrap();
         assert_eq!(run.progress(), (3, 3));
         assert!(run.is_finished());
+    }
+
+    #[test]
+    fn tasks_are_layered_by_how_long_a_chain_they_wait_behind() {
+        // api and lint wait for nothing; ui waits for api; docs waits for api and ui.
+        let workflow = Workflow::parse(&format!(
+            "{SOURCE}\n[[task]]\nid = \"lint\"\nprompt = \"p\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            workflow.layers(),
+            vec![vec!["api", "lint"], vec!["ui"], vec!["docs"]]
+        );
     }
 
     #[test]

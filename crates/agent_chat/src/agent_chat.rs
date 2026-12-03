@@ -17,6 +17,7 @@ mod thread_bundle;
 mod trace_line;
 mod turn_history;
 mod usage_rings;
+mod workflow_canvas;
 mod workflow_run;
 
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
@@ -67,6 +68,10 @@ actions!(
         ResumeWorkflow,
         /// Shows how each task of the latest workflow is doing.
         ShowWorkflowStatus,
+        /// Draws the tasks of the latest workflow as boxes joined by their dependencies.
+        ShowWorkflowCanvas,
+        /// Opens a chat that turns the spec in the open file into a workflow file.
+        GenerateWorkflowFromSpec,
         /// Saves the active chat, its notes and its changes as a file another machine can open.
         ExportChatBundle,
         /// Opens a saved thread file as a new chat in its own worktree.
