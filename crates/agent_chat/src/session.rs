@@ -2134,6 +2134,13 @@ pub struct SessionSummary {
     pub native_session_id: Option<String>,
 }
 
+/// Where a forked chat runs when it does not share its parent's directory.
+pub struct ForkWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+    pub base_commit: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatSort {
@@ -3335,6 +3342,17 @@ impl AgentStore {
         side_chat: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<AgentSession>>> {
+        self.fork_session_in(id, side_chat, None, cx)
+    }
+
+    /// Forks a chat; with a `worktree` the fork runs there instead of sharing the parent's directory.
+    pub fn fork_session_in(
+        &mut self,
+        id: &str,
+        side_chat: bool,
+        worktree: Option<ForkWorktree>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<AgentSession>>> {
         let opening = self.open_session(id, cx);
         cx.spawn(async move |this, cx| {
             let parent = opening.await?;
@@ -3363,8 +3381,16 @@ impl AgentStore {
                 metadata.branch = parent_metadata.branch.clone();
                 metadata.base_commit = parent_metadata.base_commit.clone();
                 metadata.fork_context = fork_context(&entries);
-                if !parent_working {
+                // The agent keeps its saved chats per directory, so a fork in another directory
+                // cannot copy the parent natively: it continues from the transcript instead.
+                if !parent_working && worktree.is_none() {
                     metadata.fork_source = parent_metadata.native_session_id.clone();
+                }
+                if let Some(worktree) = worktree {
+                    metadata.project_root = Some(parent_metadata.project_root().to_path_buf());
+                    metadata.cwd = worktree.path;
+                    metadata.branch = Some(worktree.branch);
+                    metadata.base_commit = worktree.base_commit;
                 }
                 let parent_title = if parent_metadata.title.is_empty() {
                     NEW_CHAT_TITLE.to_string()
