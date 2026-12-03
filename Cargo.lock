@@ -167,6 +167,8 @@ dependencies = [
  "fs",
  "futures",
  "fuzzy_nucleo",
+ "git",
+ "git_ui_core",
  "gpui",
  "gpui_tokio",
  "http_client",
@@ -180,6 +182,8 @@ dependencies = [
  "paths",
  "picker",
  "project",
+ "rand 0.9.4",
+ "remote_connection",
  "resvg",
  "serde",
  "serde_json",
@@ -195,6 +199,7 @@ dependencies = [
  "util",
  "uuid",
  "workspace",
+ "zlog",
 ]
 
 [[package]]

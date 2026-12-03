@@ -8,6 +8,7 @@ mod model_picker;
 mod notifications;
 mod saved_chats;
 mod session;
+mod session_worktree;
 mod slash_commands;
 mod usage_rings;
 
