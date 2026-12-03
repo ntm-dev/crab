@@ -236,6 +236,9 @@ pub struct SessionMetadata {
     pub project_root: Option<PathBuf>,
     #[serde(default)]
     pub branch: Option<String>,
+    /// The commit the chat's worktree branched from; turn diffs are measured against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
     /// The agent's id for a message taken back to edit, forgotten by the agent on the next run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_prompt: Option<String>,
@@ -263,6 +266,7 @@ impl SessionMetadata {
             unseen: false,
             project_root: None,
             branch: None,
+            base_commit: None,
             dropped_prompt: None,
         }
     }
@@ -3353,6 +3357,7 @@ impl AgentStore {
                 metadata.side_chat = side_chat;
                 metadata.project_root = parent_metadata.project_root.clone();
                 metadata.branch = parent_metadata.branch.clone();
+                metadata.base_commit = parent_metadata.base_commit.clone();
                 metadata.fork_context = fork_context(&entries);
                 if !parent_working {
                     metadata.fork_source = parent_metadata.native_session_id.clone();
@@ -3465,7 +3470,7 @@ impl AgentStore {
         cwd: PathBuf,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
-        self.create_session_in(kind, cwd, None, None, cx)
+        self.create_session_in(kind, cwd, None, None, None, cx)
     }
 
     pub fn create_session_in(
@@ -3474,11 +3479,13 @@ impl AgentStore {
         cwd: PathBuf,
         project_root: Option<PathBuf>,
         branch: Option<String>,
+        base_commit: Option<String>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
         let mut metadata = SessionMetadata::new(kind, cwd, self.new_chat_settings(kind, cx));
         metadata.project_root = project_root.filter(|root| *root != metadata.cwd);
         metadata.branch = branch;
+        metadata.base_commit = base_commit;
         let languages = self.languages.clone();
         let directory = self.directory.clone();
         let harness = self.harness(kind);

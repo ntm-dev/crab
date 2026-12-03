@@ -12,6 +12,8 @@ use util::{ResultExt as _, command::new_command, paths::PathStyle, rel_path::Rel
 pub(crate) struct SessionWorktree {
     pub path: PathBuf,
     pub branch: String,
+    /// HEAD of the repository when the worktree was created; `None` for a repository without commits.
+    pub base_commit: Option<String>,
 }
 
 pub(crate) async fn create_session_worktree(
@@ -50,6 +52,11 @@ async fn create_with_rng(
     let branch = generate_worktree_name(&existing_refs, rng)
         .context("could not find an unused worktree name")?;
 
+    let base_commit = repository
+        .update(cx, |repository, _| repository.head_sha())
+        .await
+        .context("reading HEAD was canceled")??;
+
     let directory_setting = cx.update(|cx| {
         ProjectSettings::get_global(cx)
             .git
@@ -81,7 +88,11 @@ async fn create_with_rng(
 
     created_worktrees::record_created_worktree_for_repo(&repository, &path, None, cx).await;
 
-    Ok(SessionWorktree { path, branch })
+    Ok(SessionWorktree {
+        path,
+        branch,
+        base_commit,
+    })
 }
 
 /// Removes `path` only when it is an empty directory.

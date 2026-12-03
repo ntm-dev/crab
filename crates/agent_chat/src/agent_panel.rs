@@ -316,6 +316,7 @@ pub(crate) fn create_session_in_worktree(
                 worktree.path,
                 Some(project_root),
                 Some(worktree.branch),
+                worktree.base_commit,
                 cx,
             )
         }))
@@ -2516,6 +2517,7 @@ mod tests {
                     cwd.clone(),
                     Some(PathBuf::from(path!("/root/project"))),
                     None,
+                    None,
                     cx,
                 )
             });
@@ -2554,6 +2556,7 @@ mod tests {
                     AgentKind::Claude,
                     cwd.clone(),
                     Some(PathBuf::from(path!("/root/project"))),
+                    None,
                     None,
                     cx,
                 );
@@ -2624,8 +2627,14 @@ mod tests {
 
         #[gpui::test]
         async fn new_chat_in_worktree_sets_cwd_root_and_branch(cx: &mut TestAppContext) {
-            let (_fs, store, project, _directory) =
+            let (fs, store, project, _directory) =
                 project_with(json!({ "project": { ".git": {}, "a.rs": "" } }), cx).await;
+            fs.set_head_for_repo(
+                Path::new(path!("/root/project/.git")),
+                &[("a.rs", String::new())],
+                "abc123",
+            );
+            cx.run_until_parked();
 
             let session = cx
                 .update(|cx| {
@@ -2636,6 +2645,7 @@ mod tests {
 
             session.read_with(cx, |session, _| {
                 let metadata = session.metadata();
+                assert_eq!(metadata.base_commit.as_deref(), Some("abc123"));
                 assert_ne!(metadata.cwd, PathBuf::from(path!("/root/project")));
                 assert_eq!(
                     metadata.project_root(),
