@@ -637,6 +637,24 @@ impl ChatView {
             },
             AppCommand::Resume => window.dispatch_action(Box::new(ToggleFocus), cx),
             AppCommand::Stop => self.session.update(cx, |session, cx| session.stop(cx)),
+            AppCommand::Notes => {
+                let root = self.session.read(cx).metadata().cwd.clone();
+                let directory = crate::note_blocks::notes_directory();
+                let reading = cx.background_spawn(async move {
+                    crate::annotations::open_notes_message(&directory, &root)
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let message = reading.await.log_err().flatten();
+                    this.update_in(cx, |this, window, cx| {
+                        if let Some(message) = message {
+                            this.composer
+                                .update(cx, |editor, cx| editor.insert(&message, window, cx));
+                        }
+                    })
+                    .log_err();
+                })
+                .detach();
+            }
             AppCommand::Settings | AppCommand::Diff | AppCommand::Files | AppCommand::Terminal => {
                 let Some(name) = command.action_name() else {
                     return;

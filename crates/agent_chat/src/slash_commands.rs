@@ -88,10 +88,11 @@ pub(crate) enum AppCommand {
     Files,
     Terminal,
     Stop,
+    Notes,
 }
 
 impl AppCommand {
-    const ALL: [AppCommand; 8] = [
+    const ALL: [AppCommand; 9] = [
         AppCommand::Model,
         AppCommand::New,
         AppCommand::Resume,
@@ -100,6 +101,7 @@ impl AppCommand {
         AppCommand::Files,
         AppCommand::Terminal,
         AppCommand::Stop,
+        AppCommand::Notes,
     ];
 
     fn name(self) -> &'static str {
@@ -112,6 +114,7 @@ impl AppCommand {
             AppCommand::Files => "files",
             AppCommand::Terminal => "terminal",
             AppCommand::Stop => "stop",
+            AppCommand::Notes => "notes",
         }
     }
 
@@ -125,6 +128,7 @@ impl AppCommand {
             AppCommand::Files => t!("Crab: open project files"),
             AppCommand::Terminal => t!("Crab: open a terminal"),
             AppCommand::Stop => t!("Crab: stop the agent"),
+            AppCommand::Notes => t!("Crab: add my open notes on the code to the message"),
         }
     }
 
@@ -135,7 +139,11 @@ impl AppCommand {
             AppCommand::Diff => Some("git_panel::ToggleFocus"),
             AppCommand::Files => Some("project_panel::ToggleFocus"),
             AppCommand::Terminal => Some("terminal_panel::ToggleFocus"),
-            AppCommand::Model | AppCommand::New | AppCommand::Resume | AppCommand::Stop => None,
+            AppCommand::Model
+            | AppCommand::New
+            | AppCommand::Resume
+            | AppCommand::Stop
+            | AppCommand::Notes => None,
         }
     }
 }

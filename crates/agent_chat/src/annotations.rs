@@ -184,6 +184,47 @@ pub(crate) fn in_file(
     found
 }
 
+/// Text that hands the agent the unresolved notes in `root`, one per line of code. `None` when
+/// there are none. Notes whose lines no longer exist are left out.
+pub(crate) fn open_notes_message(directory: &Path, root: &Path) -> Result<Option<String>> {
+    let all = load(directory)?;
+    let mut files: Vec<&Path> = all
+        .iter()
+        .filter(|annotation| !annotation.resolved && annotation.path.starts_with(root))
+        .map(|annotation| annotation.path.as_path())
+        .collect();
+    files.sort();
+    files.dedup();
+    let mut notes = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        for (annotation, start, _) in in_file(&all, file, &text) {
+            if !annotation.resolved {
+                let relative = file.strip_prefix(root).unwrap_or(file);
+                notes.push((relative.to_path_buf(), start, annotation.text));
+            }
+        }
+    }
+    Ok(format_notes(&notes))
+}
+
+fn format_notes(notes: &[(PathBuf, usize, String)]) -> Option<String> {
+    if notes.is_empty() {
+        return None;
+    }
+    let mut message = String::from("Notes I left on the code, please take them into account:\n");
+    for (path, line, text) in notes {
+        message.push_str(&format!(
+            "- {}:{line}: {}\n",
+            path.to_string_lossy().replace('\\', "/"),
+            text.replace('\n', " ")
+        ));
+    }
+    Some(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +270,37 @@ mod tests {
         let shifted = "c\nsame\nd\n\na\nsame\nb\n";
         assert_eq!(annotation.locate(shifted), Some((2, 2)));
         assert_eq!(annotation.locate(text), Some((6, 6)));
+    }
+
+    #[test]
+    fn the_agent_is_handed_only_open_notes_that_still_have_their_lines() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("src.rs");
+        std::fs::write(&file, ORIGINAL).unwrap();
+        let note_at = |id: &str, start: usize, end: usize, text: &str| {
+            let mut annotation =
+                Annotation::new(id.into(), file.clone(), ORIGINAL, start, end, text.into(), 0);
+            annotation.id = id.into();
+            annotation
+        };
+        add(directory.path(), note_at("open", 6, 6, "why two?")).unwrap();
+        add(directory.path(), note_at("done", 2, 2, "old")).unwrap();
+        set_resolved(directory.path(), "done", true).unwrap();
+        assert_eq!(
+            open_notes_message(directory.path(), root.path()).unwrap(),
+            Some(
+                "Notes I left on the code, please take them into account:\n- src.rs:6: why two?\n"
+                    .to_string()
+            )
+        );
+        // The code under the note is gone, and another project has no notes at all.
+        std::fs::write(&file, "nothing left\n").unwrap();
+        assert_eq!(open_notes_message(directory.path(), root.path()).unwrap(), None);
+        assert_eq!(
+            open_notes_message(directory.path(), Path::new("/elsewhere")).unwrap(),
+            None
+        );
     }
 
     #[test]
