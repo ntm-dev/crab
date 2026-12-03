@@ -3303,6 +3303,10 @@ impl AgentStore {
         self.sessions.iter()
     }
 
+    pub(crate) fn directory(&self) -> Arc<Path> {
+        self.directory.clone()
+    }
+
     pub fn list_prefs(&self) -> &ChatListPrefs {
         &self.list_prefs
     }

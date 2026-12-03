@@ -74,5 +74,9 @@
   "agent_chat::ToggleFocus": {
     "name": "Bật/tắt tiêu điểm",
     "description": "Chuyển tiêu điểm vào hoặc ra khỏi bảng tác tử."
+  },
+  "agent_chat::TraceLineToChat": {
+    "name": "Mở tin nhắn đã tạo dòng này",
+    "description": "Mở tin nhắn trong cuộc trò chuyện có lượt chạy của tác tử đã viết dòng code tại con trỏ."
   }
 }

@@ -10,6 +10,7 @@ mod saved_chats;
 mod session;
 mod session_worktree;
 mod slash_commands;
+mod trace_line;
 mod turn_history;
 mod usage_rings;
 
@@ -47,6 +48,8 @@ actions!(
         NewChatInWorktree,
         /// Removes git worktrees Crab created that no chat uses and that hold no changes.
         CleanUpWorktrees,
+        /// Opens the chat message whose agent turn wrote the line at the cursor.
+        TraceLineToChat,
         /// Continues a chat started in Claude Code, Codex or OpenCode.
         ContinueSavedChat,
         /// Sends the message in the chat box.

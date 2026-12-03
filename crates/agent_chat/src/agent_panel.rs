@@ -1,6 +1,6 @@
 use crate::{
     AgentChatSettings, AgentKind, CleanUpWorktrees, ContinueSavedChat, NewChatInWorktree,
-    NewClaudeChat, NewCodexChat, NewOpencodeChat, ToggleFocus,
+    NewClaudeChat, NewCodexChat, NewOpencodeChat, ToggleFocus, TraceLineToChat,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash},
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ForkWorktree, SessionSummary},
@@ -92,6 +92,11 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &CleanUpWorktrees, window, cx| {
                 if agent_chat_enabled(cx) {
                     clean_up_worktrees_action(workspace, window, cx);
+                }
+            })
+            .register_action(|workspace, _: &TraceLineToChat, window, cx| {
+                if agent_chat_enabled(cx) {
+                    crate::trace_line::trace_line_to_chat(workspace, window, cx);
                 }
             })
             .register_action(|workspace, _: &ContinueSavedChat, window, cx| {

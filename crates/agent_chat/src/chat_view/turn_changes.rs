@@ -48,6 +48,42 @@ impl ChatView {
             .filter(|changes| !changes.files.is_empty())
     }
 
+    /// Scrolls to the message whose turn started at `started_at` and opens its changed files.
+    pub(crate) fn reveal_turn_started_at(
+        &mut self,
+        started_at: i64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_turns(cx);
+        let entries = self.entries(cx);
+        let Some(turn) = self.turns.iter().rposition(|turn| {
+            turn.user.is_some_and(|user| {
+                matches!(entries.get(user), Some(Entry::User { at, .. }) if *at <= started_at)
+            })
+        }) else {
+            return false;
+        };
+        self.list.pause_following_tail();
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: turn,
+            offset_in_item: px(0.),
+        });
+        self.turn_changes.expanded_turns.insert(turn);
+        self.revealed_turn = Some(turn);
+        self._revealed_reset = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(super::REVEALED_HIGHLIGHT)
+                .await;
+            this.update(cx, |this, cx| {
+                this.revealed_turn = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+        true
+    }
+
     pub(super) fn render_turn_changes(
         &self,
         turn_index: usize,
@@ -323,6 +359,17 @@ mod tests {
             chat.update(cx, |chat, cx| chat.changes_of_turn(1, cx))
                 .is_none(),
             "there is no second message"
+        );
+
+        assert!(chat.update(cx, |chat, cx| chat.reveal_turn_started_at(message_at, cx)));
+        chat.read_with(cx, |chat, _| {
+            assert_eq!(chat.revealed_turn, Some(0));
+            assert!(chat.turn_changes.expanded_turns.contains(&0));
+        });
+        assert!(
+            !chat.update(cx, |chat, cx| chat
+                .reveal_turn_started_at(message_at - 100, cx)),
+            "a turn from before the first message has no message to show"
         );
 
         chat.update(cx, |chat, cx| {
