@@ -10,6 +10,7 @@ mod saved_chats;
 mod session;
 mod session_worktree;
 mod slash_commands;
+mod turn_history;
 mod usage_rings;
 
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
