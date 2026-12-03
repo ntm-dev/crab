@@ -51,6 +51,10 @@
     "name": "Đánh dấu ghi chú đã xử lý",
     "description": "Đánh dấu các ghi chú trên dòng code tại con trỏ là đã xử lý."
   },
+  "agent_chat::RunWorkflow": {
+    "name": "Chạy workflow",
+    "description": "Chạy workflow viết trong tệp TOML đang mở: mỗi tác vụ là một cuộc trò chuyện, chạy theo thứ tự phụ thuộc."
+  },
   "agent_chat::SelectNextCommand": {
     "name": "Chọn lệnh tiếp theo",
     "description": "Tô sáng lệnh tiếp theo trong menu lệnh gạch chéo."

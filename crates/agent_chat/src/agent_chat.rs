@@ -16,6 +16,7 @@ mod slash_commands;
 mod trace_line;
 mod turn_history;
 mod usage_rings;
+mod workflow_run;
 
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
 pub use agent_panel::AgentPanel;
@@ -59,6 +60,8 @@ actions!(
         ShowLineNotes,
         /// Marks the notes on the lines at the cursor as resolved.
         ResolveLineNotes,
+        /// Runs the workflow written in the open TOML file: one chat per task, in dependency order.
+        RunWorkflow,
         /// Continues a chat started in Claude Code, Codex or OpenCode.
         ContinueSavedChat,
         /// Sends the message in the chat box.
