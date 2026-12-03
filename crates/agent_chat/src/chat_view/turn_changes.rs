@@ -7,8 +7,8 @@ use crate::{
 use agent_harness::ToolDiff;
 use collections::{HashMap, HashSet};
 use gpui::{
-    AnyElement, Context, ElementId, IntoElement, ParentElement, SharedString, Styled, TaskExt as _,
-    div, px,
+    AnyElement, AppContext as _, Context, ElementId, IntoElement, ParentElement, PromptButton,
+    PromptLevel, SharedString, Styled, TaskExt as _, Window, div, px,
 };
 use i18n::t;
 use std::path::PathBuf;
@@ -24,6 +24,8 @@ pub(super) struct TurnChangesState {
     opened_files: HashSet<String>,
     /// `None` once loading failed or the file is binary.
     diffs: HashMap<String, Option<ToolDiff>>,
+    /// The turn last rewound to its start, and the snapshot that brings the worktree back.
+    undo_rewind: Option<(usize, String)>,
 }
 
 fn file_key(changes: &TurnChanges, path: &str) -> String {
@@ -122,6 +124,12 @@ impl ChatView {
         };
         if open {
             rows.push(self.render_fork_from_turn(turn_index, &changes, cx));
+            rows.push(self.render_rewind_turn(turn_index, &changes, cx));
+        }
+        if let Some((rewound, undo_commit)) = &self.turn_changes.undo_rewind
+            && *rewound == turn_index
+        {
+            rows.push(self.render_undo_rewind(turn_index, undo_commit.clone(), cx));
         }
         Some(
             v_flex()
@@ -131,6 +139,141 @@ impl ChatView {
                 .children(rows)
                 .into_any_element(),
         )
+    }
+
+    /// The directory a rewind would change; chats outside their own worktree never rewind, because
+    /// there the files may hold work that is not the agent's.
+    fn rewindable_worktree(&self, cx: &Context<Self>) -> Option<PathBuf> {
+        let session = self.session.read(cx);
+        let metadata = session.metadata();
+        (self.subagent.is_none()
+            && !session.is_working()
+            && metadata.cwd != metadata.project_root()
+            && metadata.cwd.is_dir())
+        .then(|| metadata.cwd.clone())
+    }
+
+    fn render_rewind_turn(
+        &self,
+        turn_index: usize,
+        changes: &TurnChanges,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let enabled = self.rewindable_worktree(cx).is_some();
+        let target = changes.base_commit.clone();
+        h_flex()
+            .id(("agent-rewind-turn", turn_index))
+            .pl(px(24.))
+            .h(px(24.))
+            .text_size(ui(12.))
+            .when(enabled, |this| this.cursor_pointer().text_color(accent(cx)))
+            .when(!enabled, |this| this.text_color(text_faint(cx)))
+            .child(t!("Rewind files to before this turn").to_string())
+            .when(enabled, |this| {
+                this.on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm_rewind(turn_index, target.clone(), window, cx)
+                }))
+            })
+            .into_any_element()
+    }
+
+    fn render_undo_rewind(
+        &self,
+        turn_index: usize,
+        undo_commit: String,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+            .id(("agent-undo-rewind", turn_index))
+            .pl(px(24.))
+            .h(px(24.))
+            .cursor_pointer()
+            .text_size(ui(12.))
+            .text_color(accent(cx))
+            .child(t!("Undo the rewind").to_string())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.run_rewind(turn_index, undo_commit.clone(), true, cx)
+            }))
+            .into_any_element()
+    }
+
+    fn confirm_rewind(
+        &mut self,
+        turn_index: usize,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &t!("Rewind the files to before this turn?"),
+            Some(&t!(
+                "Files in this chat's worktree go back to how they were before the turn. Your current state is saved first, so you can undo this."
+            )),
+            &[
+                PromptButton::new(t!("Rewind")),
+                PromptButton::cancel(t!("Cancel")),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() == Some(0) {
+                this.update(cx, |this, cx| {
+                    this.run_rewind(turn_index, target, false, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn run_rewind(
+        &mut self,
+        turn_index: usize,
+        target: String,
+        undoing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worktree) = self.rewindable_worktree(cx) else {
+            return;
+        };
+        let session_id = self.session.read(cx).metadata().id.clone();
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    turn_history::rewind(&worktree, &session_id, &target).await
+                })
+                .await;
+            let message = match &result {
+                Ok(_) if undoing => t!("The rewind was undone.").to_string(),
+                Ok(_) => t!("The files are back to before this turn.").to_string(),
+                Err(error) => {
+                    t!("Couldn't rewind: {error}", error = format!("{error:#}")).to_string()
+                }
+            };
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) if undoing => this.turn_changes.undo_rewind = None,
+                    Ok(undo_commit) => {
+                        this.turn_changes.undo_rewind = Some((turn_index, undo_commit))
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            })
+            .ok();
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(NotificationId::unique::<TurnChangesState>(), message)
+                            .autohide(),
+                        cx,
+                    )
+                })
+                .ok();
+        })
+        .detach();
     }
 
     /// A new chat in a new worktree that starts exactly where this turn ended, with the

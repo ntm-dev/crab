@@ -196,6 +196,74 @@ pub(crate) fn append_turn(directory: &Path, session_id: &str, record: TurnRecord
     Ok(())
 }
 
+/// Puts the worktree's files back to how they were at `target_commit`, a snapshot of this chat.
+///
+/// What is there now is saved first as a snapshot commit on the chat's ref, so nothing is lost:
+/// the returned commit is the way back (`rewind` to it). Only files git tracks in either state are
+/// touched; ignored files (build output) stay. The user's own index and branch are not moved.
+pub(crate) async fn rewind(
+    worktree: &Path,
+    session_id: &str,
+    target_commit: &str,
+) -> Result<String> {
+    let reference = history_ref(session_id);
+    run_git(
+        worktree,
+        None,
+        &["merge-base", "--is-ancestor", target_commit, &reference],
+    )
+    .await
+    .context("that point is not part of this chat's history")?;
+
+    let before_rewind = snapshot_commit(
+        worktree,
+        session_id,
+        None,
+        &format!("Crab: state before rewinding chat {session_id} to {target_commit}"),
+    )
+    .await?;
+
+    // Files that exist now but not at the target are removed; everything else is rewritten from
+    // the target. Both lists come from the snapshot, so ignored files are never involved.
+    let added = run_git(
+        worktree,
+        None,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=A",
+            "--no-renames",
+            target_commit,
+            &before_rewind,
+        ],
+    )
+    .await?;
+    let index_directory = tempfile::tempdir().context("creating a temporary index directory")?;
+    let index_file = index_directory.path().join("index");
+    run_git(worktree, Some(&index_file), &["read-tree", target_commit]).await?;
+    run_git(
+        worktree,
+        Some(&index_file),
+        &["checkout-index", "--all", "--force"],
+    )
+    .await?;
+    for path in String::from_utf8_lossy(&added)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+    {
+        let file = worktree.join(path);
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("removing {}", file.display()));
+            }
+        }
+    }
+    Ok(before_rewind)
+}
+
 /// Everything the agent changed between two points of a chat: one or more consecutive turns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TurnChanges {
@@ -572,6 +640,53 @@ mod tests {
                 LineOrigin::Turn { started_at: 200 },
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn rewinding_restores_the_turn_start_and_can_be_undone(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        // A scratch repository: rewinding overwrites files, so it never runs on a real checkout.
+        let repository = git_repository();
+        let root = repository.path();
+        let history = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(root.join(".gitignore"), "build/\n").expect("write");
+        std::fs::write(root.join("a.txt"), "original\n").expect("write");
+        std::fs::write(root.join("keep.txt"), "untouched\n").expect("write");
+        std::fs::create_dir(root.join("build")).expect("mkdir");
+        std::fs::write(root.join("build/out.o"), "artifact").expect("write");
+        let base = begin_turn(root, "chat", None, 100).await.expect("begin");
+        std::fs::write(root.join("a.txt"), "agent version\n").expect("agent edits");
+        std::fs::write(root.join("b.txt"), "agent added\n").expect("agent adds");
+        std::fs::remove_file(root.join("keep.txt")).expect("agent deletes");
+        record_turn(history.path(), "chat", root, 100, base.clone())
+            .await
+            .expect("record");
+        std::fs::write(root.join("a.txt"), "agent version\nuser line\n").expect("user edit");
+
+        let undo = rewind(root, "chat", &base).await.expect("rewind");
+
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).ok();
+        assert_eq!(read("a.txt").as_deref(), Some("original\n"));
+        assert_eq!(read("keep.txt").as_deref(), Some("untouched\n"));
+        assert_eq!(read("b.txt"), None, "files the agent added are removed");
+        assert_eq!(
+            read("build/out.o").as_deref(),
+            Some("artifact"),
+            "ignored files stay"
+        );
+
+        // The state before the rewind, including the user's own line, was saved and comes back.
+        rewind(root, "chat", &undo).await.expect("undo");
+        assert_eq!(read("a.txt").as_deref(), Some("agent version\nuser line\n"));
+        assert_eq!(read("b.txt").as_deref(), Some("agent added\n"));
+        assert_eq!(read("keep.txt"), None);
+
+        let unknown = rewind(root, "chat", "0000000000000000000000000000000000000001").await;
+        assert!(
+            unknown.is_err(),
+            "commits outside the chat's history are refused"
+        );
+        assert_eq!(read("a.txt").as_deref(), Some("agent version\nuser line\n"));
     }
 
     #[test]
