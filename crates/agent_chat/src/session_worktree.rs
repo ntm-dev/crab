@@ -50,8 +50,12 @@ async fn create_with_rng(
     let branch = generate_worktree_name(&existing_refs, rng)
         .context("could not find an unused worktree name")?;
 
-    let directory_setting =
-        cx.update(|cx| ProjectSettings::get_global(cx).git.worktree_directory.clone());
+    let directory_setting = cx.update(|cx| {
+        ProjectSettings::get_global(cx)
+            .git
+            .worktree_directory
+            .clone()
+    });
     let (path, receiver) = repository.update(cx, |repository, _| {
         let path = repository.path_for_new_linked_worktree(&branch, &directory_setting)?;
         let receiver = repository.create_worktree(
@@ -171,7 +175,10 @@ pub(crate) async fn remove_session_worktree(
     if has_uncommitted_changes(fs.as_ref(), &worktree_path).await? {
         return Ok(RemovalOutcome::KeptUncommittedChanges);
     }
-    if !ignored_entries(fs.as_ref(), &worktree_path).await?.is_empty() {
+    if !ignored_entries(fs.as_ref(), &worktree_path)
+        .await?
+        .is_empty()
+    {
         return Ok(RemovalOutcome::KeptIgnoredFiles);
     }
     // The checks above are asynchronous: a chat may have started in this worktree meanwhile.
@@ -195,11 +202,11 @@ mod tests {
     use super::*;
     use fs::FakeFs;
     use gpui::TestAppContext;
-    use rand::{SeedableRng as _, rngs::StdRng};
-    use std::{path::Path, sync::Arc};
     use project::Project;
+    use rand::{SeedableRng as _, rngs::StdRng};
     use serde_json::json;
     use settings::SettingsStore;
+    use std::{path::Path, sync::Arc};
     use util::path;
 
     fn init_test(cx: &mut TestAppContext) {
@@ -251,18 +258,21 @@ mod tests {
             .await
             .expect("worktree is created");
 
-        let outcome =
-            remove_session_worktree(
-                repository.clone(),
-                worktree.path.clone(),
-                |_| false,
-                &mut cx.to_async(),
-            )
-                .await
-                .expect("removal does not error");
+        let outcome = remove_session_worktree(
+            repository.clone(),
+            worktree.path.clone(),
+            |_| false,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("removal does not error");
 
         assert_eq!(outcome, RemovalOutcome::Removed);
-        assert!(!worktree_paths(&repository, cx).await.contains(&worktree.path));
+        assert!(
+            !worktree_paths(&repository, cx)
+                .await
+                .contains(&worktree.path)
+        );
         let recorded =
             cx.update(|cx| created_worktrees::recorded_created_at(&worktree.path, None, cx));
         assert!(recorded.is_none());
@@ -278,18 +288,21 @@ mod tests {
         fs.insert_file(worktree.path.join("notes.txt"), b"agent work".to_vec())
             .await;
 
-        let outcome =
-            remove_session_worktree(
-                repository.clone(),
-                worktree.path.clone(),
-                |_| false,
-                &mut cx.to_async(),
-            )
-                .await
-                .expect("removal does not error");
+        let outcome = remove_session_worktree(
+            repository.clone(),
+            worktree.path.clone(),
+            |_| false,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("removal does not error");
 
         assert_eq!(outcome, RemovalOutcome::KeptUncommittedChanges);
-        assert!(worktree_paths(&repository, cx).await.contains(&worktree.path));
+        assert!(
+            worktree_paths(&repository, cx)
+                .await
+                .contains(&worktree.path)
+        );
         assert!(fs.is_file(&worktree.path.join("notes.txt")).await);
     }
 
@@ -311,7 +324,11 @@ mod tests {
         .expect("removal does not error");
 
         assert_eq!(outcome, RemovalOutcome::KeptInUse);
-        assert!(worktree_paths(&repository, cx).await.contains(&worktree.path));
+        assert!(
+            worktree_paths(&repository, cx)
+                .await
+                .contains(&worktree.path)
+        );
     }
 
     #[gpui::test]
@@ -385,7 +402,7 @@ mod tests {
             &mut cx.to_async(),
         )
         .await
-            .expect("removal does not error");
+        .expect("removal does not error");
 
         assert_eq!(outcome, RemovalOutcome::KeptNotCreatedByCrab);
         assert!(worktree_paths(&repository, cx).await.contains(&path));
@@ -452,7 +469,13 @@ mod tests {
         git(&["commit", "--allow-empty", "-m", "initial"], &root);
         let worktree_path = root.join("linked");
         git(
-            &["worktree", "add", "-b", "linked", worktree_path.to_str().expect("utf8 path")],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "linked",
+                worktree_path.to_str().expect("utf8 path"),
+            ],
             &root,
         );
         let fs = fs::RealFs::new(None, cx.background_executor.clone());

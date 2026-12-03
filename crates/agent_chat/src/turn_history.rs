@@ -17,7 +17,10 @@ pub(crate) fn classify_edits(events: &[BufferEvent]) -> Vec<EditOrigin> {
             let following = events[index + 1..]
                 .iter()
                 .take_while(|event| !matches!(event, BufferEvent::Edited { .. }));
-            if following.into_iter().any(|event| matches!(event, BufferEvent::Reloaded)) {
+            if following
+                .into_iter()
+                .any(|event| matches!(event, BufferEvent::Reloaded))
+            {
                 EditOrigin::Disk
             } else {
                 EditOrigin::Human

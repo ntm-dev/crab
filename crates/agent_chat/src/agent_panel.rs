@@ -13,11 +13,10 @@ use gpui::{
     Action, Animation, AnimationExt as _, AnyElement, App, AsyncWindowContext, Bounds, ClickEvent,
     ClipboardItem, Context, CursorStyle, DismissEvent, EdgeFade, Element, ElementId, Entity,
     EntityId, EventEmitter, FocusHandle, Focusable, FontWeight, Global, GlobalElementId, Hsla,
-    InspectorElementId,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton,
-    PromptLevel, Render, RenderOnce, ScrollHandle, SharedString, Styled, Subscription, Svg, Task,
-    TextStyleRefinement, Transformation, WeakEntity, Window, anchored, deferred, div, percentage,
-    point, px, rgb, svg,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Point, PromptButton, PromptLevel, Render, RenderOnce, ScrollHandle, SharedString, Styled,
+    Subscription, Svg, Task, TextStyleRefinement, Transformation, WeakEntity, Window, anchored,
+    deferred, div, percentage, point, px, rgb, svg,
 };
 use i18n::{n, t, tc};
 use project::Project;
@@ -276,7 +275,13 @@ pub(crate) fn delete_chat(
         .filter(|repository| {
             project_root.starts_with(repository.read(cx).work_directory_abs_path.as_ref())
         })
-        .max_by_key(|repository| repository.read(cx).work_directory_abs_path.as_os_str().len())
+        .max_by_key(|repository| {
+            repository
+                .read(cx)
+                .work_directory_abs_path
+                .as_os_str()
+                .len()
+        })
         .cloned();
     let Some(repository) = repository else {
         return Task::ready(Err(anyhow!(
@@ -2226,9 +2231,9 @@ mod tests {
         use super::*;
         use crate::session::tests::new_store;
         use gpui::TestAppContext;
-        use std::sync::Arc;
         use project::{FakeFs, project_settings::ProjectSettings};
         use serde_json::json;
+        use std::sync::Arc;
         use util::path;
 
         async fn project_with(
@@ -2278,7 +2283,10 @@ mod tests {
             .expect("session is created")
         }
 
-        async fn listed_worktrees(project: &Entity<Project>, cx: &mut TestAppContext) -> Vec<PathBuf> {
+        async fn listed_worktrees(
+            project: &Entity<Project>,
+            cx: &mut TestAppContext,
+        ) -> Vec<PathBuf> {
             let repository = project
                 .read_with(cx, |project, cx| project.active_repository(cx))
                 .expect("project has an active repository");
@@ -2316,7 +2324,10 @@ mod tests {
             assert_eq!(removal.outcome, RemovalOutcome::Removed);
             assert_eq!(removal.path, cwd);
             assert!(!listed_worktrees(&project, cx).await.contains(&cwd));
-            assert_eq!(store.read_with(cx, |store, _| store.sessions_metadata().count()), 0);
+            assert_eq!(
+                store.read_with(cx, |store, _| store.sessions_metadata().count()),
+                0
+            );
         }
 
         #[gpui::test]
@@ -2369,7 +2380,10 @@ mod tests {
                 Some(RemovalOutcome::KeptUncommittedChanges)
             );
             assert!(listed_worktrees(&project, cx).await.contains(&cwd));
-            assert_eq!(store.read_with(cx, |store, _| store.sessions_metadata().count()), 0);
+            assert_eq!(
+                store.read_with(cx, |store, _| store.sessions_metadata().count()),
+                0
+            );
         }
 
         #[gpui::test]
@@ -2516,9 +2530,7 @@ mod tests {
         }
 
         #[gpui::test]
-        async fn new_chat_in_worktree_without_git_repo_creates_no_session(
-            cx: &mut TestAppContext,
-        ) {
+        async fn new_chat_in_worktree_without_git_repo_creates_no_session(cx: &mut TestAppContext) {
             let (_fs, store, project, _directory) =
                 project_with(json!({ "project": { "a.rs": "" } }), cx).await;
 
@@ -2529,7 +2541,10 @@ mod tests {
                 .await;
 
             assert!(result.is_err());
-            assert_eq!(store.read_with(cx, |store, _| store.sessions_metadata().count()), 0);
+            assert_eq!(
+                store.read_with(cx, |store, _| store.sessions_metadata().count()),
+                0
+            );
         }
     }
 }
