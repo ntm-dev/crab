@@ -140,6 +140,11 @@ async fn ignored_entries(fs: &dyn Fs, worktree_path: &Path) -> Result<Vec<String
 /// Opens the worktree's repository with the system git: unlike the repositories the
 /// project opens, `Fs::open_repo` has no bundled git outside a macOS release build.
 async fn has_uncommitted_changes(fs: &dyn Fs, worktree_path: &Path) -> Result<bool> {
+    Ok(changed_file_count(fs, worktree_path).await? > 0)
+}
+
+/// Number of files with uncommitted changes (including untracked) in the worktree.
+pub(crate) async fn changed_file_count(fs: &dyn Fs, worktree_path: &Path) -> Result<usize> {
     let system_git = which::which("git").context("git was not found on PATH")?;
     // An empty prefix list matches nothing; "." selects the whole worktree.
     let whole_worktree = RepoPath::from_rel_path(&RelPath::new(".".as_ref(), PathStyle::local())?);
@@ -147,7 +152,7 @@ async fn has_uncommitted_changes(fs: &dyn Fs, worktree_path: &Path) -> Result<bo
         .open_repo(&worktree_path.join(".git"), Some(&system_git))?
         .status(&[whole_worktree])
         .await?;
-    Ok(!status.entries.is_empty())
+    Ok(status.entries.len())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -567,6 +572,14 @@ mod tests {
 
         assert!(!clean);
         assert!(dirty);
+
+        std::fs::write(worktree_path.join("more.txt"), "more").expect("file is written");
+        assert_eq!(
+            changed_file_count(&fs, &worktree_path)
+                .await
+                .expect("status succeeds"),
+            2
+        );
     }
 
     #[gpui::test]

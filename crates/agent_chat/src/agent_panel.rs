@@ -5,13 +5,14 @@ use crate::{
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, SessionSummary},
     session_worktree::{
-        RemovalOutcome, create_session_worktree, remove_orphaned_session_worktrees,
-        remove_session_worktree,
+        RemovalOutcome, changed_file_count, create_session_worktree,
+        remove_orphaned_session_worktrees, remove_session_worktree,
     },
 };
 use anyhow::{Result, anyhow};
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
+use fs::Fs;
 use gpui::{
     Action, Animation, AnimationExt as _, AnyElement, App, AsyncWindowContext, Bounds, ClickEvent,
     ClipboardItem, Context, CursorStyle, DismissEvent, EdgeFade, Element, ElementId, Entity,
@@ -511,10 +512,57 @@ pub struct AgentPanel {
     hovered_row: Option<SharedString>,
     list_scroll: ScrollHandle,
     showing_saved: bool,
+    /// Changed-file count per chat worktree; `None` when git could not report it.
+    changed_files: HashMap<PathBuf, Option<usize>>,
+    /// Chats that were running at the last store update; a chat that stops has probably changed files.
+    was_working: HashSet<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AgentPanel {
+    /// Counts changed files for chat worktrees not counted yet, and again for chats that just
+    /// stopped. Not on every store update: each count runs `git status`.
+    fn refresh_changed_files(&mut self, cx: &mut Context<Self>) {
+        let summaries = self
+            .store
+            .read(cx)
+            .sessions_in(&chat_roots(&self.project, cx), cx);
+        let working: HashSet<String> = summaries
+            .iter()
+            .filter(|summary| summary.working)
+            .map(|summary| summary.id.clone())
+            .collect();
+        let stale: Vec<PathBuf> = summaries
+            .iter()
+            .filter_map(|summary| {
+                let worktree = summary.worktree.clone()?;
+                let just_stopped =
+                    self.was_working.contains(&summary.id) && !working.contains(&summary.id);
+                (just_stopped || !self.changed_files.contains_key(&worktree)).then_some(worktree)
+            })
+            .collect();
+        self.was_working = working;
+        if stale.is_empty() {
+            return;
+        }
+        // Mark as known so the next store update does not start the same count again.
+        for path in &stale {
+            self.changed_files.entry(path.clone()).or_insert(None);
+        }
+        let fs = <dyn Fs>::global(cx);
+        cx.spawn(async move |this, cx| {
+            for path in stale {
+                let count = changed_file_count(fs.as_ref(), &path).await.log_err();
+                this.update(cx, |this, cx| {
+                    this.changed_files.insert(path, count);
+                    cx.notify();
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     pub async fn load(
         workspace: WeakEntity<Workspace>,
         mut cx: AsyncWindowContext,
@@ -534,9 +582,12 @@ impl AgentPanel {
                     });
                     editor
                 });
-                Self {
+                let mut panel = Self {
                     _subscriptions: vec![
-                        cx.observe(&store, |_, _, cx| cx.notify()),
+                        cx.observe(&store, |this: &mut Self, _, cx| {
+                            this.refresh_changed_files(cx);
+                            cx.notify()
+                        }),
                         cx.observe(&project, |_, _, cx| cx.notify()),
                         cx.subscribe(&search, |_, _, event: &EditorEvent, cx| {
                             if matches!(event, EditorEvent::BufferEdited) {
@@ -559,7 +610,11 @@ impl AgentPanel {
                     hovered_row: None,
                     list_scroll: ScrollHandle::new(),
                     showing_saved: false,
-                }
+                    changed_files: HashMap::default(),
+                    was_working: HashSet::default(),
+                };
+                panel.refresh_changed_files(cx);
+                panel
             })
         })
     }
@@ -1154,6 +1209,11 @@ impl AgentPanel {
         let status_color = status.color(cx);
         let time_ago: SharedString = format_time_ago(session.updated_at, now).into();
         let branch = session.branch.clone().map(SharedString::from);
+        let changed_files = session
+            .worktree
+            .as_ref()
+            .and_then(|worktree| self.changed_files.get(worktree).copied().flatten())
+            .filter(|count| *count > 0);
         let row_height = row_height(compact, branch.is_some());
         let renaming = self.renaming.as_ref().filter(
             |field| matches!(&field.target, Renaming::Chat(renaming_id) if *renaming_id == id),
@@ -1330,7 +1390,17 @@ impl AgentPanel {
                                 .text_color(subline)
                                 .child(branch),
                         ))
-                        .child(div().flex_1().min_w_0()),
+                        .child(div().flex_1().min_w_0())
+                        .when_some(changed_files, |this, count| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_size(ui(11.))
+                                    .text_color(subline)
+                                    .child(t!("{count} changed", count = count).to_string()),
+                            )
+                        }),
                 )
             });
         if nested {
@@ -2246,6 +2316,7 @@ mod tests {
             unseen: false,
             project_root: PathBuf::from(project),
             branch: None,
+            worktree: None,
             native_session_id: None,
         }
     }

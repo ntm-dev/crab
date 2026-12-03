@@ -2129,6 +2129,8 @@ pub struct SessionSummary {
     pub unseen: bool,
     pub project_root: PathBuf,
     pub branch: Option<String>,
+    /// The chat's own worktree, when it runs outside its project root.
+    pub worktree: Option<PathBuf>,
     pub native_session_id: Option<String>,
 }
 
@@ -3191,6 +3193,8 @@ impl AgentStore {
                     unseen: metadata.unseen,
                     project_root: metadata.project_root().to_path_buf(),
                     branch: metadata.branch.clone(),
+                    worktree: (metadata.cwd != metadata.project_root())
+                        .then(|| metadata.cwd.clone()),
                     native_session_id: metadata.native_session_id.clone(),
                 }
             })

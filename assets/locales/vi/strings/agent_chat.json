@@ -231,6 +231,7 @@
   "{agent} updated": "Đã cập nhật {agent}",
   "{agent} updated to {version}": "Đã cập nhật {agent} lên {version}",
   "{count} agents are still working.": "Có {count} tác tử vẫn đang làm việc.",
+  "{count} changed": "{count} thay đổi",
   "{count} earlier": "{count} mục trước đó",
   "{count} later": "{count} mục sau đó",
   "{count} prompts": "{count} lời nhắc",
