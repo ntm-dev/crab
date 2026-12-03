@@ -1,10 +1,13 @@
 use crate::{
-    AgentChatSettings, AgentKind, ContinueSavedChat, NewChatInWorktree, NewClaudeChat,
-    NewCodexChat, NewOpencodeChat, ToggleFocus,
+    AgentChatSettings, AgentKind, CleanUpWorktrees, ContinueSavedChat, NewChatInWorktree,
+    NewClaudeChat, NewCodexChat, NewOpencodeChat, ToggleFocus,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash},
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, SessionSummary},
-    session_worktree::{RemovalOutcome, create_session_worktree, remove_session_worktree},
+    session_worktree::{
+        RemovalOutcome, create_session_worktree, remove_orphaned_session_worktrees,
+        remove_session_worktree,
+    },
 };
 use anyhow::{Result, anyhow};
 use collections::HashSet;
@@ -83,6 +86,11 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &NewChatInWorktree, window, cx| {
                 if agent_chat_enabled(cx) {
                     new_chat_in_worktree(workspace, window, cx);
+                }
+            })
+            .register_action(|workspace, _: &CleanUpWorktrees, window, cx| {
+                if agent_chat_enabled(cx) {
+                    clean_up_worktrees_action(workspace, window, cx);
                 }
             })
             .register_action(|workspace, _: &ContinueSavedChat, window, cx| {
@@ -176,6 +184,85 @@ fn new_chat_in_worktree(
             }
         }
         anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CleanUpSummary {
+    pub removed: usize,
+    pub kept: usize,
+}
+
+/// Removes worktrees Crab created that no chat uses any more. Runs only on request: at startup the
+/// chat store may not be loaded yet, and every worktree would then look unused.
+pub(crate) fn clean_up_worktrees(
+    project: Entity<Project>,
+    store: Entity<AgentStore>,
+    cx: &mut App,
+) -> Task<Result<CleanUpSummary>> {
+    let repositories: Vec<_> = project
+        .read(cx)
+        .repositories(cx)
+        .values()
+        .cloned()
+        .collect();
+    cx.spawn(async move |cx| {
+        let mut summary = CleanUpSummary::default();
+        for repository in repositories {
+            let store = store.clone();
+            let results = remove_orphaned_session_worktrees(
+                repository,
+                move |cx, path| {
+                    store.read_with(cx, |store, _| {
+                        store
+                            .sessions_metadata()
+                            .any(|metadata| metadata.cwd == path)
+                    })
+                },
+                cx,
+            )
+            .await?;
+            for (_, outcome) in results {
+                if outcome == RemovalOutcome::Removed {
+                    summary.removed += 1;
+                } else {
+                    summary.kept += 1;
+                }
+            }
+        }
+        Ok(summary)
+    })
+}
+
+fn clean_up_worktrees_action(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let store = store_for(workspace, cx);
+    let cleaning = clean_up_worktrees(project, store, cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        let message = match cleaning.await {
+            Ok(CleanUpSummary { removed, kept }) => t!(
+                "Removed {removed} unused worktrees, kept {kept} with changes or other uses.",
+                removed = removed,
+                kept = kept
+            )
+            .to_string(),
+            Err(error) => t!(
+                "Couldn't clean up worktrees: {error}",
+                error = format!("{error:#}")
+            )
+            .to_string(),
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_toast(
+                Toast::new(NotificationId::unique::<AgentPanel>(), message).autohide(),
+                cx,
+            )
+        })
     })
     .detach_and_log_err(cx);
 }
@@ -2384,6 +2471,37 @@ mod tests {
                 store.read_with(cx, |store, _| store.sessions_metadata().count()),
                 0
             );
+        }
+
+        #[gpui::test]
+        async fn clean_up_removes_worktree_of_deleted_chat_but_not_of_live_chat(
+            cx: &mut TestAppContext,
+        ) {
+            let (_fs, store, project, _directory) =
+                project_with(json!({ "project": { ".git": {}, "a.rs": "" } }), cx).await;
+            let live = open_worktree_chat(&project, &store, cx).await;
+            let live_cwd = session_cwd(&live, cx);
+            let orphaned = open_worktree_chat(&project, &store, cx).await;
+            let orphan_cwd = session_cwd(&orphaned, cx);
+            let orphan_id = session_id(&orphaned, cx);
+            // A crash between deleting the chat and removing its worktree leaves this state.
+            store.update(cx, |store, cx| store.delete_session(&orphan_id, cx));
+
+            let summary = cx
+                .update(|cx| clean_up_worktrees(project.clone(), store.clone(), cx))
+                .await
+                .expect("cleanup does not error");
+
+            assert_eq!(
+                summary,
+                CleanUpSummary {
+                    removed: 1,
+                    kept: 0
+                }
+            );
+            let listed = listed_worktrees(&project, cx).await;
+            assert!(listed.contains(&live_cwd));
+            assert!(!listed.contains(&orphan_cwd));
         }
 
         #[gpui::test]

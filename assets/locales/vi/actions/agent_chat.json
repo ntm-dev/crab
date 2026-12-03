@@ -3,6 +3,10 @@
     "name": "Chấp nhận lệnh",
     "description": "Chọn lệnh đang được tô sáng trong menu lệnh gạch chéo."
   },
+  "agent_chat::CleanUpWorktrees": {
+    "name": "Dọn worktree không dùng",
+    "description": "Xóa các worktree git do Crab tạo mà không còn cuộc trò chuyện nào dùng và không có thay đổi."
+  },
   "agent_chat::ContinueSavedChat": {
     "name": "Tiếp tục cuộc trò chuyện đã lưu",
     "description": "Tiếp tục cuộc trò chuyện đã bắt đầu trong Claude Code, Codex hoặc OpenCode."

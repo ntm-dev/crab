@@ -197,6 +197,38 @@ pub(crate) async fn remove_session_worktree(
     Ok(RemovalOutcome::Removed)
 }
 
+/// An orphan is a worktree Crab created (registry record) that no chat uses any more, for example
+/// after a crash between deleting a chat and removing its worktree. Each candidate goes through
+/// the same safety checks as a normal removal, so work in progress is never deleted.
+pub(crate) async fn remove_orphaned_session_worktrees(
+    repository: Entity<Repository>,
+    is_in_use: impl Fn(&mut AsyncApp, &Path) -> bool,
+    cx: &mut AsyncApp,
+) -> Result<Vec<(PathBuf, RemovalOutcome)>> {
+    let worktrees = repository
+        .update(cx, |repository, _| repository.worktrees())
+        .await
+        .context("listing worktrees was canceled")??;
+    let mut results = Vec::new();
+    for worktree in worktrees {
+        let path = worktree.path;
+        let created_by_crab =
+            cx.update(|cx| created_worktrees::recorded_created_at(&path, None, cx).is_some());
+        if !created_by_crab || is_in_use(cx, &path) {
+            continue;
+        }
+        let outcome = remove_session_worktree(
+            repository.clone(),
+            path.clone(),
+            |cx| is_in_use(cx, &path),
+            cx,
+        )
+        .await?;
+        results.push((path, outcome));
+    }
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +361,40 @@ mod tests {
                 .await
                 .contains(&worktree.path)
         );
+    }
+
+    #[gpui::test]
+    async fn sweep_removes_only_unused_worktrees_created_by_crab(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _project, repository) = repository_in_fake_project(cx).await;
+        let orphan = create_session_worktree(repository.clone(), &mut cx.to_async())
+            .await
+            .expect("orphan is created");
+        let used = create_session_worktree(repository.clone(), &mut cx.to_async())
+            .await
+            .expect("used is created");
+        let dirty = create_session_worktree(repository.clone(), &mut cx.to_async())
+            .await
+            .expect("dirty is created");
+        fs.insert_file(dirty.path.join("notes.txt"), b"agent work".to_vec())
+            .await;
+        let used_path = used.path.clone();
+
+        let results = remove_orphaned_session_worktrees(
+            repository.clone(),
+            move |_, path| path == used_path,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("sweep does not error");
+
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results.contains(&(orphan.path.clone(), RemovalOutcome::Removed)));
+        assert!(results.contains(&(dirty.path.clone(), RemovalOutcome::KeptUncommittedChanges)));
+        let remaining = worktree_paths(&repository, cx).await;
+        assert!(!remaining.contains(&orphan.path));
+        assert!(remaining.contains(&used.path));
+        assert!(remaining.contains(&dirty.path));
     }
 
     #[gpui::test]

@@ -45,6 +45,8 @@ actions!(
         NewOpencodeChat,
         /// Starts a new chat in its own git worktree, using the first enabled agent.
         NewChatInWorktree,
+        /// Removes git worktrees Crab created that no chat uses and that hold no changes.
+        CleanUpWorktrees,
         /// Continues a chat started in Claude Code, Codex or OpenCode.
         ContinueSavedChat,
         /// Sends the message in the chat box.
