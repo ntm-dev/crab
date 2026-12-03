@@ -13,6 +13,7 @@ mod saved_chats;
 mod session;
 mod session_worktree;
 mod slash_commands;
+mod thread_bundle;
 mod trace_line;
 mod turn_history;
 mod usage_rings;
@@ -62,6 +63,14 @@ actions!(
         ResolveLineNotes,
         /// Runs the workflow written in the open TOML file: one chat per task, in dependency order.
         RunWorkflow,
+        /// Carries on with the last workflow that was left unfinished.
+        ResumeWorkflow,
+        /// Shows how each task of the latest workflow is doing.
+        ShowWorkflowStatus,
+        /// Saves the active chat, its notes and its changes as a file another machine can open.
+        ExportChatBundle,
+        /// Opens a saved thread file as a new chat in its own worktree.
+        ImportChatBundle,
         /// Continues a chat started in Claude Code, Codex or OpenCode.
         ContinueSavedChat,
         /// Sends the message in the chat box.

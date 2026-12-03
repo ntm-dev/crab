@@ -155,6 +155,21 @@ pub struct TaskState {
     /// Why the last attempt failed.
     #[serde(default)]
     pub error: Option<String>,
+    /// The chat running the latest attempt, by the caller's id.
+    #[serde(default)]
+    pub chat: Option<String>,
+    /// What a finished task left behind.
+    #[serde(default)]
+    pub result: Option<TaskResult>,
+}
+
+/// What a finished task left behind for the tasks after it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskResult {
+    /// The code as the task left it, as a commit the caller can start from.
+    pub commit: String,
+    /// What the agent said at the end.
+    pub summary: String,
 }
 
 /// A workflow being carried out.
@@ -182,6 +197,8 @@ impl Run {
                         status,
                         attempts: 0,
                         error: None,
+                        chat: None,
+                        result: None,
                     },
                 )
             })
@@ -222,6 +239,64 @@ impl Run {
         state.status = Status::Running;
         state.attempts += 1;
         Ok(())
+    }
+
+    /// Remembers which chat runs the task's current attempt.
+    pub fn set_chat(&mut self, id: &str, chat: impl Into<String>) -> Result<()> {
+        self.spec(id)?;
+        self.states.get_mut(id).context("unknown task")?.chat = Some(chat.into());
+        Ok(())
+    }
+
+    /// Stores what a running task left behind; call before `finish`.
+    pub fn set_result(&mut self, id: &str, result: TaskResult) -> Result<()> {
+        self.expect_running(id)?;
+        self.states.get_mut(id).context("unknown task")?.result = Some(result);
+        Ok(())
+    }
+
+    /// The results of the tasks `id` waits for, in the order it lists them. Tasks without a
+    /// result (they left nothing, or are not done) are skipped.
+    pub fn dependency_results(&self, id: &str) -> Vec<(&str, &TaskResult)> {
+        let Ok(spec) = self.spec(id) else {
+            return Vec::new();
+        };
+        spec.depends_on
+            .iter()
+            .filter_map(|dependency| {
+                let result = self.states.get(dependency)?.result.as_ref()?;
+                Some((dependency.as_str(), result))
+            })
+            .collect()
+    }
+
+    /// The most recent run saved in `directory`, if any; damaged files are skipped.
+    pub fn latest(directory: &Path) -> Option<(std::path::PathBuf, Run)> {
+        Self::saved_runs(directory).into_iter().next()
+    }
+
+    /// The most recent run in `directory` that is not finished, if any.
+    pub fn latest_unfinished(directory: &Path) -> Option<(std::path::PathBuf, Run)> {
+        Self::saved_runs(directory)
+            .into_iter()
+            .find(|(_, run)| !run.is_finished())
+    }
+
+    /// Every readable run in `directory`, newest first.
+    fn saved_runs(directory: &Path) -> Vec<(std::path::PathBuf, Run)> {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files
+            .into_iter()
+            .filter_map(|(_, path)| Some((path.clone(), Run::load(&path).ok()?)))
+            .collect()
     }
 
     /// Marks a running task as done and frees the tasks that were only waiting for it.
@@ -492,6 +567,56 @@ depends_on = ["api", "ui"]
         assert!(run.start("ghost").is_err());
         run.start("api").unwrap();
         assert!(run.start("api").is_err());
+    }
+
+    #[test]
+    fn a_finished_task_hands_its_result_to_the_tasks_after_it() {
+        let mut run = run();
+        assert!(run.set_result("api", TaskResult { commit: "c".into(), summary: "s".into() }).is_err());
+        run.start("api").unwrap();
+        run.set_chat("api", "chat-1").unwrap();
+        run.set_result(
+            "api",
+            TaskResult {
+                commit: "abc".into(),
+                summary: "endpoint written".into(),
+            },
+        )
+        .unwrap();
+        run.finish("api").unwrap();
+        assert_eq!(run.states["api"].chat.as_deref(), Some("chat-1"));
+        let results = run.dependency_results("ui");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "api");
+        assert_eq!(results[0].1.commit, "abc");
+        // `docs` waits for `ui` too, which has left nothing yet.
+        assert_eq!(run.dependency_results("docs").len(), 1);
+        assert!(run.dependency_results("api").is_empty());
+    }
+
+    #[test]
+    fn the_latest_run_that_was_not_finished_is_found() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(Run::latest_unfinished(directory.path()).is_none());
+
+        let mut finished = Run::new(
+            Workflow::parse("name = \"done\"\n[[task]]\nid = \"a\"\nprompt = \"p\"\n").unwrap(),
+        )
+        .unwrap();
+        finished.start("a").unwrap();
+        finished.finish("a").unwrap();
+        finished.save(&directory.path().join("finished.json")).unwrap();
+        assert!(Run::latest_unfinished(directory.path()).is_none());
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut interrupted = run();
+        interrupted.start("api").unwrap();
+        interrupted.save(&directory.path().join("interrupted.json")).unwrap();
+        let (path, found) = Run::latest_unfinished(directory.path()).unwrap();
+        assert!(path.ends_with("interrupted.json"));
+        assert_eq!(found, interrupted);
+        std::fs::write(directory.path().join("junk.json"), "{").unwrap();
+        assert!(Run::latest_unfinished(directory.path()).is_some());
     }
 
     #[test]

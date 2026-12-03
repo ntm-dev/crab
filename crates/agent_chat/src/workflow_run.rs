@@ -3,22 +3,29 @@
 
 use crate::{
     AgentChatSettings, AgentKind,
-    agent_panel::{create_session_in_worktree_from, store_for},
+    agent_panel::{create_session_in_worktree_from, open_chat, store_for},
     session::{AgentSession, AgentStore, SessionEvent},
     turn_history,
 };
 use collections::HashMap;
 use editor::Editor;
 use gpui::{
-    App, AppContext as _, Context, Entity, Global, Subscription, WeakEntity, Window,
+    App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    Global, InteractiveElement as _, IntoElement, ParentElement, Render, StatefulInteractiveElement as _,
+    Styled, Subscription, TaskExt as _, WeakEntity, Window, div, px,
 };
 use i18n::t;
-use orchestrator::{Run, Status, TaskSpec, Workflow};
+use orchestrator::{Run, Status, TaskResult, TaskSpec, Workflow};
 use project::Project;
 use settings::Settings as _;
 use std::path::PathBuf;
+use theme::ActiveTheme as _;
+use ui::prelude::*;
 use util::ResultExt as _;
-use workspace::{Toast, Workspace, notifications::NotificationId};
+use workspace::{ModalView, Toast, Workspace, notifications::NotificationId};
+
+/// How much of an agent's last message is handed on to the tasks after it.
+const SUMMARY_LIMIT: usize = 4000;
 
 struct WorkflowToast;
 
@@ -34,8 +41,6 @@ struct Driver {
     project: Entity<Project>,
     store: Entity<AgentStore>,
     workspace: WeakEntity<Workspace>,
-    /// The commit each finished task ended on, which the tasks after it start from.
-    results: HashMap<String, String>,
     /// The chat of each running task's current attempt. A chat of an earlier attempt that
     /// finishes late must not count for the new one.
     active: HashMap<String, gpui::EntityId>,
@@ -49,6 +54,10 @@ fn show(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>)
     );
 }
 
+fn runs_directory() -> PathBuf {
+    crate::note_blocks::notes_directory().join("workflow_runs")
+}
+
 fn agent_for(task: &TaskSpec, cx: &App) -> Option<AgentKind> {
     match task.agent.as_deref().map(str::to_ascii_lowercase).as_deref() {
         Some("claude") => Some(AgentKind::Claude),
@@ -56,6 +65,34 @@ fn agent_for(task: &TaskSpec, cx: &App) -> Option<AgentKind> {
         Some("opencode") => Some(AgentKind::Opencode),
         Some(_) => None,
         None => AgentChatSettings::get_global(cx).agents().first().copied(),
+    }
+}
+
+/// What to tell the agent for a task: its prompt, after what the tasks it builds on reported.
+fn task_prompt(run: &Run, id: &str) -> String {
+    let Some(task) = run.workflow.tasks.iter().find(|task| task.id == id) else {
+        return String::new();
+    };
+    let results = run.dependency_results(id);
+    if results.is_empty() {
+        return task.prompt.clone();
+    }
+    let mut prompt = String::from(
+        "You are one task of a larger workflow. The tasks you build on are finished and their \
+         code is already in your working directory. What each of them reported:\n\n",
+    );
+    for (dependency, result) in results {
+        prompt.push_str(&format!("## Task `{dependency}`\n{}\n\n", result.summary.trim()));
+    }
+    prompt.push_str("---\n\nYour task:\n");
+    prompt.push_str(&task.prompt);
+    prompt
+}
+
+fn truncated(text: &str) -> String {
+    match text.char_indices().nth(SUMMARY_LIMIT) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
     }
 }
 
@@ -95,10 +132,12 @@ pub(crate) fn run_workflow(
             return;
         }
     };
-    let unknown = run.workflow.tasks.iter().find(|task| {
-        agent_for(task, cx).is_none()
-    });
-    if let Some(task) = unknown {
+    if let Some(task) = run
+        .workflow
+        .tasks
+        .iter()
+        .find(|task| agent_for(task, cx).is_none())
+    {
         show(
             workspace,
             t!(
@@ -110,28 +149,9 @@ pub(crate) fn run_workflow(
         );
         return;
     }
-    let project = workspace.project().clone();
-    let store = store_for(workspace, cx);
-    let run_path = crate::note_blocks::notes_directory()
-        .join("workflow_runs")
-        .join(format!("{}.json", uuid::Uuid::new_v4()));
+    let run_path = runs_directory().join(format!("{}.json", uuid::Uuid::new_v4()));
     let total = run.workflow.tasks.len();
     let name = run.workflow.name.clone();
-    let weak = cx.entity().downgrade();
-    let driver = cx.new(|_| Driver {
-        run,
-        run_path,
-        project,
-        store,
-        workspace: weak,
-        results: HashMap::default(),
-        active: HashMap::default(),
-        _subscriptions: Vec::new(),
-    });
-    if !cx.has_global::<Drivers>() {
-        cx.set_global(Drivers::default());
-    }
-    cx.global_mut::<Drivers>().0.push(driver.clone());
     show(
         workspace,
         t!(
@@ -142,6 +162,73 @@ pub(crate) fn run_workflow(
         .to_string(),
         cx,
     );
+    start_driver(workspace, run, run_path, cx);
+}
+
+/// Carries on with the last workflow that was left unfinished, for instance when Crab was closed.
+/// Tasks that were running have lost their agent and start again.
+pub(crate) fn resume_workflow(
+    workspace: &mut Workspace,
+    _window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some((run_path, mut run)) = Run::latest_unfinished(&runs_directory()) else {
+        show(
+            workspace,
+            t!("There is no unfinished workflow to resume.").to_string(),
+            cx,
+        );
+        return;
+    };
+    let already_running = cx.has_global::<Drivers>()
+        && cx
+            .global::<Drivers>()
+            .0
+            .iter()
+            .any(|driver| driver.read(cx).run_path == run_path);
+    if already_running {
+        show(
+            workspace,
+            t!("That workflow is already running.").to_string(),
+            cx,
+        );
+        return;
+    }
+    run.recover_after_restart();
+    show(
+        workspace,
+        t!(
+            "Resuming workflow '{name}'",
+            name = run.workflow.name.clone()
+        )
+        .to_string(),
+        cx,
+    );
+    start_driver(workspace, run, run_path, cx);
+}
+
+fn start_driver(
+    workspace: &mut Workspace,
+    run: Run,
+    run_path: PathBuf,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let store = store_for(workspace, cx);
+    let weak = cx.entity().downgrade();
+    let driver = cx.new(|_| Driver {
+        run,
+        run_path,
+        project,
+        store,
+        workspace: weak,
+        active: HashMap::default(),
+        _subscriptions: Vec::new(),
+    });
+    if !cx.has_global::<Drivers>() {
+        cx.set_global(Drivers::default());
+    }
+    cx.global_mut::<Drivers>().0.push(driver.clone());
     driver.update(cx, |driver, cx| driver.advance(cx));
 }
 
@@ -152,8 +239,9 @@ impl Driver {
             .log_err();
     }
 
-    fn save(&self) {
+    fn save(&self, cx: &mut Context<Self>) {
         self.run.save(&self.run_path).log_err();
+        cx.notify();
     }
 
     /// Starts every task that may start, and says so when nothing more can happen.
@@ -164,7 +252,7 @@ impl Driver {
                 self.launch(task, cx);
             }
         }
-        self.save();
+        self.save(cx);
         if self.run.is_finished() {
             let (done, total) = self.run.progress();
             let failed = self
@@ -194,11 +282,13 @@ impl Driver {
             self.fail(&task.id, "the agent is not available".into(), cx);
             return;
         };
-        let commits: Vec<String> = task
-            .depends_on
-            .iter()
-            .filter_map(|dependency| self.results.get(dependency).cloned())
+        let commits: Vec<String> = self
+            .run
+            .dependency_results(&task.id)
+            .into_iter()
+            .map(|(_, result)| result.commit.clone())
             .collect();
+        let prompt = task_prompt(&self.run, &task.id);
         let creating = create_session_in_worktree_from(
             self.project.clone(),
             self.store.clone(),
@@ -209,7 +299,7 @@ impl Driver {
         cx.spawn(async move |this, cx| {
             let created = creating.await;
             this.update(cx, |this, cx| match created {
-                Ok(session) => this.watch(task, session, cx),
+                Ok(session) => this.watch(task, prompt, session, cx),
                 Err(error) => this.fail(&task.id, format!("{error:#}"), cx),
             })
             .log_err();
@@ -218,24 +308,34 @@ impl Driver {
     }
 
     /// Sends the task's prompt and follows the chat until its turn ends.
-    fn watch(&mut self, task: TaskSpec, session: Entity<AgentSession>, cx: &mut Context<Self>) {
+    fn watch(
+        &mut self,
+        task: TaskSpec,
+        prompt: String,
+        session: Entity<AgentSession>,
+        cx: &mut Context<Self>,
+    ) {
         let id = task.id.clone();
         let watched = session.clone();
         self.active.insert(id.clone(), session.entity_id());
+        let chat_id = session.read(cx).metadata().id.clone();
+        self.run.set_chat(&id, chat_id).log_err();
+        self.save(cx);
         let subscription = cx.subscribe(&session, move |this, _, event: &SessionEvent, cx| {
             if this.active.get(&id) != Some(&watched.entity_id()) {
                 return;
             }
-            if let SessionEvent::Finished { errored } = event {
-                if *errored {
-                    this.fail(&id, "the agent stopped with an error".into(), cx);
-                } else {
-                    this.complete(&id, &watched, cx);
+            match event {
+                SessionEvent::Finished { errored: true } => {
+                    this.fail(&id, "the agent stopped with an error".into(), cx)
                 }
+                SessionEvent::Finished { errored: false } => this.complete(&id, &watched, cx),
+                SessionEvent::Stopped => this.fail(&id, "stopped by the user".into(), cx),
+                _ => {}
             }
         });
         self._subscriptions.push(subscription);
-        session.update(cx, |session, cx| session.send_message(task.prompt.clone(), cx));
+        session.update(cx, |session, cx| session.send_message(prompt, cx));
     }
 
     /// Saves what the task's worktree holds, so the tasks after it can start from it.
@@ -243,6 +343,12 @@ impl Driver {
         if self.run.status(id) != Some(Status::Running) {
             return;
         }
+        self.active.remove(id);
+        let summary = session
+            .read(cx)
+            .last_reply(cx)
+            .map(|reply| truncated(&reply))
+            .unwrap_or_default();
         let (worktree, session_id, base) = {
             let metadata = session.read(cx).metadata();
             (
@@ -265,7 +371,9 @@ impl Driver {
             let saved = saving.await;
             this.update(cx, |this, cx| match saved {
                 Ok(commit) => {
-                    this.results.insert(id.clone(), commit);
+                    this.run
+                        .set_result(&id, TaskResult { commit, summary })
+                        .log_err();
                     this.run.finish(&id).log_err();
                     this.report_progress(cx);
                     this.advance(cx);
@@ -278,13 +386,22 @@ impl Driver {
     }
 
     fn fail(&mut self, id: &str, error: String, cx: &mut Context<Self>) {
+        self.active.remove(id);
         if self.run.fail(id, error.clone()).is_ok() {
             let retrying = self.run.status(id) == Some(Status::Ready);
             self.toast(
                 if retrying {
-                    t!("Task '{task}' failed and will be tried again: {error}", task = id.to_string(), error = error)
+                    t!(
+                        "Task '{task}' failed and will be tried again: {error}",
+                        task = id.to_string(),
+                        error = error
+                    )
                 } else {
-                    t!("Task '{task}' failed: {error}", task = id.to_string(), error = error)
+                    t!(
+                        "Task '{task}' failed: {error}",
+                        task = id.to_string(),
+                        error = error
+                    )
                 }
                 .to_string(),
                 cx,
@@ -305,5 +422,229 @@ impl Driver {
             .to_string(),
             cx,
         );
+    }
+}
+
+/// Shows the tasks of the latest workflow with how each one is doing; a click opens its chat.
+pub(crate) fn show_workflow_status(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let live = cx
+        .has_global::<Drivers>()
+        .then(|| cx.global::<Drivers>().0.last().cloned())
+        .flatten();
+    let source = match live {
+        Some(driver) => StatusSource::Live(driver),
+        None => match Run::latest(&runs_directory()) {
+            Some((_, run)) => StatusSource::Saved(Box::new(run)),
+            None => {
+                show(
+                    workspace,
+                    t!("No workflow has been run yet.").to_string(),
+                    cx,
+                );
+                return;
+            }
+        },
+    };
+    let store = store_for(workspace, cx);
+    let weak = cx.entity().downgrade();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        StatusModal::new(source, store, weak, window, cx)
+    });
+}
+
+enum StatusSource {
+    Live(Entity<Driver>),
+    Saved(Box<Run>),
+}
+
+struct StatusModal {
+    source: StatusSource,
+    store: Entity<AgentStore>,
+    workspace: WeakEntity<Workspace>,
+    focus_handle: FocusHandle,
+    _observation: Option<Subscription>,
+}
+
+impl StatusModal {
+    fn new(
+        source: StatusSource,
+        store: Entity<AgentStore>,
+        workspace: WeakEntity<Workspace>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let observation = match &source {
+            StatusSource::Live(driver) => Some(cx.observe(driver, |_, _, cx| cx.notify())),
+            StatusSource::Saved(_) => None,
+        };
+        Self {
+            source,
+            store,
+            workspace,
+            focus_handle: cx.focus_handle(),
+            _observation: observation,
+        }
+    }
+
+    fn run<'a>(&'a self, cx: &'a App) -> &'a Run {
+        match &self.source {
+            StatusSource::Live(driver) => &driver.read(cx).run,
+            StatusSource::Saved(run) => run,
+        }
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+}
+
+impl EventEmitter<DismissEvent> for StatusModal {}
+
+impl Focusable for StatusModal {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ModalView for StatusModal {}
+
+fn status_label(status: Status) -> String {
+    match status {
+        Status::Blocked => t!("waiting for other tasks"),
+        Status::Ready => t!("ready to start"),
+        Status::Running => t!("running"),
+        Status::Done => t!("done"),
+        Status::Failed => t!("failed"),
+    }
+    .to_string()
+}
+
+impl Render for StatusModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let run = self.run(cx);
+        let (done, total) = run.progress();
+        let heading = t!(
+            "Workflow '{name}': {done} of {total} tasks done",
+            name = run.workflow.name.clone(),
+            done = done,
+            total = total
+        )
+        .to_string();
+        let colors = cx.theme().colors().clone();
+        let rows: Vec<_> = run
+            .workflow
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| {
+                let state = run.states.get(&task.id);
+                let status = state.map_or(Status::Blocked, |state| state.status);
+                let chat = state.and_then(|state| state.chat.clone());
+                let detail = state
+                    .and_then(|state| state.error.clone())
+                    .map(|error| format!(" — {error}"))
+                    .unwrap_or_default();
+                let row = div()
+                    .id(("workflow-task", index))
+                    .flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .text_color(colors.text)
+                    .child(div().w(px(160.)).child(task.id.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(colors.text_muted)
+                            .child(format!("{}{detail}", status_label(status))),
+                    );
+                match chat {
+                    Some(chat) => {
+                        let store = self.store.clone();
+                        let workspace = self.workspace.clone();
+                        row.cursor_pointer()
+                            .hover(|style| style.bg(colors.element_hover))
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                let opening =
+                                    store.update(cx, |store, cx| store.open_session(&chat, cx));
+                                let workspace = workspace.clone();
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let session = opening.await?;
+                                    workspace.update_in(cx, |workspace, window, cx| {
+                                        open_chat(workspace, session, window, cx)
+                                    })?;
+                                    this.update(cx, |_, cx| cx.emit(DismissEvent))?;
+                                    anyhow::Ok(())
+                                })
+                                .detach_and_log_err(cx);
+                            }))
+                            .into_any_element()
+                    }
+                    None => row.into_any_element(),
+                }
+            })
+            .collect();
+        v_flex()
+            .key_context("AgentChatWorkflowStatus")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::cancel))
+            .elevation_3(cx)
+            .w(px(560.))
+            .p_3()
+            .gap_1()
+            .child(div().pb_1().text_color(colors.text).child(heading))
+            .children(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run() -> Run {
+        Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"api\"\nprompt = \"write the api\"\n\
+                 [[task]]\nid = \"ui\"\nprompt = \"write the form\"\ndepends_on = [\"api\"]\n",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_task_is_told_what_the_tasks_before_it_reported() {
+        let mut run = run();
+        assert_eq!(task_prompt(&run, "api"), "write the api");
+        // Nothing is handed on until the earlier task is done and left a result.
+        assert_eq!(task_prompt(&run, "ui"), "write the form");
+        run.start("api").unwrap();
+        run.set_result(
+            "api",
+            TaskResult {
+                commit: "abc".into(),
+                summary: "  POST /login is in src/api.rs  ".into(),
+            },
+        )
+        .unwrap();
+        run.finish("api").unwrap();
+
+        let prompt = task_prompt(&run, "ui");
+        assert!(prompt.contains("## Task `api`\nPOST /login is in src/api.rs\n"));
+        assert!(prompt.ends_with("Your task:\nwrite the form"));
+        assert_eq!(task_prompt(&run, "ghost"), "");
+    }
+
+    #[test]
+    fn long_summaries_are_cut_without_splitting_a_character() {
+        assert_eq!(truncated("short"), "short");
+        let long = "é".repeat(SUMMARY_LIMIT + 10);
+        let cut = truncated(&long);
+        assert_eq!(cut.chars().count(), SUMMARY_LIMIT + 1);
+        assert!(cut.ends_with('…'));
     }
 }

@@ -19,6 +19,14 @@
     "name": "Đóng menu lệnh",
     "description": "Đóng menu lệnh gạch chéo."
   },
+  "agent_chat::ExportChatBundle": {
+    "name": "Xuất cuộc trò chuyện thành gói",
+    "description": "Lưu cuộc trò chuyện đang mở cùng ghi chú và các thay đổi của nó thành một tệp để mở trên máy khác."
+  },
+  "agent_chat::ImportChatBundle": {
+    "name": "Nhập cuộc trò chuyện từ gói",
+    "description": "Mở một tệp gói cuộc trò chuyện thành cuộc trò chuyện mới trong worktree riêng."
+  },
   "agent_chat::MoveChatToPanel": {
     "name": "Chuyển cuộc trò chuyện sang bảng trò chuyện",
     "description": "Chuyển cuộc trò chuyện từ tab sang bảng trò chuyện."
@@ -51,6 +59,10 @@
     "name": "Đánh dấu ghi chú đã xử lý",
     "description": "Đánh dấu các ghi chú trên dòng code tại con trỏ là đã xử lý."
   },
+  "agent_chat::ResumeWorkflow": {
+    "name": "Tiếp tục workflow dang dở",
+    "description": "Tiếp tục workflow gần nhất chưa kết thúc, ví dụ khi Crab đã bị đóng giữa chừng."
+  },
   "agent_chat::RunWorkflow": {
     "name": "Chạy workflow",
     "description": "Chạy workflow viết trong tệp TOML đang mở: mỗi tác vụ là một cuộc trò chuyện, chạy theo thứ tự phụ thuộc."
@@ -70,6 +82,10 @@
   "agent_chat::ShowLineNotes": {
     "name": "Xem ghi chú của dòng này",
     "description": "Hiện các ghi chú gắn với dòng code tại con trỏ."
+  },
+  "agent_chat::ShowWorkflowStatus": {
+    "name": "Xem trạng thái workflow",
+    "description": "Hiện từng tác vụ của workflow gần nhất đang ở trạng thái nào; nhấp một tác vụ để mở cuộc trò chuyện của nó."
   },
   "agent_chat::Stop": {
     "name": "Dừng",

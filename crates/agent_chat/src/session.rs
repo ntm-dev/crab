@@ -369,7 +369,7 @@ pub enum Entry {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum SerializedEntry {
+pub(crate) enum SerializedEntry {
     User {
         text: String,
         #[serde(default)]
@@ -797,6 +797,8 @@ pub enum SessionEvent {
     MetadataChanged,
     SettingsChanged,
     Finished { errored: bool },
+    /// The user stopped the running turn.
+    Stopped,
     NeedsInput,
 }
 
@@ -954,6 +956,19 @@ impl AgentSession {
 
     pub fn entries(&self) -> &[Entry] {
         &self.transcript.entries
+    }
+
+    /// The transcript as it is saved, for a thread bundle.
+    pub(crate) fn serialized_entries(&self, cx: &App) -> Vec<SerializedEntry> {
+        self.transcript.serialize(cx)
+    }
+
+    /// What the agent last said, as markdown source.
+    pub(crate) fn last_reply(&self, cx: &App) -> Option<String> {
+        self.transcript.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Assistant { markdown, .. } => Some(markdown.read(cx).source().to_string()),
+            _ => None,
+        })
     }
 
     pub fn subagent(&self, id: &str) -> Option<&Subagent> {
@@ -1841,6 +1856,9 @@ impl AgentSession {
                         cx.emit(SessionEvent::Finished { errored: false });
                     }
                     DoneStatus::Interrupted => {
+                        if self.user_stopped {
+                            cx.emit(SessionEvent::Stopped);
+                        }
                         if self.user_stopped && self.turn_prompts == 1 {
                             self.editable_prompt = self.turn_prompt_id.clone();
                         }
@@ -3631,6 +3649,32 @@ impl AgentStore {
         session
     }
 
+    /// A chat made from a thread bundle: the transcript is kept as it was, and the agent
+    /// continues from it as from a fork, since it has no saved chat of its own here.
+    pub(crate) fn import_session(
+        &mut self,
+        kind: AgentKind,
+        cwd: PathBuf,
+        project_root: Option<PathBuf>,
+        branch: Option<String>,
+        base_commit: Option<String>,
+        title: String,
+        mut entries: Vec<SerializedEntry>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let mut metadata = SessionMetadata::new(kind, cwd, self.new_chat_settings(kind, cx));
+        metadata.project_root = project_root.filter(|root| *root != metadata.cwd);
+        metadata.branch = branch;
+        metadata.base_commit = base_commit;
+        metadata.title = title;
+        metadata.fork_context = fork_context(&entries);
+        entries.push(SerializedEntry::Notice {
+            text: n!("Imported from a thread bundle.").to_string(),
+            is_error: false,
+        });
+        self.insert_session(metadata, SavedTranscript::EntriesOnly(entries), cx)
+    }
+
     pub fn open_session(
         &mut self,
         id: &str,
@@ -3790,6 +3834,7 @@ impl AgentStore {
                     errored: *errored,
                 });
             }
+            SessionEvent::Stopped => {}
             SessionEvent::NeedsInput => {
                 let id = session.read(cx).metadata.id.clone();
                 cx.emit(StoreEvent::SessionNeedsInput { id });
