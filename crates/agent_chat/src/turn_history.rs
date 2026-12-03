@@ -272,6 +272,70 @@ pub(crate) async fn file_before_after(
     Ok((before, after))
 }
 
+/// Who last changed a line, as far as the chat's history can tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LineOrigin {
+    /// Written during the turn that started at this time.
+    Turn { started_at: i64 },
+    /// Changed after the previous turn ended and before the turn that started at this time began:
+    /// not by the agent in a recorded turn, so most likely by the user.
+    BetweenTurns { before_turn_started_at: i64 },
+    /// Changed since the last recorded turn and not yet part of any snapshot.
+    SinceLastTurn,
+    /// Already in the worktree when the chat began.
+    BeforeChat,
+}
+
+/// Finds which turn wrote `line` (1-based) of `path`, by blaming the worktree file against the
+/// chat's chain of snapshot commits. Lines edited after the last snapshot show as `SinceLastTurn`.
+pub(crate) async fn line_origin(
+    worktree: &Path,
+    session_id: &str,
+    turns: &[TurnRecord],
+    path: &str,
+    line: u32,
+) -> Result<LineOrigin> {
+    ensure!(line >= 1, "lines are numbered from 1");
+    let range = format!("{line},{line}");
+    let output = run_git(
+        worktree,
+        None,
+        &[
+            "blame",
+            "--porcelain",
+            "-L",
+            &range,
+            "--contents",
+            path,
+            &history_ref(session_id),
+            "--",
+            path,
+        ],
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&output);
+    let sha = text
+        .split_whitespace()
+        .next()
+        .context("git blame printed nothing")?;
+    if sha.chars().all(|character| character == '0') {
+        return Ok(LineOrigin::SinceLastTurn);
+    }
+    for turn in turns {
+        if turn.commit == sha {
+            return Ok(LineOrigin::Turn {
+                started_at: turn.started_at,
+            });
+        }
+        if turn.base_commit == sha {
+            return Ok(LineOrigin::BetweenTurns {
+                before_turn_started_at: turn.started_at,
+            });
+        }
+    }
+    Ok(LineOrigin::BeforeChat)
+}
+
 /// Turns that changed `path` (relative to the worktree), oldest first: the data behind
 /// "which conversation turn wrote this file".
 pub(crate) fn turns_touching_file(
@@ -446,6 +510,68 @@ mod tests {
         };
         assert_eq!(touching("x"), [2, 3]);
         assert!(touching("other").is_empty());
+    }
+
+    #[gpui::test]
+    async fn blame_traces_each_line_to_its_turn_the_user_or_the_past(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let repository = git_repository();
+        let root = repository.path();
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .current_dir(root)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        std::fs::write(root.join("f.txt"), "a\nb\nc\nz\n").expect("write");
+        git(&["add", "f.txt"]);
+        git(&["commit", "-m", "add f"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let history = tempfile::tempdir().expect("temporary directory");
+
+        let first_base = begin_turn(root, "chat", Some(&head), 100)
+            .await
+            .expect("begin");
+        std::fs::write(root.join("f.txt"), "a\nB\nc\nz\n").expect("agent edits line 2");
+        record_turn(history.path(), "chat", root, 100, first_base)
+            .await
+            .expect("record");
+        std::fs::write(root.join("f.txt"), "a\nB\nC\nz\n").expect("user edits line 3");
+        let second_base = begin_turn(root, "chat", Some(&head), 200)
+            .await
+            .expect("begin");
+        std::fs::write(root.join("f.txt"), "a\nB\nC\nz\nd\n").expect("agent appends line 5");
+        record_turn(history.path(), "chat", root, 200, second_base)
+            .await
+            .expect("record");
+        std::fs::write(root.join("f.txt"), "A\nB\nC\nz\nd\n").expect("user edits line 1 after");
+        let turns = load_turns(history.path(), "chat").expect("load");
+
+        let mut origins = Vec::new();
+        for line in 1..=5 {
+            origins.push(
+                line_origin(root, "chat", &turns, "f.txt", line)
+                    .await
+                    .expect("blame"),
+            );
+        }
+
+        assert_eq!(
+            origins,
+            [
+                LineOrigin::SinceLastTurn,
+                LineOrigin::Turn { started_at: 100 },
+                LineOrigin::BetweenTurns {
+                    before_turn_started_at: 200
+                },
+                LineOrigin::BeforeChat,
+                LineOrigin::Turn { started_at: 200 },
+            ]
+        );
     }
 
     #[test]
