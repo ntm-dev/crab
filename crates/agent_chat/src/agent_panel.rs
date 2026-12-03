@@ -1,11 +1,12 @@
 use crate::{
-    AgentChatSettings, AgentKind, ContinueSavedChat, NewClaudeChat, NewCodexChat, NewOpencodeChat,
-    ToggleFocus,
+    AgentChatSettings, AgentKind, ContinueSavedChat, NewChatInWorktree, NewClaudeChat,
+    NewCodexChat, NewOpencodeChat, ToggleFocus,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash},
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, SessionSummary},
+    session_worktree::create_session_worktree,
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use collections::HashSet;
 use editor::{Editor, EditorEvent};
 use gpui::{
@@ -13,7 +14,7 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, DismissEvent, EdgeFade, Element, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton,
-    PromptLevel, Render, RenderOnce, ScrollHandle, SharedString, Styled, Subscription, Svg,
+    PromptLevel, Render, RenderOnce, ScrollHandle, SharedString, Styled, Subscription, Svg, Task,
     TextStyleRefinement, Transformation, WeakEntity, Window, anchored, deferred, div, percentage,
     point, px, rgb, svg,
 };
@@ -79,6 +80,11 @@ pub fn init(cx: &mut App) {
                     new_chat(workspace, AgentKind::Opencode, window, cx);
                 }
             })
+            .register_action(|workspace, _: &NewChatInWorktree, window, cx| {
+                if agent_chat_enabled(cx) {
+                    new_chat_in_worktree(workspace, window, cx);
+                }
+            })
             .register_action(|workspace, _: &ContinueSavedChat, window, cx| {
                 if agent_chat_enabled(cx) {
                     crate::saved_chats::toggle(workspace, window, cx);
@@ -118,6 +124,76 @@ fn new_chat(
     if let Some(session) = create_session(workspace, kind, cx) {
         open_chat(workspace, session, window, cx);
     }
+}
+
+fn new_chat_in_worktree(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(kind) = AgentChatSettings::get_global(cx).agents().first().copied() else {
+        return;
+    };
+    let project = workspace.project().clone();
+    let store = store_for(workspace, cx);
+    let creating = create_session_in_worktree(project, store, kind, cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        match creating.await {
+            Ok(session) => {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    open_chat(workspace, session, window, cx)
+                })?;
+            }
+            Err(error) => {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(
+                            NotificationId::unique::<AgentPanel>(),
+                            t!(
+                                "Couldn't start a chat in a new worktree: {error}",
+                                error = format!("{error:#}")
+                            )
+                            .to_string(),
+                        )
+                        .autohide(),
+                        cx,
+                    )
+                })?;
+            }
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+pub(crate) fn create_session_in_worktree(
+    project: Entity<Project>,
+    store: Entity<AgentStore>,
+    kind: AgentKind,
+    cx: &mut App,
+) -> Task<Result<Entity<AgentSession>>> {
+    if project.read(cx).is_via_remote_server() {
+        return Task::ready(Err(anyhow!(
+            t!("Agent chats only work in local projects for now.").to_string()
+        )));
+    }
+    let Some(repository) = project.read(cx).active_repository(cx) else {
+        return Task::ready(Err(anyhow!(
+            t!("This project is not a git repository.").to_string()
+        )));
+    };
+    cx.spawn(async move |cx| {
+        let worktree = create_session_worktree(repository, cx).await?;
+        Ok(store.update(cx, |store, cx| {
+            store.create_session_in(
+                kind,
+                worktree.path,
+                Some(worktree.repository_root),
+                Some(worktree.branch),
+                cx,
+            )
+        }))
+    })
 }
 
 pub(crate) fn create_session(
@@ -1972,5 +2048,73 @@ mod tests {
         assert_eq!(row_height(true, true), 29.);
         assert_eq!(row_height(false, false), 29.);
         assert_eq!(row_height(false, true), 45.);
+    }
+
+    mod worktree_chat {
+        use super::*;
+        use crate::session::tests::new_store;
+        use gpui::TestAppContext;
+        use project::{FakeFs, project_settings::ProjectSettings};
+        use serde_json::json;
+        use util::path;
+
+        async fn project_with(
+            tree: serde_json::Value,
+            cx: &mut TestAppContext,
+        ) -> (Entity<AgentStore>, Entity<Project>, tempfile::TempDir) {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let store = new_store(directory.path(), cx);
+            let fs = FakeFs::new(cx.executor());
+            cx.update(|cx| {
+                ProjectSettings::register(cx);
+                <dyn fs::Fs>::set_global(fs.clone(), cx);
+            });
+            fs.insert_tree(path!("/root"), tree).await;
+            let project = Project::test(fs, [path!("/root/project").as_ref()], cx).await;
+            cx.run_until_parked();
+            (store, project, directory)
+        }
+
+        #[gpui::test]
+        async fn new_chat_in_worktree_sets_cwd_root_and_branch(cx: &mut TestAppContext) {
+            let (store, project, _directory) =
+                project_with(json!({ "project": { ".git": {}, "a.rs": "" } }), cx).await;
+
+            let session = cx
+                .update(|cx| {
+                    create_session_in_worktree(project, store.clone(), AgentKind::Claude, cx)
+                })
+                .await
+                .expect("session is created");
+
+            session.read_with(cx, |session, _| {
+                let metadata = session.metadata();
+                assert_ne!(metadata.cwd, PathBuf::from(path!("/root/project")));
+                assert_eq!(
+                    metadata.project_root(),
+                    PathBuf::from(path!("/root/project"))
+                );
+                let branch = metadata.branch.as_deref().expect("branch is set");
+                assert!(!branch.is_empty());
+                assert!(metadata.cwd.to_string_lossy().contains(branch));
+            });
+        }
+
+        #[gpui::test]
+        async fn new_chat_in_worktree_without_git_repo_creates_no_session(
+            cx: &mut TestAppContext,
+        ) {
+            let (store, project, _directory) =
+                project_with(json!({ "project": { "a.rs": "" } }), cx).await;
+
+            let result = cx
+                .update(|cx| {
+                    create_session_in_worktree(project, store.clone(), AgentKind::Claude, cx)
+                })
+                .await;
+
+            assert!(result.is_err());
+            assert_eq!(store.read_with(cx, |store, _| store.sessions_metadata().count()), 0);
+        }
     }
 }

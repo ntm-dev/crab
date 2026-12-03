@@ -42,6 +42,8 @@ actions!(
         NewCodexChat,
         /// Starts a new OpenCode chat.
         NewOpencodeChat,
+        /// Starts a new chat in its own git worktree, using the first enabled agent.
+        NewChatInWorktree,
         /// Continues a chat started in Claude Code, Codex or OpenCode.
         ContinueSavedChat,
         /// Sends the message in the chat box.
