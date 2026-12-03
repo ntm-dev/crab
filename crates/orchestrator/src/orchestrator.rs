@@ -24,6 +24,78 @@ pub struct TaskSpec {
     /// How many times a failed attempt is tried again.
     #[serde(default)]
     pub retries: u32,
+    /// A coordinator is told how to add tasks and message other tasks while the workflow runs.
+    #[serde(default)]
+    pub coordinator: bool,
+}
+
+/// Something a running task asks of the workflow it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    /// Adds a task to the run.
+    AddTask { task: TaskSpec },
+    /// Sends a message to the chat of a task, which must be running.
+    Message { to: String, text: String },
+}
+
+/// Where the requests for the run saved at `run_path` are left for the app to pick up.
+pub fn requests_directory(run_path: &Path) -> std::path::PathBuf {
+    run_path.with_extension("requests")
+}
+
+/// Leaves `request` for the app. Returns the file the app will answer next to, by replacing
+/// its `.json` with `.result`.
+pub fn write_request(directory: &Path, request: &Request) -> Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(directory)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let name = format!(
+        "{stamp:040}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let temporary = directory.join(format!("{name}.tmp"));
+    std::fs::write(&temporary, serde_json::to_vec(request)?)?;
+    let path = directory.join(format!("{name}.json"));
+    std::fs::rename(&temporary, &path)?;
+    Ok(path)
+}
+
+/// Takes the pending requests, oldest first, removing their files. A file that cannot be read
+/// is removed too and comes back as an error, so it is not tried again and again.
+pub fn take_requests(directory: &Path) -> Vec<(std::path::PathBuf, Result<Request>)> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let request = std::fs::read(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| Ok(serde_json::from_slice::<Request>(&bytes)?));
+            std::fs::remove_file(&path).ok();
+            (path, request)
+        })
+        .collect()
+}
+
+/// Answers the request that was left at `request_path`: `Ok` or the reason it was refused.
+pub fn write_result(request_path: &Path, outcome: &std::result::Result<(), String>) {
+    let text = match outcome {
+        Ok(()) => "ok".to_string(),
+        Err(reason) => format!("error: {reason}"),
+    };
+    std::fs::write(request_path.with_extension("result"), text).ok();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +352,30 @@ impl Run {
         );
         state.status = Status::Running;
         state.attempts += 1;
+        Ok(())
+    }
+
+    /// Adds a task while the run is going. It waits for its dependencies like any other task and
+    /// starts at once when they are all done. A task that is refused leaves the run unchanged.
+    pub fn add_task(&mut self, task: TaskSpec) -> Result<()> {
+        let mut workflow = self.workflow.clone();
+        workflow.tasks.push(task.clone());
+        workflow.validate()?;
+        let ready = task
+            .depends_on
+            .iter()
+            .all(|dependency| self.status(dependency) == Some(Status::Done));
+        self.states.insert(
+            task.id.clone(),
+            TaskState {
+                status: if ready { Status::Ready } else { Status::Blocked },
+                attempts: 0,
+                error: None,
+                chat: None,
+                result: None,
+            },
+        );
+        self.workflow = workflow;
         Ok(())
     }
 
@@ -583,6 +679,86 @@ depends_on = ["api", "ui"]
         assert_eq!(
             workflow.layers(),
             vec![vec!["api", "lint"], vec!["ui"], vec!["docs"]]
+        );
+    }
+
+    fn spec(id: &str, depends_on: &[&str]) -> TaskSpec {
+        TaskSpec {
+            id: id.into(),
+            agent: None,
+            prompt: "p".into(),
+            depends_on: depends_on.iter().map(|id| id.to_string()).collect(),
+            retries: 0,
+            coordinator: false,
+        }
+    }
+
+    #[test]
+    fn a_task_added_to_a_running_workflow_waits_like_any_other() {
+        let mut run = run();
+        // `api` is not done, so the new task waits for it.
+        run.add_task(spec("review", &["api"])).unwrap();
+        assert_eq!(run.status("review"), Some(Status::Blocked));
+        // No dependencies: it may start at once.
+        run.add_task(spec("lint", &[])).unwrap();
+        assert_eq!(ready_ids(&run), ["api", "lint"]);
+        run.start("api").unwrap();
+        run.finish("api").unwrap();
+        assert_eq!(run.status("review"), Some(Status::Ready));
+        // After `api` is done, a task depending on it starts at once.
+        run.add_task(spec("late", &["api"])).unwrap();
+        assert_eq!(run.status("late"), Some(Status::Ready));
+
+        // Refused tasks leave the run as it was.
+        let before = run.clone();
+        assert!(run.add_task(spec("lint", &[])).is_err());
+        assert!(run.add_task(spec("x", &["ghost"])).is_err());
+        assert!(run.add_task(spec("y", &["y"])).is_err());
+        assert_eq!(run, before);
+    }
+
+    #[test]
+    fn requests_are_left_for_the_app_in_order_and_answered() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = requests_directory(&directory.path().join("run.json"));
+        assert!(take_requests(&requests).is_empty());
+
+        let first = write_request(
+            &requests,
+            &Request::AddTask {
+                task: spec("a", &[]),
+            },
+        )
+        .unwrap();
+        write_request(
+            &requests,
+            &Request::Message {
+                to: "a".into(),
+                text: "hello".into(),
+            },
+        )
+        .unwrap();
+        std::fs::write(requests.join("junk.json"), "{ not a request").unwrap();
+
+        let taken = take_requests(&requests);
+        assert_eq!(taken.len(), 3);
+        assert!(matches!(
+            taken[0].1.as_ref().unwrap(),
+            Request::AddTask { task } if task.id == "a"
+        ));
+        assert!(matches!(taken[1].1.as_ref(), Ok(Request::Message { to, .. }) if to == "a"));
+        assert!(taken[2].1.is_err(), "a file that is not a request comes back as an error");
+        assert!(take_requests(&requests).is_empty(), "taking removes the files");
+
+        write_result(&first, &Err("no such task".into()));
+        assert_eq!(
+            std::fs::read_to_string(first.with_extension("result")).unwrap(),
+            "error: no such task"
+        );
+        write_result(&first, &Ok(()));
+        assert_eq!(
+            std::fs::read_to_string(first.with_extension("result")).unwrap(),
+            "ok"
         );
     }
 

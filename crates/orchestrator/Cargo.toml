@@ -12,6 +12,10 @@ workspace = true
 path = "src/orchestrator.rs"
 doctest = false
 
+[[bin]]
+name = "crab-workflow"
+path = "src/bin/crab_workflow.rs"
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

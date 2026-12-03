@@ -15,10 +15,16 @@ use gpui::{
     Styled, Subscription, TaskExt as _, WeakEntity, Window, div, px,
 };
 use i18n::t;
-use orchestrator::{Run, Status, TaskResult, TaskSpec, Workflow};
+use orchestrator::{
+    Request, Run, Status, TaskResult, TaskSpec, Workflow, requests_directory, take_requests,
+    write_result,
+};
 use project::Project;
 use settings::Settings as _;
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use theme::ActiveTheme as _;
 use ui::prelude::*;
 use util::ResultExt as _;
@@ -44,6 +50,8 @@ pub(crate) struct Driver {
     /// The chat of each running task's current attempt. A chat of an earlier attempt that
     /// finishes late must not count for the new one.
     active: HashMap<String, gpui::EntityId>,
+    /// The chat of each task that has one, for messages sent to it.
+    chats: HashMap<String, Entity<AgentSession>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -69,24 +77,45 @@ fn agent_for(task: &TaskSpec, cx: &App) -> Option<AgentKind> {
 }
 
 /// What to tell the agent for a task: its prompt, after what the tasks it builds on reported.
-fn task_prompt(run: &Run, id: &str) -> String {
+fn task_prompt(run: &Run, id: &str, run_path: &Path, command: &Path) -> String {
     let Some(task) = run.workflow.tasks.iter().find(|task| task.id == id) else {
         return String::new();
     };
+    let mut prompt = String::new();
     let results = run.dependency_results(id);
-    if results.is_empty() {
-        return task.prompt.clone();
+    if !results.is_empty() {
+        prompt.push_str(
+            "You are one task of a larger workflow. The tasks you build on are finished and \
+             their code is already in your working directory. What each of them reported:\n\n",
+        );
+        for (dependency, result) in results {
+            prompt.push_str(&format!("## Task `{dependency}`\n{}\n\n", result.summary.trim()));
+        }
     }
-    let mut prompt = String::from(
-        "You are one task of a larger workflow. The tasks you build on are finished and their \
-         code is already in your working directory. What each of them reported:\n\n",
-    );
-    for (dependency, result) in results {
-        prompt.push_str(&format!("## Task `{dependency}`\n{}\n\n", result.summary.trim()));
+    if task.coordinator {
+        let (command, run_path) = (command.display(), run_path.display());
+        prompt.push_str(&format!(
+            "You coordinate this workflow. While it runs, use this command in your terminal:\n\
+             - `{command} status {run_path}` shows every task, its state and what finished tasks reported.\n\
+             - `{command} add-task {run_path} --id ID --prompt \"...\" [--depends-on a,b] [--agent claude]` \
+             adds a task; it starts by itself once what it depends on is done.\n\
+             - `{command} message {run_path} --to TASK --text \"...\"` sends a message to a running task.\n\n"
+        ));
+    }
+    if prompt.is_empty() {
+        return task.prompt.clone();
     }
     prompt.push_str("---\n\nYour task:\n");
     prompt.push_str(&task.prompt);
     prompt
+}
+
+/// The command that comes with Crab for coordinators, next to its own executable.
+fn workflow_command() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|executable| Some(executable.parent()?.join("crab-workflow")))
+        .unwrap_or_else(|| PathBuf::from("crab-workflow"))
 }
 
 fn truncated(text: &str) -> String {
@@ -285,14 +314,32 @@ fn start_driver(
         store,
         workspace: weak,
         active: HashMap::default(),
+        chats: HashMap::default(),
         _subscriptions: Vec::new(),
     });
     if !cx.has_global::<Drivers>() {
         cx.set_global(Drivers::default());
     }
     cx.global_mut::<Drivers>().0.push(driver.clone());
-    driver.update(cx, |driver, cx| driver.advance(cx));
+    driver.update(cx, |driver, cx| {
+        driver.advance(cx);
+        // Only a workflow with a coordinator is asked for things while it runs.
+        if driver.run.workflow.tasks.iter().any(|task| task.coordinator) {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(REQUEST_INTERVAL).await;
+                    if this.update(cx, |this, cx| this.answer_requests(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    });
 }
+
+/// How often the requests a coordinator left are looked at.
+const REQUEST_INTERVAL: Duration = Duration::from_secs(2);
 
 impl Driver {
     fn toast(&self, message: String, cx: &mut Context<Self>) {
@@ -339,6 +386,36 @@ impl Driver {
         }
     }
 
+    /// Does what a coordinator asked for with `crab-workflow`, and answers each request.
+    fn answer_requests(&mut self, cx: &mut Context<Self>) {
+        let mut added = false;
+        for (path, request) in take_requests(&requests_directory(&self.run_path)) {
+            let outcome: Result<(), String> = match request {
+                Err(error) => Err(format!("{error:#}")),
+                Ok(Request::AddTask { task }) => {
+                    if agent_for(&task, cx).is_none() {
+                        Err(format!("task `{}` names an agent that is not available", task.id))
+                    } else {
+                        let outcome = self.run.add_task(task).map_err(|error| format!("{error:#}"));
+                        added |= outcome.is_ok();
+                        outcome
+                    }
+                }
+                Ok(Request::Message { to, text }) => match self.chats.get(&to) {
+                    Some(chat) if self.run.status(&to) == Some(Status::Running) => {
+                        chat.update(cx, |chat, cx| chat.send_message(text, cx));
+                        Ok(())
+                    }
+                    _ => Err(format!("task `{to}` is not running")),
+                },
+            };
+            write_result(&path, &outcome);
+        }
+        if added {
+            self.advance(cx);
+        }
+    }
+
     fn launch(&mut self, task: TaskSpec, cx: &mut Context<Self>) {
         let Some(kind) = agent_for(&task, cx) else {
             self.fail(&task.id, "the agent is not available".into(), cx);
@@ -350,7 +427,7 @@ impl Driver {
             .into_iter()
             .map(|(_, result)| result.commit.clone())
             .collect();
-        let prompt = task_prompt(&self.run, &task.id);
+        let prompt = task_prompt(&self.run, &task.id, &self.run_path, &workflow_command());
         let creating = create_session_in_worktree_from(
             self.project.clone(),
             self.store.clone(),
@@ -380,6 +457,7 @@ impl Driver {
         let id = task.id.clone();
         let watched = session.clone();
         self.active.insert(id.clone(), session.entity_id());
+        self.chats.insert(id.clone(), session.clone());
         let chat_id = session.read(cx).metadata().id.clone();
         self.run.set_chat(&id, chat_id).log_err();
         self.save(cx);
@@ -694,9 +772,10 @@ mod tests {
     #[test]
     fn a_task_is_told_what_the_tasks_before_it_reported() {
         let mut run = run();
-        assert_eq!(task_prompt(&run, "api"), "write the api");
+        let prompt_of = |run: &Run, id: &str| task_prompt(run, id, Path::new("/runs/one.json"), Path::new("/bin/crab-workflow"));
+        assert_eq!(prompt_of(&run, "api"), "write the api");
         // Nothing is handed on until the earlier task is done and left a result.
-        assert_eq!(task_prompt(&run, "ui"), "write the form");
+        assert_eq!(prompt_of(&run, "ui"), "write the form");
         run.start("api").unwrap();
         run.set_result(
             "api",
@@ -708,10 +787,31 @@ mod tests {
         .unwrap();
         run.finish("api").unwrap();
 
-        let prompt = task_prompt(&run, "ui");
+        let prompt = prompt_of(&run, "ui");
         assert!(prompt.contains("## Task `api`\nPOST /login is in src/api.rs\n"));
         assert!(prompt.ends_with("Your task:\nwrite the form"));
-        assert_eq!(task_prompt(&run, "ghost"), "");
+        assert_eq!(prompt_of(&run, "ghost"), "");
+    }
+
+    #[test]
+    fn only_a_coordinator_is_told_how_to_control_the_workflow() {
+        let run = Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"lead\"\nprompt = \"plan it\"\ncoordinator = true\n\
+                 [[task]]\nid = \"worker\"\nprompt = \"do it\"\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let prompt_of = |id: &str| {
+            task_prompt(&run, id, Path::new("/runs/one.json"), Path::new("/bin/crab-workflow"))
+        };
+        assert_eq!(prompt_of("worker"), "do it");
+        let lead = prompt_of("lead");
+        assert!(lead.contains("/bin/crab-workflow status /runs/one.json"));
+        assert!(lead.contains("add-task /runs/one.json --id ID"));
+        assert!(lead.contains("message /runs/one.json --to TASK"));
+        assert!(lead.ends_with("Your task:\nplan it"));
     }
 
     #[test]
