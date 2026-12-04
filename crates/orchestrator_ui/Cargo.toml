@@ -1,0 +1,19 @@
+[package]
+name = "orchestrator_ui"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/orchestrator_ui.rs"
+doctest = false
+
+[dependencies]
+orchestrator.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

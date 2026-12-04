@@ -97,6 +97,7 @@ members = [
     "crates/onboarding",
     "crates/open_path_prompt",
     "crates/orchestrator",
+    "crates/orchestrator_ui",
     "crates/outline",
     "crates/outline_panel",
     "crates/panel",
@@ -292,6 +293,7 @@ notifications = { path = "crates/notifications" }
 onboarding = { path = "crates/onboarding" }
 open_path_prompt = { path = "crates/open_path_prompt" }
 orchestrator = { path = "crates/orchestrator" }
+orchestrator_ui = { path = "crates/orchestrator_ui" }
 outline ={ path = "crates/outline" }
 outline_panel = { path = "crates/outline_panel" }
 panel = { path = "crates/panel" }

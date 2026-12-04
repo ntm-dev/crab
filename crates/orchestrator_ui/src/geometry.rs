@@ -1,0 +1,659 @@
+// Derived from @xyflow/system (MIT, Copyright (c) 2019-2025 webkid GmbH),
+// https://github.com/xyflow/xyflow commit 510a0c407862637b4ee4e8c43ef17174e770fce0:
+// `getBoundsOfRects`, `getViewportForBounds`, `pointToRendererPoint`,
+// `rendererPointToPoint`, `getBezierPath`, `getBezierEdgeCenter`.
+
+//! Pure diagram geometry on `f32`. A [`Viewport`] maps world to screen as
+//! `screen = world * zoom + (x, y)`.
+
+use orchestrator::{Diagram, Node, Viewport};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Size {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub origin: Point,
+    pub size: Size,
+}
+
+pub const NODE_SIZE: Size = Size {
+    width: 240.0,
+    height: 88.0,
+};
+
+/// Radius of a connection handle, in screen pixels.
+pub const HANDLE_RADIUS: f32 = 7.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// A cubic bezier from `start` to `end`, plus the middle of the curve for a label.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BezierPath {
+    pub start: Point,
+    pub control_a: Point,
+    pub control_b: Point,
+    pub end: Point,
+    pub label: Point,
+}
+
+const MIN_ZOOM: f32 = 0.2;
+const MAX_ZOOM: f32 = 3.0;
+const FIT_MAX_ZOOM: f32 = 1.0;
+const FIT_PADDING: f32 = 48.0;
+const EDGE_CURVATURE: f32 = 0.25;
+const ARROW_LENGTH: f32 = 10.0;
+const ARROW_HALF_WIDTH: f32 = 5.0;
+
+fn point(x: f32, y: f32) -> Point {
+    Point { x, y }
+}
+
+/// `rendererPointToPoint`.
+pub fn to_screen(view: &Viewport, world: Point) -> Point {
+    point(world.x * view.zoom + view.x, world.y * view.zoom + view.y)
+}
+
+/// `pointToRendererPoint` (without grid snapping).
+pub fn to_world(view: &Viewport, screen: Point) -> Point {
+    point(
+        (screen.x - view.x) / view.zoom,
+        (screen.y - view.y) / view.zoom,
+    )
+}
+
+/// Zooms by `factor`, clamped to `[0.2, 3.0]`, keeping the world point under
+/// `screen_anchor` where it is. A non-finite or non-positive factor changes nothing.
+pub fn zoom_at(view: &Viewport, screen_anchor: Point, factor: f32) -> Viewport {
+    if !factor.is_finite() || factor <= 0.0 {
+        return *view;
+    }
+    let zoom = (view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+    let world = to_world(view, screen_anchor);
+    Viewport {
+        x: screen_anchor.x - world.x * zoom,
+        y: screen_anchor.y - world.y * zoom,
+        zoom,
+    }
+}
+
+/// `getBoundsOfRects`.
+pub fn bounds_of_rects(a: &Rect, b: &Rect) -> Rect {
+    let left = a.origin.x.min(b.origin.x);
+    let top = a.origin.y.min(b.origin.y);
+    let right = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let bottom = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    Rect {
+        origin: point(left, top),
+        size: Size {
+            width: right - left,
+            height: bottom - top,
+        },
+    }
+}
+
+/// `getViewportForBounds` with a uniform pixel `padding`. Unlike xyflow it
+/// never returns NaN for bounds with no extent: such bounds fit at `max_zoom`.
+pub fn viewport_for_bounds(
+    bounds: &Rect,
+    width: f32,
+    height: f32,
+    min_zoom: f32,
+    max_zoom: f32,
+    padding: f32,
+) -> Viewport {
+    let [x, y, zoom] = viewport_for_bounds_f64(
+        [
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.size.width,
+            bounds.size.height,
+        ]
+        .map(f64::from),
+        f64::from(width),
+        f64::from(height),
+        f64::from(min_zoom),
+        f64::from(max_zoom),
+        f64::from(padding),
+    );
+    Viewport {
+        x: x as f32,
+        y: y as f32,
+        zoom: zoom as f32,
+    }
+}
+
+/// The formula behind [`viewport_for_bounds`] on `[x, y, width, height]` bounds,
+/// returning `[x, y, zoom]`. The applied paddings are floored, so a value that
+/// lands on an integer flips with `f32` rounding of the inputs: the maths runs
+/// in `f64`, which also lets the xyflow cases be checked without that noise.
+fn viewport_for_bounds_f64(
+    [bx, by, bw, bh]: [f64; 4],
+    width: f64,
+    height: f64,
+    min_zoom: f64,
+    max_zoom: f64,
+    padding: f64,
+) -> [f64; 3] {
+    let padding = padding.floor();
+    let fit_zoom = |available: f64, extent: f64| {
+        let zoom = available / extent;
+        if zoom.is_nan() { f64::INFINITY } else { zoom }
+    };
+    let x_zoom = fit_zoom(width - padding * 2.0, bw);
+    let y_zoom = fit_zoom(height - padding * 2.0, bh);
+    let mut zoom = x_zoom.min(y_zoom).max(min_zoom).min(max_zoom);
+    if !zoom.is_finite() {
+        zoom = 1.0_f64.max(min_zoom).min(max_zoom);
+    }
+
+    let x = width / 2.0 - (bx + bw / 2.0) * zoom;
+    let y = height / 2.0 - (by + bh / 2.0) * zoom;
+
+    // `calculateAppliedPaddings`
+    let left = (bx * zoom + x).floor();
+    let top = (by * zoom + y).floor();
+    let right = (width - ((bx + bw) * zoom + x)).floor();
+    let bottom = (height - ((by + bh) * zoom + y)).floor();
+    let offset_left = (left - padding).min(0.0);
+    let offset_top = (top - padding).min(0.0);
+    let offset_right = (right - padding).min(0.0);
+    let offset_bottom = (bottom - padding).min(0.0);
+
+    [
+        x - offset_left + offset_right,
+        y - offset_top + offset_bottom,
+        zoom,
+    ]
+}
+
+/// A viewport that shows every node with a 48 px margin, zoomed at most to 1.0.
+/// No nodes gives the default viewport.
+pub fn fit(nodes: &[Node], area: Size) -> Viewport {
+    let Some(bounds) = nodes
+        .iter()
+        .map(node_rect)
+        .reduce(|a, b| bounds_of_rects(&a, &b))
+    else {
+        return Viewport::default();
+    };
+    viewport_for_bounds(
+        &bounds,
+        area.width,
+        area.height,
+        MIN_ZOOM,
+        FIT_MAX_ZOOM,
+        FIT_PADDING,
+    )
+}
+
+pub fn node_rect(node: &Node) -> Rect {
+    Rect {
+        origin: point(node.x, node.y),
+        size: NODE_SIZE,
+    }
+}
+
+/// Screen position of a node's input handle (left edge middle) or output handle (right).
+fn handle_center(view: &Viewport, node: &Node, position: Position) -> Point {
+    let rect = node_rect(node);
+    let x = match position {
+        Position::Left => rect.origin.x,
+        _ => rect.origin.x + rect.size.width,
+    };
+    to_screen(view, point(x, rect.origin.y + rect.size.height / 2.0))
+}
+
+fn within_handle(view: &Viewport, node: &Node, position: Position, screen: Point) -> bool {
+    let center = handle_center(view, node, position);
+    let (dx, dy) = (screen.x - center.x, screen.y - center.y);
+    dx * dx + dy * dy <= HANDLE_RADIUS * HANDLE_RADIUS
+}
+
+/// The topmost node (the last one in the list) whose body is under `screen`.
+/// A point on either connection handle is not on the body.
+pub fn node_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<String> {
+    let world = to_world(view, screen);
+    diagram
+        .nodes
+        .iter()
+        .rev()
+        .find(|node| {
+            let rect = node_rect(node);
+            world.x >= rect.origin.x
+                && world.x < rect.origin.x + rect.size.width
+                && world.y >= rect.origin.y
+                && world.y < rect.origin.y + rect.size.height
+                && !within_handle(view, node, Position::Left, screen)
+                && !within_handle(view, node, Position::Right, screen)
+        })
+        .map(|node| node.id.clone())
+}
+
+pub fn output_handle_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<String> {
+    diagram
+        .nodes
+        .iter()
+        .rev()
+        .find(|node| within_handle(view, node, Position::Right, screen))
+        .map(|node| node.id.clone())
+}
+
+pub fn input_handle_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<String> {
+    diagram
+        .nodes
+        .iter()
+        .rev()
+        .find(|node| within_handle(view, node, Position::Left, screen))
+        .map(|node| node.id.clone())
+}
+
+/// `calculateControlOffset`.
+fn control_offset(distance: f32, curvature: f32) -> f32 {
+    if distance >= 0.0 {
+        0.5 * distance
+    } else {
+        curvature * 25.0 * (-distance).sqrt()
+    }
+}
+
+/// `getControlWithCurvature`: the control point of the handle at `from` on `side`.
+fn control(side: Position, from: Point, to: Point, curvature: f32) -> Point {
+    match side {
+        Position::Left => point(from.x - control_offset(from.x - to.x, curvature), from.y),
+        Position::Right => point(from.x + control_offset(to.x - from.x, curvature), from.y),
+        Position::Top => point(from.x, from.y - control_offset(from.y - to.y, curvature)),
+        Position::Bottom => point(from.x, from.y + control_offset(to.y - from.y, curvature)),
+    }
+}
+
+/// `getBezierPath` and `getBezierEdgeCenter`, with points instead of an SVG string.
+pub fn bezier_path(
+    source: Point,
+    source_position: Position,
+    target: Point,
+    target_position: Position,
+    curvature: f32,
+) -> BezierPath {
+    let control_a = control(source_position, source, target, curvature);
+    let control_b = control(target_position, target, source, curvature);
+    BezierPath {
+        start: source,
+        control_a,
+        control_b,
+        end: target,
+        label: point(
+            source.x * 0.125 + control_a.x * 0.375 + control_b.x * 0.375 + target.x * 0.125,
+            source.y * 0.125 + control_a.y * 0.375 + control_b.y * 0.375 + target.y * 0.125,
+        ),
+    }
+}
+
+/// Cubic bezier control points from the right edge middle of `from` to the
+/// left edge middle of `to`.
+pub fn edge_curve(from: &Rect, to: &Rect) -> [Point; 4] {
+    let path = bezier_path(
+        point(
+            from.origin.x + from.size.width,
+            from.origin.y + from.size.height / 2.0,
+        ),
+        Position::Right,
+        point(to.origin.x, to.origin.y + to.size.height / 2.0),
+        Position::Left,
+        EDGE_CURVATURE,
+    );
+    [path.start, path.control_a, path.control_b, path.end]
+}
+
+/// Triangle with its tip at `end`, pointing along `tangent` (any length; a zero
+/// tangent points right).
+pub fn arrow_head(end: Point, tangent: Point) -> [Point; 3] {
+    let length = tangent.x.hypot(tangent.y);
+    let (dx, dy) = if length > 0.0 && length.is_finite() {
+        (tangent.x / length, tangent.y / length)
+    } else {
+        (1.0, 0.0)
+    };
+    let base = point(end.x - dx * ARROW_LENGTH, end.y - dy * ARROW_LENGTH);
+    [
+        end,
+        point(
+            base.x - dy * ARROW_HALF_WIDTH,
+            base.y + dx * ARROW_HALF_WIDTH,
+        ),
+        point(
+            base.x + dy * ARROW_HALF_WIDTH,
+            base.y - dx * ARROW_HALF_WIDTH,
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn pt(x: f32, y: f32) -> Point {
+        Point { x, y }
+    }
+
+    fn node(id: &str, x: f32, y: f32) -> Node {
+        Node {
+            id: id.into(),
+            title: String::new(),
+            agent: None,
+            prompt: String::new(),
+            x,
+            y,
+        }
+    }
+
+    fn diagram(nodes: Vec<Node>) -> Diagram {
+        Diagram {
+            id: "d".into(),
+            title: "d".into(),
+            nodes,
+            edges: Vec::new(),
+            viewport: Viewport::default(),
+        }
+    }
+
+    fn view(x: f32, y: f32, zoom: f32) -> Viewport {
+        Viewport { x, y, zoom }
+    }
+
+    fn rect_at(x: f32, y: f32) -> Rect {
+        Rect {
+            origin: pt(x, y),
+            size: NODE_SIZE,
+        }
+    }
+
+    #[test]
+    fn screen_and_world_are_inverse() {
+        let v = view(-130.5, 77.25, 1.7);
+        let world = pt(311.0, -42.5);
+        let back = to_world(&v, to_screen(&v, world));
+        assert!((back.x - world.x).abs() < 1e-3 && (back.y - world.y).abs() < 1e-3);
+        let screen = pt(12.0, 640.0);
+        let back = to_screen(&v, to_world(&v, screen));
+        assert!((back.x - screen.x).abs() < 1e-3 && (back.y - screen.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_cursor_fixed() {
+        let v = view(40.0, -25.0, 1.3);
+        let anchor = pt(300.0, 200.0);
+        let before = to_world(&v, anchor);
+        let zoomed = zoom_at(&v, anchor, 1.5);
+        assert!(zoomed.zoom > v.zoom);
+        let after = to_world(&zoomed, anchor);
+        assert!((before.x - after.x).abs() < 1e-3 && (before.y - after.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn zoom_is_clamped() {
+        let v = Viewport::default();
+        let anchor = pt(10.0, 10.0);
+        let big = zoom_at(&v, anchor, 1.0e6).zoom;
+        let small = zoom_at(&v, anchor, 1.0e-6).zoom;
+        assert!((0.2..=3.0).contains(&big) && big == 3.0);
+        assert!((0.2..=3.0).contains(&small) && small == 0.2);
+    }
+
+    #[test]
+    fn fit_shows_every_node_and_never_zooms_in_past_one() {
+        let area = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        let one = fit(&[node("a", 10.0, 10.0)], area);
+        assert!(one.zoom <= 1.0);
+
+        let nodes = [node("a", -900.0, -300.0), node("b", 1200.0, 700.0)];
+        let v = fit(&nodes, area);
+        assert!(v.zoom < 1.0);
+        for n in &nodes {
+            let r = node_rect(n);
+            let tl = to_screen(&v, r.origin);
+            let br = to_screen(
+                &v,
+                pt(r.origin.x + r.size.width, r.origin.y + r.size.height),
+            );
+            assert!(tl.x >= 0.0 && tl.y >= 0.0, "{tl:?}");
+            assert!(br.x <= area.width && br.y <= area.height, "{br:?}");
+        }
+    }
+
+    #[test]
+    fn fit_of_no_nodes_is_the_default_viewport() {
+        let area = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        assert_eq!(fit(&[], area), Viewport::default());
+    }
+
+    #[test]
+    fn fit_is_finite_for_a_zero_area() {
+        let v = fit(
+            &[node("a", 0.0, 0.0)],
+            Size {
+                width: 0.0,
+                height: 0.0,
+            },
+        );
+        assert!(v.x.is_finite() && v.y.is_finite() && v.zoom.is_finite());
+    }
+
+    #[test]
+    fn the_node_drawn_last_wins_a_click_where_two_overlap() {
+        let d = diagram(vec![node("under", 0.0, 0.0), node("over", 50.0, 20.0)]);
+        let v = Viewport::default();
+        assert_eq!(node_at(&d, &v, pt(100.0, 50.0)).as_deref(), Some("over"));
+        assert_eq!(node_at(&d, &v, pt(10.0, 10.0)).as_deref(), Some("under"));
+        assert_eq!(node_at(&d, &v, pt(900.0, 900.0)), None);
+    }
+
+    #[test]
+    fn a_click_on_the_output_handle_is_not_a_click_on_the_node_body() {
+        let d = diagram(vec![node("a", 0.0, 0.0)]);
+        let v = view(20.0, 30.0, 1.0);
+        let handle = pt(20.0 + NODE_SIZE.width, 30.0 + NODE_SIZE.height / 2.0);
+        assert_eq!(output_handle_at(&d, &v, handle).as_deref(), Some("a"));
+        assert_eq!(node_at(&d, &v, handle), None);
+        assert_eq!(input_handle_at(&d, &v, handle), None);
+        let body = pt(20.0 + 100.0, 30.0 + 20.0);
+        assert_eq!(node_at(&d, &v, body).as_deref(), Some("a"));
+        assert_eq!(output_handle_at(&d, &v, body), None);
+    }
+
+    #[test]
+    fn the_input_handle_sits_on_the_left_edge_middle() {
+        let d = diagram(vec![node("a", 0.0, 0.0)]);
+        let v = Viewport::default();
+        let handle = pt(0.0, NODE_SIZE.height / 2.0);
+        assert_eq!(input_handle_at(&d, &v, handle).as_deref(), Some("a"));
+        assert_eq!(node_at(&d, &v, handle), None);
+    }
+
+    #[test]
+    fn an_edge_between_nodes_in_the_same_column_still_has_finite_points() {
+        let curve = edge_curve(&rect_at(100.0, 0.0), &rect_at(100.0, 200.0));
+        for p in curve {
+            assert!(p.x.is_finite() && p.y.is_finite(), "{p:?}");
+        }
+        assert_eq!(curve[0], pt(340.0, 44.0));
+        assert_eq!(curve[3], pt(100.0, 244.0));
+    }
+
+    #[test]
+    fn an_edge_runs_from_the_right_edge_to_the_left_edge() {
+        let curve = edge_curve(&rect_at(0.0, 0.0), &rect_at(400.0, 100.0));
+        assert_eq!(curve[0], pt(240.0, 44.0));
+        assert_eq!(curve[3], pt(400.0, 144.0));
+        assert_eq!(curve[1], pt(320.0, 44.0));
+        assert_eq!(curve[2], pt(320.0, 144.0));
+    }
+
+    #[test]
+    fn the_arrow_head_points_along_the_tangent() {
+        let [tip, a, b] = arrow_head(pt(100.0, 50.0), pt(1.0, 0.0));
+        assert_eq!(tip, pt(100.0, 50.0));
+        assert!(a.x < tip.x && b.x < tip.x);
+        assert!((a.y - 50.0).abs() > 1.0 && (a.y - 50.0 + (b.y - 50.0)).abs() < 1e-3);
+        let [_, c, d] = arrow_head(pt(0.0, 0.0), pt(0.0, 0.0));
+        assert!(c.x.is_finite() && d.y.is_finite());
+    }
+
+    fn close(actual: f32, expected: f64) -> bool {
+        (f64::from(actual) - expected).abs() <= 1e-3 * expected.abs().max(1.0)
+    }
+
+    fn num(value: &Value) -> f32 {
+        value.as_f64().expect("finite number") as f32
+    }
+
+    fn rect_of(value: &Value) -> Rect {
+        Rect {
+            origin: pt(num(&value["x"]), num(&value["y"])),
+            size: Size {
+                width: num(&value["width"]),
+                height: num(&value["height"]),
+            },
+        }
+    }
+
+    fn view_of(value: &Value) -> Viewport {
+        let t = value.as_array().expect("transform");
+        view(num(&t[0]), num(&t[1]), num(&t[2]))
+    }
+
+    fn position_of(value: Option<&Value>, default: Position) -> Position {
+        match value.and_then(Value::as_str) {
+            None => default,
+            Some("left") => Position::Left,
+            Some("right") => Position::Right,
+            Some("top") => Position::Top,
+            Some("bottom") => Position::Bottom,
+            Some(other) => panic!("unknown position {other}"),
+        }
+    }
+
+    #[test]
+    fn matches_the_xyflow_cases_recorded_from_the_typescript_original() {
+        let mut checked = 0;
+        for (index, line) in include_str!("../tests/xyflow_cases.jsonl")
+            .lines()
+            .enumerate()
+        {
+            let case: Value = serde_json::from_str(line).expect("valid json line");
+            let args = case["args"].as_array().expect("args");
+            let ok = &case["ok"];
+            let name = case["fn"].as_str().expect("fn");
+            let fail = |what: &str| panic!("line {}: {name} {what}: {line}", index + 1);
+            match name {
+                "getBoundsOfRects" => {
+                    let got = bounds_of_rects(&rect_of(&args[0]), &rect_of(&args[1]));
+                    let ok = rect_of(ok);
+                    let pairs = [
+                        (got.origin.x, ok.origin.x),
+                        (got.origin.y, ok.origin.y),
+                        (got.size.width, ok.size.width),
+                        (got.size.height, ok.size.height),
+                    ];
+                    for (g, e) in pairs {
+                        if !close(g, f64::from(e)) {
+                            fail(&format!("got {got:?}"));
+                        }
+                    }
+                }
+                "rendererPointToPoint" => {
+                    let got = to_screen(
+                        &view_of(&args[1]),
+                        pt(num(&args[0]["x"]), num(&args[0]["y"])),
+                    );
+                    if !close(got.x, ok["x"].as_f64().unwrap())
+                        || !close(got.y, ok["y"].as_f64().unwrap())
+                    {
+                        fail(&format!("got {got:?}"));
+                    }
+                }
+                "pointToRendererPoint" => {
+                    let got = to_world(
+                        &view_of(&args[1]),
+                        pt(num(&args[0]["x"]), num(&args[0]["y"])),
+                    );
+                    if !close(got.x, ok["x"].as_f64().unwrap())
+                        || !close(got.y, ok["y"].as_f64().unwrap())
+                    {
+                        fail(&format!("got {got:?}"));
+                    }
+                }
+                "getViewportForBounds" => {
+                    let f = |value: &Value| value.as_f64().expect("finite number");
+                    let b = &args[0];
+                    let got = viewport_for_bounds_f64(
+                        [f(&b["x"]), f(&b["y"]), f(&b["width"]), f(&b["height"])],
+                        f(&args[1]),
+                        f(&args[2]),
+                        f(&args[3]),
+                        f(&args[4]),
+                        f(&args[5]),
+                    );
+                    let expected = [f(&ok["x"]), f(&ok["y"]), f(&ok["zoom"])];
+                    for (g, e) in got.iter().zip(expected) {
+                        if (g - e).abs() > 1e-3 * e.abs().max(1.0) {
+                            fail(&format!("got {got:?}"));
+                        }
+                    }
+                }
+                "getBezierPath" => {
+                    let o = &args[0];
+                    let got = bezier_path(
+                        pt(num(&o["sourceX"]), num(&o["sourceY"])),
+                        position_of(o.get("sourcePosition"), Position::Bottom),
+                        pt(num(&o["targetX"]), num(&o["targetY"])),
+                        position_of(o.get("targetPosition"), Position::Top),
+                        o.get("curvature").map_or(0.25, num),
+                    );
+                    let c = ok.as_array().unwrap();
+                    let (cx, cy) = (c[1].as_f64().unwrap(), c[2].as_f64().unwrap());
+                    if !close(got.label.x, cx) || !close(got.label.y, cy) {
+                        fail(&format!("label {:?}", got.label));
+                    }
+                    // `M{sx},{sy} C{ax},{ay} {bx},{by} {tx},{ty}`
+                    let path = c[0].as_str().unwrap().replace(['M', 'C'], "");
+                    let n: Vec<f64> = path
+                        .split([',', ' '])
+                        .map(|s| s.parse().expect("number in path"))
+                        .collect();
+                    let points = [got.start, got.control_a, got.control_b, got.end];
+                    for (i, p) in points.iter().enumerate() {
+                        if !close(p.x, n[i * 2]) || !close(p.y, n[i * 2 + 1]) {
+                            fail(&format!("point {i} got {p:?}"));
+                        }
+                    }
+                }
+                other => panic!("unexpected case function {other}"),
+            }
+            checked += 1;
+        }
+        assert!(checked > 500, "only {checked} cases checked");
+    }
+}
