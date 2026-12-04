@@ -3,6 +3,7 @@
 
 use crate::{
     NewDiagram, ToggleFocus,
+    events::{self, ChangeKind, DiagramEvents},
     view::{DiagramView, display_title},
 };
 use anyhow::Result;
@@ -108,6 +109,8 @@ pub struct DiagramPanel {
     row_menu: Option<RowMenu>,
     list_scroll: ScrollHandle,
     focus_handle: FocusHandle,
+    /// Refreshes the list when a tab saves its diagram.
+    _changes: Subscription,
 }
 
 impl DiagramPanel {
@@ -126,6 +129,7 @@ impl DiagramPanel {
             row_menu: None,
             list_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
+            _changes: events::subscribe(cx, |panel: &mut Self, _, cx| panel.refresh(cx)),
         };
         panel.refresh(cx);
         panel
@@ -200,18 +204,21 @@ impl DiagramPanel {
         let diagram = self.store.save_new(Diagram::new(&t!("New diagram")))?;
         self.selected = Some(diagram.id.clone());
         self.refresh(cx);
+        DiagramEvents::emit(&diagram.id, ChangeKind::Created, cx);
         Ok(diagram.id)
     }
 
     fn rename_diagram(&mut self, id: &str, title: &str, cx: &mut Context<Self>) -> Result<()> {
         self.store.rename(id, title)?;
         self.refresh(cx);
+        DiagramEvents::emit(id, ChangeKind::Renamed, cx);
         Ok(())
     }
 
     fn delete_diagram(&mut self, id: &str, cx: &mut Context<Self>) -> Result<()> {
         self.store.delete(id)?;
         self.refresh(cx);
+        DiagramEvents::emit(id, ChangeKind::Deleted, cx);
         Ok(())
     }
 
@@ -1249,6 +1256,103 @@ mod tests {
         });
         assert_eq!(DiagramPanel::persistent_name(), "Diagram Panel");
         assert_eq!(DiagramPanel::panel_key(), "DiagramPanel");
+    }
+
+    #[gpui::test]
+    async fn a_tab_open_on_a_diagram_closes_cleanly_when_its_file_is_deleted_from_the_panel(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let id = save(directory.path(), "Doomed", HOUR);
+        let other = save(directory.path(), "Other", 2 * HOUR);
+        let (workspace, panel, cx) = open_in_workspace(directory.path(), cx).await;
+        click(row_selector(&id), cx);
+        click(row_selector(&other), cx);
+        assert_eq!(diagram_tabs(&workspace, cx).len(), 2);
+        // A change is waiting to be saved when the diagram goes away.
+        let view = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<DiagramView>(cx)
+                .find(|view| view.read(cx).diagram_id() == id)
+                .unwrap()
+        });
+        view.update(cx, |view, cx| {
+            view.edit(|diagram| diagram.add_node("Late", 0., 0.), cx)
+        });
+
+        panel.update(cx, |panel, cx| panel.delete_diagram(&id, cx).unwrap());
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(crate::interaction::SAVE_DELAY * 2);
+        cx.run_until_parked();
+        drop(view);
+        cx.run_until_parked();
+
+        assert_eq!(diagram_tabs(&workspace, cx), std::slice::from_ref(&other));
+        assert_eq!(json_files(directory.path()), [format!("{other}.json")]);
+    }
+
+    #[gpui::test]
+    async fn renaming_a_diagram_in_the_panel_updates_an_open_tab_title(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let id = save(directory.path(), "Draft", HOUR);
+        let (workspace, panel, cx) = open_in_workspace(directory.path(), cx).await;
+        click(row_selector(&id), cx);
+
+        panel.update(cx, |panel, cx| {
+            panel.rename_diagram(&id, "Release plan", cx).unwrap()
+        });
+        cx.run_until_parked();
+
+        let view = active_diagram(&workspace, cx).unwrap();
+        let title = view.read_with(cx, |view, cx| view.tab_content_text(0, cx));
+        assert_eq!(title.as_ref(), "Release plan");
+
+        // A later save from the tab keeps the new title on disk.
+        view.update(cx, |view, cx| {
+            view.edit(|diagram| diagram.add_node("Plan", 0., 0.), cx)
+        });
+        cx.executor()
+            .advance_clock(crate::interaction::SAVE_DELAY * 2);
+        cx.run_until_parked();
+        let saved = DiagramStore::new(directory.path().to_path_buf())
+            .load(&id)
+            .unwrap();
+        assert_eq!(
+            (saved.title.as_str(), saved.nodes.len()),
+            ("Release plan", 1)
+        );
+    }
+
+    #[gpui::test]
+    async fn the_panel_refreshes_when_a_diagram_is_saved_by_a_tab(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let id = save(directory.path(), "Plan", HOUR);
+        let other = save(directory.path(), "Other", MINUTE);
+        let (workspace, panel, cx) = open_in_workspace(directory.path(), cx).await;
+        click(row_selector(&id), cx);
+        let entry = |panel: &Entity<DiagramPanel>, cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, _| {
+                let summary = panel.summary(&id).unwrap();
+                let position = panel
+                    .entries
+                    .iter()
+                    .position(|entry| entry.as_ref().is_ok_and(|entry| entry.id == id));
+                (summary.node_count, position)
+            })
+        };
+        assert_eq!(entry(&panel, cx), (0, Some(1)));
+
+        let view = active_diagram(&workspace, cx).unwrap();
+        view.update(cx, |view, cx| {
+            view.edit(|diagram| diagram.add_node("Plan", 0., 0.), cx)
+        });
+        cx.executor()
+            .advance_clock(crate::interaction::SAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        assert_eq!(entry(&panel, cx), (1, Some(0)), "newest first, one node");
+        assert_ne!(other, id);
     }
 
     #[test]

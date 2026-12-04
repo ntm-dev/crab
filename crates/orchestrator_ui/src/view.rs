@@ -9,6 +9,7 @@
 use crate::{
     MAX_ZOOM, MIN_ZOOM,
     edit::{Editing, Selection},
+    events::{self, ChangeKind, DiagramEvents},
     geometry::{self, Rect, Size, arrow_head, edge_curve, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
     run::{NodeRun, Running, card_border, render_run_badges},
@@ -209,8 +210,19 @@ pub struct DiagramView {
     /// closing the view or quitting in between writes at once instead.
     pending_save: Option<Task<()>>,
     _flush_on_quit: Subscription,
+    /// Follows a rename or a delete of this diagram made from the panel.
+    _changes: Subscription,
     #[cfg(test)]
     saves: usize,
+}
+
+/// Whether the error is a diagram file that is not there (deleted from the panel).
+fn is_missing(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 impl DiagramView {
@@ -230,6 +242,11 @@ impl DiagramView {
                 view.flush_pending_save();
                 async {}
             }),
+            _changes: events::subscribe(cx, |view: &mut Self, event, cx| {
+                if event.id == view.diagram.id {
+                    view.follow(event.kind, cx);
+                }
+            }),
             #[cfg(test)]
             saves: 0,
         }
@@ -239,8 +256,31 @@ impl DiagramView {
     /// the view goes away (its tab closed) or the app quits, when the waiting task would be
     /// dropped with the change unsaved. A failure is logged: there is no view left to show it.
     fn flush_pending_save(&mut self) {
-        if self.pending_save.take().is_some() {
-            write_owned_fields(&self.store, &self.diagram).log_err();
+        if self.pending_save.take().is_some()
+            && let Err(error) = write_owned_fields(&self.store, &self.diagram)
+            && !is_missing(&error)
+        {
+            Err::<(), _>(error).log_err();
+        }
+    }
+
+    /// A rename takes the title on disk. A delete drops the waiting save and closes the tab.
+    fn follow(&mut self, kind: ChangeKind, cx: &mut Context<Self>) {
+        match kind {
+            ChangeKind::Renamed => {
+                if let Some(title) = self.store.load(&self.diagram.id).log_err().map(|d| d.title)
+                    && title != self.diagram.title
+                {
+                    self.diagram.title = title;
+                    cx.emit(ItemEvent::UpdateTab);
+                    cx.notify();
+                }
+            }
+            ChangeKind::Deleted => {
+                self.pending_save = None;
+                cx.emit(ItemEvent::CloseItem);
+            }
+            ChangeKind::Created | ChangeKind::Saved => {}
         }
     }
 
@@ -319,7 +359,10 @@ impl DiagramView {
                     cx.emit(ItemEvent::UpdateTab);
                     cx.notify();
                 }
+                DiagramEvents::emit(&self.diagram.id, ChangeKind::Saved, cx);
             }
+            // Deleted from the panel: the tab is closing, there is nothing to report.
+            Err(error) if is_missing(&error) => {}
             Err(error) => {
                 let message = save_error_message(&error);
                 if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
