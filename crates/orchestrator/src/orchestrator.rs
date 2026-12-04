@@ -11,9 +11,11 @@ use std::{
 
 pub mod diagram;
 pub mod diagram_store;
+mod node_task;
 
 pub use diagram::{Diagram, DiagramError, Edge, Node, Viewport};
 pub use diagram_store::{DiagramStore, DiagramSummary, LoadError, diagrams_directory};
+pub use node_task::{NodeBrief, brief_for_node, explain_prompt, render_task};
 
 /// One job for one agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
