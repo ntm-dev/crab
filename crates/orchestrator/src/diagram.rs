@@ -10,9 +10,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// Same numbers as the workflow canvas uses for its first layout.
-const NODE_WIDTH: f32 = 180.;
-const NODE_HEIGHT: f32 = 44.;
+/// Width of a node as the diagram view draws it, in world units. [`Diagram::auto_layout`] spaces
+/// columns by it.
+pub const NODE_WIDTH: f32 = 240.;
+/// Height of a node as the diagram view draws it, in world units. [`Diagram::auto_layout`] spaces
+/// rows by it.
+pub const NODE_HEIGHT: f32 = 88.;
 const COLUMN_GAP: f32 = 80.;
 const ROW_GAP: f32 = 24.;
 const MARGIN: f32 = 20.;
@@ -404,6 +407,44 @@ mod tests {
         assert!(x(0) < x(1));
         assert_eq!(x(1), x(2));
         assert_ne!(diagram.nodes[1].y, diagram.nodes[2].y);
+    }
+
+    #[test]
+    fn auto_laid_out_nodes_do_not_overlap_at_the_size_the_view_draws_them() {
+        // The diagram view draws every node 240 x 88 (`orchestrator_ui::NODE_SIZE`). Written out
+        // here, not taken from the layout constants, so the test checks the layout against the
+        // drawing.
+        const DRAWN_WIDTH: f32 = 240.;
+        const DRAWN_HEIGHT: f32 = 88.;
+        // A diamond with a wide middle: one column holds three nodes, and two columns follow.
+        let (mut diagram, ids) = diagram_with(&["start", "left", "middle", "right", "join", "end"]);
+        for (from, to) in [(0, 1), (0, 2), (0, 3), (1, 4), (2, 4), (3, 4), (4, 5)] {
+            diagram.connect(&ids[from], &ids[to]).unwrap();
+        }
+        diagram.auto_layout();
+
+        let nodes = &diagram.nodes;
+        let mut columns = std::collections::BTreeSet::new();
+        for node in nodes {
+            columns.insert(node.x.to_bits());
+        }
+        assert_eq!(columns.len(), 4, "one column per layer: {nodes:?}");
+        for (index, a) in nodes.iter().enumerate() {
+            for b in &nodes[index + 1..] {
+                let apart_horizontally = a.x + DRAWN_WIDTH <= b.x || b.x + DRAWN_WIDTH <= a.x;
+                let apart_vertically = a.y + DRAWN_HEIGHT <= b.y || b.y + DRAWN_HEIGHT <= a.y;
+                assert!(
+                    apart_horizontally || apart_vertically,
+                    "{} at ({}, {}) overlaps {} at ({}, {})",
+                    a.id,
+                    a.x,
+                    a.y,
+                    b.id,
+                    b.x,
+                    b.y
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,25 +1,35 @@
-//! A diagram opened as a tab in the editor area. This first version only draws it: a dot grid
-//! that follows the viewport, edges as bezier curves with an arrowhead, nodes as cards with an
-//! input handle on the left and an output handle on the right, and the zoom controls (not yet
-//! wired) in the bottom left corner. The look follows xyflow; see [`crate::style`].
+//! A diagram opened as a tab in the editor area: a dot grid that follows the viewport, edges as
+//! bezier curves with an arrowhead, nodes as cards with an input handle on the left and an output
+//! handle on the right, the zoom controls in the bottom left corner and a toolbar ("Fit view",
+//! "Auto layout") in the top right. Scrolling and dragging the background pan, `Cmd`-scrolling
+//! and pinching zoom (see [`crate::interaction`]), and a click selects a node. The viewport is
+//! saved once it has stayed still for a moment. The look follows xyflow; see [`crate::style`].
 
 use crate::{
     MAX_ZOOM, MIN_ZOOM,
-    geometry::{self, Rect, Size, arrow_head, edge_curve, node_rect, to_screen},
+    geometry::{self, Rect, Size, arrow_head, edge_curve, fit, node_rect, to_screen},
+    interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
     style::{
         CONTROL_BUTTON_SIZE, CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, DOT_DIAMETER, DOT_GAP,
         EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH, HANDLE_DIAMETER, MIN_DOT_SPACING,
-        NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_PADDING, Palette, node_border,
+        NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_PADDING, Palette, TOOLBAR_PADDING, node_border,
     },
 };
 use gpui::{
-    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, PathBuilder,
-    Pixels, Render, Window, canvas, fill, point, size,
+    App, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
+    MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Task, WeakEntity,
+    Window, canvas, fill, point, size,
 };
 use i18n::t;
 use orchestrator::{Diagram, DiagramStore, Viewport};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 use ui::prelude::*;
-use workspace::item::{Item, ItemEvent};
+use util::ResultExt as _;
+use workspace::{
+    Toast, Workspace,
+    item::{Item, ItemEvent},
+    notifications::NotificationId,
+};
 
 /// Where a node stands in a run. Drawn from Task 8 on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,11 +156,42 @@ pub(crate) fn empty_hint() -> SharedString {
     t!("This diagram has no tasks yet.")
 }
 
+fn save_error_message(error: &anyhow::Error) -> SharedString {
+    t!(
+        "Couldn't save the diagram: {error}",
+        error = format!("{error:#}")
+    )
+}
+
+/// Writes the view's copy of a diagram and returns the title on disk. The title is not the
+/// view's to change: the panel renames through the store while the tab keeps the copy it opened
+/// with. A diagram whose file is gone, deleted from the panel, is not written back.
+fn save_keeping_title(store: &DiagramStore, mut diagram: Diagram) -> anyhow::Result<String> {
+    let on_disk = store.load(&diagram.id)?;
+    diagram.title = on_disk.title;
+    store.save(&diagram)?;
+    Ok(diagram.title)
+}
+
 pub struct DiagramView {
-    diagram: Diagram,
-    /// Saves changes once the view can edit (Task 6 on).
-    _store: DiagramStore,
-    focus_handle: FocusHandle,
+    pub(crate) diagram: Diagram,
+    /// Shared with the background task that writes the diagram.
+    store: Arc<DiagramStore>,
+    pub(crate) focus_handle: FocusHandle,
+    /// Shows a toast when a save fails. Unset until the view is added to a workspace.
+    workspace: Option<WeakEntity<Workspace>>,
+    selected: Option<String>,
+    /// A press of the left button on the background, until it is released. Driven by the
+    /// pointer handlers in [`crate::interaction`].
+    pub(crate) pan: Option<Pan>,
+    /// Where the diagram was last drawn, in window coordinates. Pointer events arrive in window
+    /// coordinates; hit tests and zoom anchors need them inside the view.
+    pub(crate) bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The save waiting for the viewport to stay still for [`SAVE_DELAY`]. Each change replaces
+    /// it, which drops (cancels) the one before.
+    pending_save: Option<Task<()>>,
+    #[cfg(test)]
+    saves: usize,
 }
 
 impl DiagramView {
@@ -158,8 +199,15 @@ impl DiagramView {
         diagram.viewport = sanitize_viewport(diagram.viewport);
         Self {
             diagram,
-            _store: store,
+            store: Arc::new(store),
             focus_handle: cx.focus_handle(),
+            workspace: None,
+            selected: None,
+            pan: None,
+            bounds: Rc::default(),
+            pending_save: None,
+            #[cfg(test)]
+            saves: 0,
         }
     }
 
@@ -173,6 +221,103 @@ impl DiagramView {
 
     pub(crate) fn node_cards(&self) -> Vec<NodeCard> {
         node_cards(&self.diagram, &self.diagram.viewport)
+    }
+
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    pub(crate) fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.selected != id {
+            self.selected = id;
+            cx.notify();
+        }
+    }
+
+    /// Shows every node, zoomed in at most to 1. A diagram without nodes, or a view that has not
+    /// been drawn yet, gets a finite viewport too.
+    pub fn fit_to_window(&mut self, cx: &mut Context<Self>) {
+        let area = self.bounds.get().size;
+        let viewport = fit(
+            &self.diagram.nodes,
+            Size {
+                width: f32::from(area.width),
+                height: f32::from(area.height),
+            },
+        );
+        self.set_viewport(viewport, cx);
+    }
+
+    /// Lays the nodes out in columns by dependency, shows them all and saves the new positions.
+    fn auto_layout(&mut self, cx: &mut Context<Self>) {
+        self.diagram.auto_layout();
+        self.fit_to_window(cx);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Every viewport change goes through here: it is normalised (a zoom of 0 or NaN would make
+    /// [`geometry::to_world`] divide by it), drawn, and saved once it stays still.
+    pub(crate) fn set_viewport(&mut self, viewport: Viewport, cx: &mut Context<Self>) {
+        let viewport = sanitize_viewport(viewport);
+        if viewport == self.diagram.viewport {
+            return;
+        }
+        self.diagram.viewport = viewport;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Writes the diagram once nothing has changed for [`SAVE_DELAY`]. Each call restarts the
+    /// wait.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.pending_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let Ok((store, diagram)) =
+                this.read_with(cx, |this, _| (this.store.clone(), this.diagram.clone()))
+            else {
+                return;
+            };
+            let saved = cx
+                .background_spawn(async move { save_keeping_title(&store, diagram) })
+                .await;
+            this.update(cx, |this, cx| this.finish_save(saved, cx)).ok();
+        }));
+    }
+
+    fn finish_save(&mut self, saved: anyhow::Result<String>, cx: &mut Context<Self>) {
+        self.pending_save = None;
+        match saved {
+            Ok(title) => {
+                #[cfg(test)]
+                {
+                    self.saves += 1;
+                }
+                if title != self.diagram.title {
+                    self.diagram.title = title;
+                    cx.emit(ItemEvent::UpdateTab);
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                let message = save_error_message(&error);
+                if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.show_toast(
+                            Toast::new(NotificationId::unique::<Self>(), message.to_string())
+                                .autohide(),
+                            cx,
+                        )
+                    });
+                }
+                Err::<(), _>(error).log_err();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn saves(&self) -> usize {
+        self.saves
     }
 }
 
@@ -197,6 +342,15 @@ impl Item for DiagramView {
 
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
         Some(Icon::new(IconName::GitGraph))
+    }
+
+    fn added_to_workspace(
+        &mut self,
+        workspace: &mut Workspace,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.workspace = Some(workspace.weak_handle());
     }
 }
 
@@ -280,8 +434,8 @@ fn render_handle(
     }
 }
 
-fn render_card(card: &NodeCard, zoom: f32, palette: &Palette, cx: &App) -> Div {
-    let (border_color, border_width) = node_border(false, cx);
+fn render_card(card: &NodeCard, zoom: f32, selected: bool, palette: &Palette, cx: &App) -> Div {
+    let (border_color, border_width) = node_border(selected, cx);
     let border_width = border_width * zoom;
     div()
         .debug_selector(|| format!("diagram-node-{}", card.id))
@@ -311,31 +465,89 @@ fn render_card(card: &NodeCard, zoom: f32, palette: &Palette, cx: &App) -> Div {
         .child(render_handle(card, zoom, border_width, palette, false))
 }
 
-/// Zoom in, zoom out and fit, as in xyflow's `Controls`. Not wired yet.
-fn render_controls(palette: &Palette) -> Div {
-    let button = |icon: IconName, last: bool| {
+/// Zoom in, zoom out and fit, as in xyflow's `Controls`. The panel occludes the diagram, so a
+/// press on it neither pans nor clears the selection.
+fn render_controls(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
+    let button = |id: &'static str,
+                  icon: IconName,
+                  last: bool,
+                  cx: &mut Context<DiagramView>,
+                  action: fn(&mut DiagramView, &mut Context<DiagramView>)| {
         div()
+            .id(id)
             .size(px(CONTROL_BUTTON_SIZE))
             .flex()
             .items_center()
             .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(palette.controls_hover))
             .when(!last, |button| {
                 button
                     .border_b(px(CONTROL_SEPARATOR_WIDTH))
                     .border_color(palette.controls_separator)
             })
+            .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
             .child(Icon::new(icon).size(IconSize::XSmall))
     };
     v_flex()
         .absolute()
         .left(px(CONTROLS_MARGIN))
         .bottom(px(CONTROLS_MARGIN))
+        .occlude()
         .bg(palette.controls_background)
         .border(px(CONTROL_SEPARATOR_WIDTH))
         .border_color(palette.controls_separator)
-        .child(button(IconName::Plus, false))
-        .child(button(IconName::Dash, false))
-        .child(button(IconName::Maximize, true))
+        .child(button(
+            "diagram-zoom-in",
+            IconName::Plus,
+            false,
+            cx,
+            |view, cx| view.zoom_by(ZOOM_STEP, cx),
+        ))
+        .child(button(
+            "diagram-zoom-out",
+            IconName::Dash,
+            false,
+            cx,
+            |view, cx| view.zoom_by(1. / ZOOM_STEP, cx),
+        ))
+        .child(button(
+            "diagram-fit",
+            IconName::Maximize,
+            true,
+            cx,
+            |view, cx| view.fit_to_window(cx),
+        ))
+}
+
+/// "Fit view" and "Auto layout" in the top right corner, over the diagram.
+fn render_toolbar(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
+    let fit_view = Button::new("diagram-fit-view", t!("Fit view"))
+        .label_size(LabelSize::Small)
+        .on_click(cx.listener(|view, _, _, cx| view.fit_to_window(cx)));
+    let auto_layout = Button::new("diagram-auto-layout", t!("Auto layout"))
+        .label_size(LabelSize::Small)
+        .on_click(cx.listener(|view, _, _, cx| view.auto_layout(cx)));
+    h_flex()
+        .absolute()
+        .top(px(CONTROLS_MARGIN))
+        .right(px(CONTROLS_MARGIN))
+        .occlude()
+        .p(px(TOOLBAR_PADDING))
+        .gap(px(TOOLBAR_PADDING))
+        .bg(palette.controls_background)
+        .border(px(CONTROL_SEPARATOR_WIDTH))
+        .border_color(palette.controls_separator)
+        .child(
+            div()
+                .debug_selector(|| "diagram-fit-view".into())
+                .child(fit_view),
+        )
+        .child(
+            div()
+                .debug_selector(|| "diagram-auto-layout".into())
+                .child(auto_layout),
+        )
 }
 
 impl Render for DiagramView {
@@ -361,39 +573,61 @@ impl Render for DiagramView {
 
         let view = self.diagram.viewport;
         let edges = edge_shapes(&self.diagram, &view);
+        let drawn_at = self.bounds.clone();
+        let this = cx.entity().downgrade();
         let background = canvas(
-            |_, _, _| (),
+            move |bounds, _, _| drawn_at.set(bounds),
             move |bounds, _, window, _| {
                 paint_dots(bounds, &view, palette.dot, window);
                 paint_edges(bounds, &edges, view.zoom, palette.edge, window);
+                // A pan follows the pointer and ends on release even outside the view.
+                let moving = this.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        moving.update(cx, |view, cx| view.drag(event, cx)).ok();
+                    }
+                });
+                let releasing = this.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                        releasing.update(cx, |view, cx| view.release(cx)).ok();
+                    }
+                });
             },
         )
         .size_full();
         let cards: Vec<Div> = self
             .node_cards()
             .iter()
-            .map(|card| render_card(card, view.zoom, &palette, cx))
+            .map(|card| {
+                let selected = self.selected.as_deref() == Some(card.id.as_str());
+                render_card(card, view.zoom, selected, &palette, cx)
+            })
             .collect();
 
-        root.child(
-            div()
-                .debug_selector(|| "diagram-canvas".into())
-                .absolute()
-                .size_full()
-                .child(background),
-        )
-        .children(cards)
-        .child(render_controls(&palette))
+        root.on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_pinch(cx.listener(|this, event, _, cx| this.pinch(event, cx)))
+            .child(
+                div()
+                    .debug_selector(|| "diagram-canvas".into())
+                    .absolute()
+                    .size_full()
+                    .child(background),
+            )
+            .children(cards)
+            .child(render_controls(&palette, cx))
+            .child(render_toolbar(&palette, cx))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use std::path::PathBuf;
 
-    fn init(cx: &mut TestAppContext) {
+    pub(crate) fn init(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);
@@ -401,7 +635,8 @@ mod tests {
         });
     }
 
-    /// The view only keeps the store for later saves; these tests never write.
+    /// A store on a directory that does not exist. Nothing is ever written there: a save first
+    /// loads the diagram's file, which is missing.
     fn store() -> DiagramStore {
         DiagramStore::new(PathBuf::from("diagrams-these-tests-never-write"))
     }
@@ -512,5 +747,252 @@ mod tests {
         assert_eq!(opened_with(at(5., 7., 10.), cx), at(5., 7., 3.));
         assert_eq!(opened_with(at(5., 7., 0.05), cx), at(5., 7., 0.2));
         assert_eq!(opened_with(at(5., 7., 1.5), cx), at(5., 7., 1.5));
+    }
+
+    #[gpui::test]
+    fn a_corrupt_viewport_applied_to_an_open_view_is_normalised(cx: &mut TestAppContext) {
+        init(cx);
+        let view = cx.new(|cx| DiagramView::new(Diagram::new("Open"), store(), cx));
+        let applied = |viewport: Viewport, cx: &mut TestAppContext| {
+            view.update(cx, |view, cx| {
+                view.set_viewport(viewport, cx);
+                view.viewport()
+            })
+        };
+        let at = |x: f32, y: f32, zoom: f32| Viewport { x, y, zoom };
+
+        for zoom in [0., f32::NAN, f32::INFINITY] {
+            assert_eq!(applied(at(5., 7., zoom), cx), Viewport::default(), "{zoom}");
+        }
+        assert_eq!(applied(at(f32::NAN, 7., 1.), cx), Viewport::default());
+        assert_eq!(applied(at(5., 7., 10.), cx), at(5., 7., MAX_ZOOM));
+        assert_eq!(applied(at(5., 7., 0.01), cx), at(5., 7., MIN_ZOOM));
+    }
+
+    #[test]
+    fn the_drawn_node_size_is_the_size_auto_layout_spaces_for() {
+        assert_eq!(geometry::NODE_SIZE.width, orchestrator::diagram::NODE_WIDTH);
+        assert_eq!(
+            geometry::NODE_SIZE.height,
+            orchestrator::diagram::NODE_HEIGHT
+        );
+    }
+
+    /// A store in a fresh directory, holding `diagram`, for tests that let a save happen.
+    pub(crate) fn saved(diagram: &Diagram) -> (tempfile::TempDir, DiagramStore) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DiagramStore::new(directory.path().to_path_buf());
+        store.save(diagram).unwrap();
+        (directory, store)
+    }
+
+    /// "plan" at the origin and "build" to its lower right, both drawn at zoom 1.
+    pub(crate) fn two_nodes() -> Diagram {
+        let mut diagram = Diagram::new("Interaction");
+        let plan = diagram.add_node("Plan", 0., 0.);
+        let build = diagram.add_node("Build", 400., 200.);
+        diagram.connect(&plan, &build).unwrap();
+        diagram
+    }
+
+    pub(crate) fn at(x: f32, y: f32) -> gpui::Point<Pixels> {
+        point(px(x), px(y))
+    }
+
+    /// A point on the background, away from every node and the controls.
+    pub(crate) const BACKGROUND: (f32, f32) = (300., 400.);
+
+    pub(crate) fn scroll(
+        position: gpui::Point<Pixels>,
+        dx: f32,
+        dy: f32,
+        modifiers: gpui::Modifiers,
+    ) -> gpui::ScrollWheelEvent {
+        gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(dx), px(dy))),
+            modifiers,
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    async fn fit_on_a_diagram_with_one_node_and_on_none_does_not_produce_nan(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let finite = |viewport: Viewport| {
+            viewport.x.is_finite() && viewport.y.is_finite() && viewport.zoom.is_finite()
+        };
+
+        // Not drawn yet, so the view has no size.
+        let mut lone = Diagram::new("Lone");
+        lone.add_node("Only", 500., 300.);
+        let unsized_view = cx.new(|cx| DiagramView::new(lone.clone(), store(), cx));
+        let fitted = unsized_view.update(cx, |view, cx| {
+            view.fit_to_window(cx);
+            view.viewport()
+        });
+        assert!(finite(fitted), "{fitted:?}");
+
+        let empty = cx.new(|cx| DiagramView::new(Diagram::new("Empty"), store(), cx));
+        let fitted = empty.update(cx, |view, cx| {
+            view.fit_to_window(cx);
+            view.viewport()
+        });
+        assert!(finite(fitted), "{fitted:?}");
+        assert_eq!(fitted, Viewport::default());
+
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(lone, store(), cx));
+        cx.run_until_parked();
+        let fitted = view.update(cx, |view, cx| {
+            view.fit_to_window(cx);
+            view.viewport()
+        });
+        cx.run_until_parked();
+        assert!(finite(fitted), "{fitted:?}");
+        assert!(fitted.zoom <= 1., "{fitted:?}");
+        // The lone node sits in the middle of the view.
+        let area = cx.debug_bounds("diagram-canvas").unwrap();
+        let card = cx.debug_bounds("diagram-node-only").unwrap();
+        assert!(
+            (card.center().x - area.center().x).abs() <= px(1.),
+            "{card:?} in {area:?}"
+        );
+        assert!(
+            (card.center().y - area.center().y).abs() <= px(1.),
+            "{card:?} in {area:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_viewport_is_saved_once_after_a_burst_of_pans(cx: &mut TestAppContext) {
+        use crate::interaction::SAVE_DELAY;
+        use std::time::Duration;
+
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (_directory, store) = saved(&diagram);
+        let disk = DiagramStore::new(_directory.path().to_path_buf());
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let saves = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.saves());
+        let (x, y) = BACKGROUND;
+        let step = Duration::from_millis(300);
+
+        for _ in 0..3 {
+            cx.simulate_event(scroll(at(x, y), 10., 5., gpui::Modifiers::none()));
+            cx.executor().advance_clock(step);
+            cx.run_until_parked();
+        }
+        assert_eq!(saves(cx), 0, "every pan restarts the delay");
+        assert_eq!(disk.load(&id).unwrap().viewport, Viewport::default());
+
+        // Just short of the delay after the last pan.
+        cx.executor()
+            .advance_clock(SAVE_DELAY - step - Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(saves(cx), 0);
+
+        cx.executor().advance_clock(Duration::from_millis(2));
+        cx.run_until_parked();
+        assert_eq!(saves(cx), 1);
+        let shown = view.read_with(cx, |view, _| view.viewport());
+        assert_eq!(
+            shown,
+            Viewport {
+                x: 30.,
+                y: 15.,
+                zoom: 1.
+            }
+        );
+        assert_eq!(disk.load(&id).unwrap().viewport, shown);
+
+        cx.executor().advance_clock(SAVE_DELAY * 4);
+        cx.run_until_parked();
+        assert_eq!(saves(cx), 1, "nothing changed since");
+    }
+
+    #[gpui::test]
+    async fn saving_keeps_a_title_renamed_from_the_panel(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, store) = saved(&diagram);
+        let disk = DiagramStore::new(directory.path().to_path_buf());
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+
+        disk.rename(&id, "Renamed").unwrap();
+        let (x, y) = BACKGROUND;
+        cx.simulate_event(scroll(at(x, y), 10., 5., gpui::Modifiers::none()));
+        cx.executor().advance_clock(crate::interaction::SAVE_DELAY);
+        cx.run_until_parked();
+
+        let on_disk = disk.load(&id).unwrap();
+        assert_eq!(on_disk.title, "Renamed");
+        assert_eq!(on_disk.viewport.x, 10.);
+        let tab = view.read_with(cx, |view, cx| view.tab_content_text(0, cx));
+        assert_eq!(tab.as_ref(), "Renamed");
+    }
+
+    #[gpui::test]
+    async fn the_toolbar_fits_and_lays_out_without_clearing_the_selection(cx: &mut TestAppContext) {
+        let mut diagram = Diagram::new("Layout");
+        let a = diagram.add_node("A", 0., 0.);
+        let b = diagram.add_node("B", 0., 0.);
+        let c = diagram.add_node("C", 0., 0.);
+        diagram.connect(&a, &b).unwrap();
+        diagram.connect(&a, &c).unwrap();
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let none = gpui::Modifiers::none();
+        // All three nodes are stacked; "c" is drawn last, on top.
+        cx.simulate_click(at(120., 30.), none);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string))
+                .as_deref(),
+            Some("c")
+        );
+
+        let button = cx.debug_bounds("diagram-auto-layout").unwrap();
+        cx.simulate_click(button.center(), none);
+        cx.run_until_parked();
+        let nodes = view.read_with(cx, |view, _| view.diagram.nodes.clone());
+        assert!(nodes[0].x < nodes[1].x, "{nodes:?}");
+        assert!(
+            (nodes[1].y - nodes[2].y).abs() >= geometry::NODE_SIZE.height,
+            "{nodes:?}"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string))
+                .as_deref(),
+            Some("c")
+        );
+
+        view.update(cx, |view, cx| {
+            view.set_viewport(
+                Viewport {
+                    x: 900.,
+                    y: 900.,
+                    zoom: 2.,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("diagram-fit-view").unwrap();
+        cx.simulate_click(button.center(), none);
+        cx.run_until_parked();
+        let fitted = view.read_with(cx, |view, _| view.viewport());
+        assert!(fitted.zoom <= 1., "{fitted:?}");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string))
+                .as_deref(),
+            Some("c")
+        );
     }
 }

@@ -1,9 +1,12 @@
 {
+  "Auto layout": "Xếp lại",
   "Couldn't create a diagram: {error}": "Không thể tạo sơ đồ: {error}",
   "Couldn't delete the diagram: {error}": "Không thể xóa sơ đồ: {error}",
   "Couldn't open the diagram: {error}": "Không thể mở sơ đồ: {error}",
   "Couldn't rename the diagram: {error}": "Không thể đổi tên sơ đồ: {error}",
+  "Couldn't save the diagram: {error}": "Không thể lưu sơ đồ: {error}",
   "Diagrams": "Sơ đồ",
+  "Fit view": "Vừa khung",
   "New Diagram": "Tạo sơ đồ",
   "New diagram": "Sơ đồ mới",
   "No diagrams yet.": "Chưa có sơ đồ nào.",

@@ -44,6 +44,8 @@ pub const CONTROLS_MARGIN: f32 = 15.0;
 pub const CONTROL_BUTTON_SIZE: f32 = 26.0;
 /// Border between two control buttons.
 pub const CONTROL_SEPARATOR_WIDTH: f32 = 1.0;
+/// Space around and between the buttons of the toolbar in the top right corner.
+pub const TOOLBAR_PADDING: f32 = 4.0;
 
 /// The colors of a diagram, taken from the active theme.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +59,7 @@ pub struct Palette {
     pub handle_border: Hsla,
     pub controls_background: Hsla,
     pub controls_separator: Hsla,
+    pub controls_hover: Hsla,
 }
 
 impl Palette {
@@ -72,6 +75,7 @@ impl Palette {
             handle_border: colors.text_muted,
             controls_background: colors.elevated_surface_background,
             controls_separator: colors.border_variant,
+            controls_hover: colors.element_hover,
         }
     }
 }

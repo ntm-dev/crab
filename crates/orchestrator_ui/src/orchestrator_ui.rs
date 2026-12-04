@@ -1,4 +1,5 @@
 pub mod geometry;
+mod interaction;
 mod panel;
 pub mod style;
 mod view;
