@@ -622,6 +622,113 @@ pub fn arrow_head(end: Point, tangent: Point) -> [Point; 3] {
     ]
 }
 
+/// Chords per rounded corner when a rounded rectangle is sampled into a polyline.
+const CORNER_STEPS: usize = 8;
+
+/// The outline of `bounds` with corners of `radius`, as a closed polyline (the first point is not
+/// repeated at the end), clockwise from the top left corner. Empty for a rectangle with no area.
+pub(crate) fn rounded_outline(bounds: &Rect, radius: f32) -> Vec<Point> {
+    let Rect { origin, size } = *bounds;
+    if !(size.width > 0.) || !(size.height > 0.) {
+        return Vec::new();
+    }
+    let radius = radius.clamp(0., size.width.min(size.height) / 2.);
+    let (left, top) = (origin.x, origin.y);
+    let (right, bottom) = (left + size.width, top + size.height);
+    // Corner centers with the angle each arc starts at, clockwise on screen (y down).
+    let corners = [
+        (left + radius, top + radius, std::f32::consts::PI),
+        (right - radius, top + radius, -std::f32::consts::FRAC_PI_2),
+        (right - radius, bottom - radius, 0.),
+        (left + radius, bottom - radius, std::f32::consts::FRAC_PI_2),
+    ];
+    let mut points = Vec::new();
+    for (center_x, center_y, start) in corners {
+        if radius == 0. {
+            points.push(point(center_x, center_y));
+            continue;
+        }
+        for step in 0..=CORNER_STEPS {
+            let angle = start + std::f32::consts::FRAC_PI_2 * step as f32 / CORNER_STEPS as f32;
+            points.push(point(
+                center_x + radius * angle.cos(),
+                center_y + radius * angle.sin(),
+            ));
+        }
+    }
+    points
+}
+
+/// The outline of `bounds` (see [`rounded_outline`]) cut into dashes `dash` long with `gap`
+/// between them, as one polyline per dash. `phase` slides the dashes along the outline, so a
+/// growing phase makes them travel clockwise. The pattern is stretched a little so that a whole
+/// number of dashes fits the loop: it has no seam. Empty when there is no outline or no dash.
+pub(crate) fn dashed_outline(
+    bounds: &Rect,
+    radius: f32,
+    dash: f32,
+    gap: f32,
+    phase: f32,
+) -> Vec<Vec<Point>> {
+    let outline = rounded_outline(bounds, radius);
+    if outline.len() < 2 || !(dash > 0.) || !(gap >= 0.) || !phase.is_finite() {
+        return Vec::new();
+    }
+    // The sides of the closed loop, with where each starts along it.
+    let mut sides: Vec<(Point, Point, f32)> = Vec::with_capacity(outline.len());
+    let mut length = 0.;
+    for index in 0..outline.len() {
+        let (from, to) = (outline[index], outline[(index + 1) % outline.len()]);
+        sides.push((from, to, length));
+        length += (to.x - from.x).hypot(to.y - from.y);
+    }
+    if !(length > 0.) {
+        return Vec::new();
+    }
+    let period = dash + gap;
+    let count = (length / period).round().max(1.);
+    let stretch = length / (count * period);
+    let (dash, period) = (dash * stretch, period * stretch);
+
+    let at = |distance: f32| -> Point {
+        let (from, to, start) = sides
+            .iter()
+            .rev()
+            .find(|(_, _, start)| *start <= distance)
+            .copied()
+            .unwrap_or(sides[0]);
+        let side = (to.x - from.x).hypot(to.y - from.y);
+        let along = if side > 0. {
+            ((distance - start) / side).clamp(0., 1.)
+        } else {
+            0.
+        };
+        point(
+            from.x + (to.x - from.x) * along,
+            from.y + (to.y - from.y) * along,
+        )
+    };
+    let mut dashes = Vec::new();
+    // The dash that starts before the loop does is cut there and continues at its end.
+    let mut start = phase.rem_euclid(period) - period;
+    while start < length {
+        let (from, to) = (start.max(0.), (start + dash).min(length));
+        if to > from {
+            let mut points = vec![at(from)];
+            points.extend(
+                sides
+                    .iter()
+                    .filter(|(_, _, start)| *start > from && *start < to)
+                    .map(|(vertex, _, _)| *vertex),
+            );
+            points.push(at(to));
+            dashes.push(points);
+        }
+        start += period;
+    }
+    dashes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +736,89 @@ mod tests {
 
     fn pt(x: f32, y: f32) -> Point {
         Point { x, y }
+    }
+
+    fn polyline_length(points: &[Point]) -> f32 {
+        points
+            .windows(2)
+            .map(|pair| (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y))
+            .sum()
+    }
+
+    fn rect(width: f32, height: f32) -> Rect {
+        Rect {
+            origin: pt(10., 20.),
+            size: Size { width, height },
+        }
+    }
+
+    #[test]
+    fn a_dashed_outline_covers_dash_over_period_of_the_loop() {
+        // 100 by 50 with square corners is 300 around: 30 periods of 10, 6 of each lit.
+        for phase in [0., 3., 7.5, 123.4, -4.] {
+            let dashes = dashed_outline(&rect(100., 50.), 0., 6., 4., phase);
+            let total: f32 = dashes.iter().map(|dash| polyline_length(dash)).sum();
+            assert!((total - 180.).abs() < 0.01, "phase {phase}: {total}");
+            assert!(dashes.iter().all(|dash| dash.len() >= 2));
+        }
+        // Rounded corners: dash/period of the sampled loop whatever the phase.
+        let bounds = rect(240., 88.);
+        let outline = rounded_outline(&bounds, 8.);
+        let (last, first) = (outline[outline.len() - 1], outline[0]);
+        let around = polyline_length(&outline) + (first.x - last.x).hypot(first.y - last.y);
+        for phase in [0., 1., 5.5] {
+            let dashes = dashed_outline(&bounds, 8., 6., 4., phase);
+            let total: f32 = dashes.iter().map(|dash| polyline_length(dash)).sum();
+            assert!((total - around * 0.6).abs() < 0.1, "{total} of {around}");
+        }
+    }
+
+    #[test]
+    fn the_phase_moves_the_dashes_along_the_loop_and_a_period_brings_them_back() {
+        let bounds = rect(100., 50.);
+        let dashes = |phase: f32| dashed_outline(&bounds, 0., 6., 4., phase);
+        assert_ne!(dashes(0.), dashes(2.));
+        assert_eq!(dashes(0.)[0][0], pt(10., 20.), "starts at the first corner");
+        assert_eq!(dashes(2.)[0][0], pt(12., 20.), "moved 2 clockwise");
+        let (zero, period) = (dashes(0.), dashes(10.));
+        assert_eq!(zero.len(), period.len());
+        for (a, b) in zero.iter().flatten().zip(period.iter().flatten()) {
+            assert!((a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn the_outline_is_a_closed_loop_and_the_dashes_lie_on_it() {
+        let bounds = rect(100., 50.);
+        let outline = rounded_outline(&bounds, 8.);
+        assert_eq!(outline.len(), 4 * (CORNER_STEPS + 1));
+        for point in &outline {
+            assert!(point.x >= 10. - 0.01 && point.x <= 110.01, "{point:?}");
+            assert!(point.y >= 20. - 0.01 && point.y <= 70.01, "{point:?}");
+        }
+        // Closed: the loop's last side runs from the last point back to the first, both on
+        // the left edge.
+        assert!((outline[0].x - 10.).abs() < 0.01);
+        assert!((outline[outline.len() - 1].x - 10.).abs() < 0.01);
+        for dash in dashed_outline(&bounds, 0., 6., 4., 3.) {
+            for point in dash {
+                let on_x = (point.x - 10.).abs() < 0.01 || (point.x - 110.).abs() < 0.01;
+                let on_y = (point.y - 20.).abs() < 0.01 || (point.y - 70.).abs() < 0.01;
+                assert!(on_x || on_y, "{point:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dashed_outline_without_area_or_dash_is_empty() {
+        assert!(dashed_outline(&rect(0., 50.), 8., 6., 4., 0.).is_empty());
+        assert!(dashed_outline(&rect(50., 0.), 8., 6., 4., 0.).is_empty());
+        assert!(dashed_outline(&rect(-5., -5.), 8., 6., 4., 0.).is_empty());
+        assert!(dashed_outline(&rect(50., 50.), 8., 0., 4., 0.).is_empty());
+        assert!(dashed_outline(&rect(50., 50.), 8., 6., 4., f32::NAN).is_empty());
+        // A radius larger than the box is clamped, not a panic.
+        assert!(!dashed_outline(&rect(10., 10.), 99., 6., 4., 0.).is_empty());
+        assert!(rounded_outline(&Rect::default(), 8.).is_empty());
     }
 
     fn node(id: &str, x: f32, y: f32) -> Node {

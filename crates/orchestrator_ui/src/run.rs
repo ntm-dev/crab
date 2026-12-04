@@ -8,7 +8,7 @@
 
 use crate::{
     node_chat::{AgentChatOpener, ChatOpener},
-    style::{NODE_PADDING, node_border},
+    style::{NODE_BORDER_WIDTH, NODE_PADDING, node_border},
     view::{DiagramView, NodeBadge, NodeStatus, node_status_color},
 };
 use agent_chat::RunHandle;
@@ -165,11 +165,23 @@ pub(crate) fn node_run(run: &Run, id: &str) -> Option<NodeRun> {
     Some(NodeRun { status, badges })
 }
 
-/// Border color and width of a card: the selection wins, then the status of its task.
-pub(crate) fn card_border(selected: bool, status: Option<NodeStatus>, cx: &App) -> (Hsla, f32) {
-    match status {
-        Some(status) if !selected => (node_status_color(status, cx), NODE_STATUS_BORDER_WIDTH),
-        _ => node_border(selected, cx),
+/// Border color and width of a card: the selection wins, then the status of its task while it is
+/// in a run (not `Idle`), then the node's `color`, then the theme's.
+pub(crate) fn card_border(
+    selected: bool,
+    status: Option<NodeStatus>,
+    color: Option<Hsla>,
+    cx: &App,
+) -> (Hsla, f32) {
+    if selected {
+        return node_border(true, cx);
+    }
+    match (status, color) {
+        (Some(status), _) if status != NodeStatus::Idle => {
+            (node_status_color(status, cx), NODE_STATUS_BORDER_WIDTH)
+        }
+        (_, Some(color)) => (color, NODE_BORDER_WIDTH),
+        _ => node_border(false, cx),
     }
 }
 
@@ -522,6 +534,145 @@ mod tests {
         assert_eq!(running, ["plan"], "the task still runs");
     }
 
+    /// The border color the card of "plan" is drawn with (the `Div`'s own style).
+    fn drawn_border(
+        view: &Entity<DiagramView>,
+        selected: bool,
+        status: Option<NodeStatus>,
+        cx: &mut VisualTestContext,
+    ) -> Option<Hsla> {
+        use crate::{appearance::palette_with, style::Palette, view::render_card};
+        view.read_with(cx, |view, cx| {
+            let card = view.node_cards()[0].clone();
+            let palette = palette_with(&view.diagram.settings, Palette::from_theme(cx));
+            let run = status.map(|status| NodeRun {
+                status,
+                badges: Vec::new(),
+            });
+            render_card(&card, 1., selected, run.as_ref(), &palette, cx)
+                .style()
+                .border_color
+        })
+    }
+
+    #[gpui::test]
+    async fn a_nodes_color_is_the_border_of_a_card_that_is_not_in_a_run(cx: &mut TestAppContext) {
+        init(cx);
+        let mut diagram = runnable();
+        diagram.nodes[0].color = Some("#ff0072".into());
+        let (_directory, store) = saved(&diagram);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let pink = Some(crate::appearance::parse_color("#ff0072").unwrap());
+
+        // The regression: no run at all, and the border stayed the theme's.
+        assert_eq!(drawn_border(&view, false, None, cx), pink);
+        assert_eq!(drawn_border(&view, false, Some(NodeStatus::Idle), cx), pink);
+        // The width is the plain one, not the status one.
+        let (_, width) = cx.update(|_, cx| card_border(false, None, pink, cx));
+        assert_eq!(width, crate::style::NODE_BORDER_WIDTH);
+
+        // Selection wins, then the status of a task in a run.
+        let selected = cx.update(|_, cx| node_border(true, cx).0);
+        assert_eq!(drawn_border(&view, true, None, cx), Some(selected));
+        for status in [
+            NodeStatus::Blocked,
+            NodeStatus::Ready,
+            NodeStatus::Done,
+            NodeStatus::Failed,
+        ] {
+            let color = cx.update(|_, cx| node_status_color(status, cx));
+            assert_eq!(drawn_border(&view, false, Some(status), cx), Some(color), "{status:?}");
+        }
+
+        // A node with no color of its own has the diagram's, and with none the theme's.
+        let build_border = cx.update(|_, cx| node_border(false, cx).0);
+        view.update(cx, |view, cx| {
+            view.change_settings(|settings| settings.node_color = Some("#3b82f6".into()), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn_border(&view, false, None, cx), pink, "its own color first");
+        view.update(cx, |view, cx| {
+            view.set_node_color("plan", None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            drawn_border(&view, false, None, cx),
+            Some(crate::appearance::parse_color("#3b82f6").unwrap()),
+            "the diagram's default"
+        );
+        view.update(cx, |view, cx| {
+            view.change_settings(|settings| settings.node_color = None, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn_border(&view, false, None, cx), Some(build_border), "the theme's");
+    }
+
+    #[gpui::test]
+    async fn a_running_card_has_a_dashed_border_and_a_finished_one_a_solid_one(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let (_directory, store) = saved(&runnable());
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(runnable(), store, cx));
+        cx.run_until_parked();
+        let dashed = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                (view.running_cards(cx).len(), view.glowing_cards(cx).len(), view.wants_animation_frames(cx))
+            })
+        };
+        assert_eq!(dashed(cx), (0, 0, false), "no run, no dashes");
+
+        view.update(cx, |view, cx| {
+            view.show_run(run_with_plan(Status::Running, 1, None), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(dashed(cx), (1, 1, true), "dashes that move");
+        assert_eq!(
+            drawn_border(&view, false, Some(NodeStatus::Running), cx),
+            Some(gpui::transparent_black()),
+            "the card's own border is hidden: the dashes are the border"
+        );
+        let running = cx.update(|_, cx| node_status_color(NodeStatus::Running, cx));
+        let palette = cx.update(|_, cx| crate::style::Palette::from_theme(cx));
+        assert_eq!(palette.flow_dot, running, "the dashes are drawn in the Running color");
+
+        // Animation off: the dashes stay, and nothing asks for another frame.
+        view.update(cx, |view, cx| {
+            view.change_settings(|settings| settings.animation = false, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(dashed(cx), (1, 0, false), "still dashed, no frames requested");
+
+        // Done: solid, in the status color.
+        view.update(cx, |view, cx| {
+            view.show_run(run_with_plan(Status::Done, 1, None), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(dashed(cx), (0, 0, false));
+        let done = cx.update(|_, cx| node_status_color(NodeStatus::Done, cx));
+        assert_eq!(drawn_border(&view, false, Some(NodeStatus::Done), cx), Some(done));
+    }
+
+    #[gpui::test]
+    async fn a_two_line_title_and_the_prompt_fit_in_the_default_card(cx: &mut TestAppContext) {
+        init(cx);
+        let mut diagram = runnable();
+        diagram.nodes[0].title =
+            "A rather long task title that has to wrap onto a second line and then some more".into();
+        let (_directory, store) = saved(&diagram);
+        let (_view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        assert_eq!(crate::style::NODE_FONT_SIZE, 12. + 2., "two units bigger than xyflow's");
+        let card = cx.debug_bounds("diagram-node-plan").unwrap();
+        let title = cx.debug_bounds("diagram-node-title-plan").unwrap();
+        let prompt = cx.debug_bounds("diagram-node-prompt-plan").unwrap();
+        assert!(title.size.height <= px(2. * 14. * 1.7), "at most two lines: {title:?}");
+        assert!(title.size.height > px(14. * 1.7), "and it does wrap: {title:?}");
+        assert!(title.bottom() <= prompt.top(), "{title:?} {prompt:?}");
+        assert!(title.top() >= card.top() && prompt.bottom() <= card.bottom(), "{card:?}");
+    }
+
     #[gpui::test]
     async fn node_colors_follow_the_runs_task_status(cx: &mut TestAppContext) {
         init(cx);
@@ -531,7 +682,7 @@ mod tests {
         let border_of = |id: &str, cx: &mut VisualTestContext| {
             view.read_with(cx, |view, cx| {
                 let status = view.node_run(id, cx).map(|run| run.status);
-                card_border(view.selected() == Some(id), status, cx)
+                card_border(view.selected() == Some(id), status, None, cx)
             })
         };
         let plain = cx.update(|_, cx| node_border(false, cx));

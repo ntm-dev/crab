@@ -3,7 +3,7 @@
 //! Each edit goes through [`DiagramView::edit`], so it is saved like any other change.
 
 use crate::{
-    appearance::{Face, NODE_ICONS, PickerTarget, choice_row, swatch},
+    appearance::{PickerTarget, choice_row, node_icon},
     style::{
         CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
         INSPECTOR_PADDING, INSPECTOR_PROMPT_MAX_LINES, INSPECTOR_PROMPT_MIN_LINES, INSPECTOR_WIDTH,
@@ -103,6 +103,17 @@ impl DiagramView {
         if stale {
             self.editing.picker = None;
         }
+        // The icon grid is the selected node's: it goes with the inspector or its node.
+        if self.editing.icon_grid.is_some()
+            && self
+                .editing
+                .inspector
+                .as_ref()
+                .map(|inspector| &inspector.node)
+                != node.as_ref().map(|node| &node.id)
+        {
+            self.editing.icon_grid = None;
+        }
         match node {
             None => self.editing.inspector = None,
             Some(node)
@@ -172,25 +183,12 @@ impl DiagramView {
             palette,
             cx,
         );
-        let icon_choices: Vec<_> = std::iter::once(None)
-            .chain(NODE_ICONS.iter().map(|(key, icon)| Some((*key, *icon))))
-            .enumerate()
-            .map(|(index, choice)| {
-                let node_id = id.clone();
-                let key = choice.map(|(key, _)| key.to_string());
-                let chosen = node.icon == key;
-                let face = choice.map_or(Face::Nothing, |(_, icon)| Face::Icon(icon));
-                swatch(
-                    format!("diagram-inspector-icon-{index}"),
-                    face,
-                    chosen,
-                    palette,
-                )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.set_node_icon(&node_id, key.clone(), cx)
-                }))
-            })
-            .collect();
+        let icon_button = self.icon_button(
+            &id,
+            node.icon.as_deref().and_then(node_icon),
+            palette,
+            cx,
+        );
 
         let chat_buttons = self.render_node_chat_buttons(&id, cx);
         let delete = Button::new("diagram-inspector-delete", t!("Delete node"))
@@ -231,7 +229,7 @@ impl DiagramView {
                 )
                 .child(choice_row(t!("Color"), [color_button]))
                 .child(choice_row(t!("Background"), [background_button]))
-                .child(choice_row(t!("Icon"), icon_choices))
+                .child(choice_row(t!("Icon"), [icon_button]))
                 .child(field(t!("Prompt"), &inspector.prompt, palette))
                 .child(chat_buttons)
                 .child(
@@ -252,7 +250,7 @@ mod tests {
             tests::{at, init, saved, two_nodes},
         },
     };
-    use gpui::{Focusable as _, Modifiers, TestAppContext};
+    use gpui::{Focusable as _, Modifiers, TestAppContext, px};
     use orchestrator::DiagramStore;
 
     #[gpui::test]
@@ -357,16 +355,21 @@ mod tests {
         cx.simulate_click(swatch.center(), Modifiers::none());
         cx.run_until_parked();
         assert!(cx.debug_bounds("color-picker").is_none());
-        // The first icon is none; the second is "chat".
-        let chat = cx.debug_bounds("diagram-inspector-icon-1").expect("chat");
-        cx.simulate_click(chat.center(), Modifiers::none());
+        // The icon button opens the grid; the first cell is none, the second the first icon.
+        let button = cx.debug_bounds("diagram-inspector-icon").expect("icon button");
+        cx.simulate_click(button.center(), Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(node(cx), (Some("#ff0072".into()), Some("chat".into())));
+        let first = crate::appearance::icon_key(crate::appearance::grid_icons()[0]);
+        let cell = cx.debug_bounds("diagram-icon-grid-1").expect("the first icon");
+        cx.simulate_click(cell.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-icon-grid").is_none(), "choosing closes the grid");
+        assert_eq!(node(cx), (Some("#ff0072".into()), Some(first.into())));
         cx.executor().advance_clock(SAVE_DELAY);
         cx.run_until_parked();
         let on_disk = disk.load(&id).unwrap();
         assert_eq!(on_disk.nodes[0].color.as_deref(), Some("#ff0072"));
-        assert_eq!(on_disk.nodes[0].icon.as_deref(), Some("chat"));
+        assert_eq!(on_disk.nodes[0].icon.as_deref(), Some(first));
         assert_eq!(on_disk.nodes[1].color, None, "only the selected node");
 
         // The picker's Default button and the first icon clear them again.
@@ -377,7 +380,10 @@ mod tests {
         cx.simulate_click(default.center(), Modifiers::none());
         cx.run_until_parked();
         assert!(cx.debug_bounds("color-picker").is_none());
-        let none = cx.debug_bounds("diagram-inspector-icon-0").unwrap();
+        let button = cx.debug_bounds("diagram-inspector-icon").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        let none = cx.debug_bounds("diagram-icon-grid-0").unwrap();
         cx.simulate_click(none.center(), Modifiers::none());
         cx.run_until_parked();
         assert_eq!(node(cx), (None, None));
@@ -445,6 +451,196 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("color-picker").is_none());
+    }
+
+    #[gpui::test]
+    async fn the_inspector_rows_and_the_settings_put_background_after_color(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = two_nodes();
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        cx.simulate_click(at(120., 30.), Modifiers::none());
+        cx.run_until_parked();
+        let top = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"))
+                .top()
+        };
+        let (color, background, icon) = (
+            top("diagram-inspector-color", cx),
+            top("diagram-inspector-background", cx),
+            top("diagram-inspector-icon", cx),
+        );
+        assert!(color < background && background < icon, "Color, Background, Icon");
+
+        view.update(cx, |view, cx| view.toggle_settings(cx));
+        cx.run_until_parked();
+        let (color, background) = (
+            top("diagram-setting-node-color", cx),
+            top("diagram-setting-node-background", cx),
+        );
+        assert!(color < background, "Default node color, then Default node background");
+    }
+
+    #[gpui::test]
+    async fn the_icon_button_opens_a_scrolling_grid_of_every_icon(cx: &mut TestAppContext) {
+        use crate::appearance::{ICON_GRID_CELL, grid_icons, icon_key};
+
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, store) = saved(&diagram);
+        let disk = DiagramStore::new(directory.path().to_path_buf());
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        cx.simulate_click(at(120., 30.), Modifiers::none());
+        cx.run_until_parked();
+        let icon = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.diagram.nodes[0].icon.clone())
+        };
+
+        // Closed: only the button, which is a single cell wide.
+        assert!(cx.debug_bounds("diagram-icon-grid").is_none());
+        assert!(cx.debug_bounds("diagram-inspector-icon-1").is_none(), "no icon row any more");
+        let button = cx.debug_bounds("diagram-inspector-icon").expect("the button");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+
+        // Open: about 8 columns by 6 rows are visible, and every icon has a cell.
+        let scroll = cx.debug_bounds("diagram-icon-grid-scroll").expect("the grid");
+        assert_eq!(scroll.size.width, px(8. * ICON_GRID_CELL + 7. * 2.));
+        assert_eq!(scroll.size.height, px(6. * ICON_GRID_CELL + 5. * 2.));
+        let icons = grid_icons();
+        assert!(icons.len() > 100, "all of them, not a dozen");
+        let cell_id = |index: usize| -> &'static str {
+            Box::leak(format!("diagram-icon-grid-{index}").into_boxed_str())
+        };
+        assert!(cx.debug_bounds(cell_id(icons.len())).is_some());
+        assert!(cx.debug_bounds(cell_id(icons.len() + 1)).is_none());
+        let (first, second) = (
+            cx.debug_bounds("diagram-icon-grid-0").unwrap(),
+            cx.debug_bounds("diagram-icon-grid-1").unwrap(),
+        );
+        assert_eq!(first.size, gpui::size(px(ICON_GRID_CELL), px(ICON_GRID_CELL)), "square cells");
+        assert!(second.left() > first.left() && second.top() == first.top());
+        let ninth = cx.debug_bounds("diagram-icon-grid-8").unwrap();
+        assert!(ninth.top() > first.top() && ninth.left() == first.left(), "8 columns");
+
+        // The wheel scrolls it: the first row moves up.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: scroll.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-100.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let scrolled = cx.debug_bounds("diagram-icon-grid-0").unwrap();
+        assert!(scrolled.top() < first.top(), "scrolled up by the wheel");
+
+        // Escape closes it and keeps the inspector.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-icon-grid").is_none());
+        assert!(cx.debug_bounds("diagram-inspector").is_some());
+
+        // A press outside closes it as well, and the button toggles it.
+        let button = cx.debug_bounds("diagram-inspector-icon").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-icon-grid").is_some());
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-icon-grid").is_none(), "the button closes it");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        let inspector = cx.debug_bounds("diagram-inspector").unwrap();
+        cx.simulate_click(inspector.origin + gpui::point(px(3.), px(3.)), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-icon-grid").is_none(), "outside closes it");
+
+        // A color picker and the grid never show together.
+        let color = cx.debug_bounds("diagram-inspector-color").unwrap();
+        cx.simulate_click(color.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_some());
+        // (The picker covers the button, so the grid is opened the way the button does.)
+        view.update_in(cx, |view, window, cx| view.toggle_icon_grid(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-icon-grid").is_some());
+        assert!(cx.debug_bounds("color-picker").is_none(), "the grid replaced the picker");
+        let color = cx.debug_bounds("diagram-inspector-color").unwrap();
+        cx.simulate_click(color.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_some());
+        assert!(cx.debug_bounds("diagram-icon-grid").is_none(), "the picker replaced the grid");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        // Choosing an icon saves its key and closes the grid; "No icon" clears it.
+        let button = cx.debug_bounds("diagram-inspector-icon").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        let cell = cx.debug_bounds("diagram-icon-grid-2").unwrap();
+        cx.simulate_click(cell.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(icon(cx).as_deref(), Some(icon_key(icons[1])));
+        assert!(cx.debug_bounds("diagram-icon-grid").is_none());
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(disk.load(&id).unwrap().nodes[0].icon.as_deref(), Some(icon_key(icons[1])));
+        let card = view.read_with(cx, |view, _| view.node_cards()[0].clone());
+        assert_eq!(card.icon, Some(icons[1]));
+        let button = cx.debug_bounds("diagram-inspector-icon").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        let none = cx.debug_bounds("diagram-icon-grid-0").unwrap();
+        cx.simulate_click(none.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(icon(cx), None, "the first cell is No icon");
+
+        // Selecting another node closes a grid left open.
+        let button = cx.debug_bounds("diagram-inspector-icon").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.select(Some(crate::Selection::Node("build".into())), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-icon-grid").is_none());
+        assert!(cx.debug_bounds("diagram-inspector").is_some());
+    }
+
+    #[gpui::test]
+    async fn an_old_icon_key_shows_its_icon_and_an_unknown_one_shows_none(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = two_nodes();
+        diagram.nodes[0].icon = Some("chat".into());
+        diagram.nodes[1].icon = Some("no-such-icon".into());
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let icons: Vec<_> =
+            view.read_with(cx, |view, _| view.node_cards().iter().map(|card| card.icon).collect());
+        assert_eq!(icons, [Some(ui::IconName::Chat), None]);
+        assert!(cx.debug_bounds("diagram-node-icon-plan").is_some());
+        assert!(cx.debug_bounds("diagram-node-icon-build").is_none());
+        // The unknown key does not break the inspector, which shows the "no icon" button.
+        cx.simulate_click(at(120., 30.), Modifiers::none());
+        view.update(cx, |view, cx| {
+            view.select(Some(crate::Selection::Node("build".into())), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-inspector-icon").is_some());
+    }
+
+    #[test]
+    fn the_no_icon_glyph_is_a_crossed_circle_not_a_dash() {
+        // A dash read as an icon named "-".
+        assert_eq!(crate::appearance::NO_ICON_GLYPH, ui::IconName::XCircle);
     }
 
     #[gpui::test]

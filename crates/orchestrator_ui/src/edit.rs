@@ -18,10 +18,10 @@ use crate::{
     interaction::CLICK_SLOP,
     view::DiagramView,
 };
-use gpui::{Context, KeyDownEvent, SharedString, Task, Window};
+use gpui::{Bounds, Context, KeyDownEvent, Pixels, SharedString, Task, Window};
 use i18n::t;
 use orchestrator::{Diagram, DiagramError, Edge, Node, Viewport};
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, cell::Cell, rc::Rc, time::Duration};
 
 /// How long a refused connection's message stays under the toolbar, unless the next press
 /// clears it sooner.
@@ -142,6 +142,9 @@ pub(crate) struct Editing {
     pub(crate) settings_open: bool,
     /// The color picker that is open under a swatch of the settings or the inspector.
     pub(crate) picker: Option<OpenPicker>,
+    /// The icon grid under the inspector's icon button, while it is open: where its button is,
+    /// as last drawn (a press on it is not "outside" the grid). Never open with a color picker.
+    pub(crate) icon_grid: Option<Rc<Cell<Bounds<Pixels>>>>,
     /// Why the last connection was refused, shown under the toolbar.
     message: Option<SharedString>,
     message_timeout: Option<Task<()>>,
@@ -658,6 +661,9 @@ impl DiagramView {
         let modifiers = keystroke.modifiers;
         match keystroke.key.as_str() {
             // The picker closes first; the settings it was opened from stay until the next one.
+            "escape" if !modifiers.modified() && self.editing.icon_grid.is_some() => {
+                self.close_icon_grid(cx)
+            }
             "escape" if !modifiers.modified() && self.editing.picker.is_some() => {
                 self.close_picker(cx)
             }

@@ -17,8 +17,13 @@ pub const NODE_BORDER_WIDTH: f32 = 1.0;
 pub const NODE_SELECTED_BORDER_WIDTH: f32 = 2.0;
 /// Inner space of a node card (`.xy-flow__node { padding: 10px }`).
 pub const NODE_PADDING: f32 = 10.0;
-/// Text size of a node title (`.xy-flow__node { font-size: 12px }`).
-pub const NODE_FONT_SIZE: f32 = 12.0;
+/// Text size of a node title: xyflow's 12 px (`.xy-flow__node { font-size: 12px }`) plus 2.
+pub const NODE_FONT_SIZE: f32 = 14.0;
+/// The dashed border of a running node: dash and gap lengths and the speed the dashes travel
+/// around the card, in world units (per second for the speed).
+pub const NODE_RUNNING_DASH: f32 = 6.0;
+pub const NODE_RUNNING_GAP: f32 = 4.0;
+pub const NODE_RUNNING_DASH_SPEED: f32 = 40.0;
 
 /// Diameter of a connection handle including its border (`.xy-flow__handle`: 6 px plus a
 /// 1 px border on each side). The area that reacts to the pointer is

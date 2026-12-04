@@ -15,12 +15,13 @@ use crate::{
     events::{self, ChangeKind, DiagramEvents},
     geometry::{self, HANDLE_RADIUS, Position, Rect, Size, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
-    run::{NodeRun, Running, card_border, render_run_badges},
+    run::{NODE_STATUS_BORDER_WIDTH, NodeRun, Running, card_border, render_run_badges},
     style::{
         CONTROL_BUTTON_SIZE, CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, DOT_DIAMETER, DOT_GAP,
         EDGE_SELECTED_STROKE_WIDTH, EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH, HANDLE_DIAMETER,
         MIN_DOT_SPACING, NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_ICON_SIZE, NODE_ICON_TILE,
-        NODE_ICON_TILE_BORDER_WIDTH, NODE_PADDING, NODE_SUBTITLE_FONT_SIZE, Palette,
+        NODE_ICON_TILE_BORDER_WIDTH, NODE_PADDING, NODE_RUNNING_DASH, NODE_RUNNING_DASH_SPEED,
+        NODE_RUNNING_GAP, NODE_SUBTITLE_FONT_SIZE, Palette,
     },
 };
 use gpui::{
@@ -473,17 +474,23 @@ impl DiagramView {
             .collect()
     }
 
-    /// The cards that glow: the running ones, unless the diagram's animation is off.
-    pub(crate) fn glowing_cards(&self, cx: &App) -> Vec<Rect> {
-        if !self.diagram.settings.animation {
-            return Vec::new();
-        }
+    /// The cards of the running nodes: their border is dashed, moving or, when animation is off,
+    /// still.
+    pub(crate) fn running_cards(&self, cx: &App) -> Vec<Rect> {
         let running = self.running_ids(cx);
         self.node_cards()
             .iter()
             .filter(|card| running.contains(&card.id))
             .map(|card| card.bounds)
             .collect()
+    }
+
+    /// The cards that glow: the running ones, unless the diagram's animation is off.
+    pub(crate) fn glowing_cards(&self, cx: &App) -> Vec<Rect> {
+        if !self.diagram.settings.animation {
+            return Vec::new();
+        }
+        self.running_cards(cx)
     }
 
     /// Whether the next frame must be asked for: something glows or flows, and neither the
@@ -790,6 +797,58 @@ fn paint_edges(
     }
 }
 
+/// The dashed border of the running cards in the "Running" color, drawn over them: the dashes
+/// travel clockwise at [`NODE_RUNNING_DASH_SPEED`] while `moving`, else they stand still.
+fn paint_running_borders(
+    bounds: Bounds<Pixels>,
+    cards: &[Rect],
+    zoom: f32,
+    moving: bool,
+    palette: &Palette,
+    window: &mut Window,
+) {
+    let width = NODE_STATUS_BORDER_WIDTH * zoom;
+    let phase = if moving {
+        Motion::now(true).phase * NODE_RUNNING_DASH_SPEED * zoom
+    } else {
+        0.
+    };
+    for card in cards {
+        // The stroke is centered on the line, so the line is half a width inside the card.
+        let inset = width / 2.;
+        let line = Rect {
+            origin: geometry::Point {
+                x: card.origin.x + inset,
+                y: card.origin.y + inset,
+            },
+            size: Size {
+                width: card.size.width - width,
+                height: card.size.height - width,
+            },
+        };
+        let radius = (NODE_CORNER_RADIUS * zoom - inset).max(0.);
+        for dash in geometry::dashed_outline(
+            &line,
+            radius,
+            NODE_RUNNING_DASH * zoom,
+            NODE_RUNNING_GAP * zoom,
+            phase,
+        ) {
+            let mut points = dash.iter();
+            let mut path = PathBuilder::stroke(px(width));
+            if let Some(start) = points.next() {
+                path.move_to(bounds.origin + pixels(*start));
+            }
+            for point in points {
+                path.line_to(bounds.origin + pixels(*point));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, palette.flow_dot);
+            }
+        }
+    }
+}
+
 /// A round connection handle centered on one side of a card, drawn over the diagram (not inside
 /// the card) at the point the hit tests use. Any handle starts a connection and receives one.
 /// `active` is the handle the pointer is on or that a connection being dragged would land on.
@@ -848,7 +907,7 @@ fn render_handle(
         )
 }
 
-fn render_card(
+pub(crate) fn render_card(
     card: &NodeCard,
     zoom: f32,
     selected: bool,
@@ -857,14 +916,12 @@ fn render_card(
     cx: &App,
 ) -> Div {
     let status = run.map(|run| run.status);
-    let (mut border_color, border_width) = card_border(selected, status, cx);
     let colors = card_colors(card, palette);
     // The node's color is the border of a card at rest; a selection or a run status wins.
-    if !selected
-        && matches!(status, None | Some(NodeStatus::Idle))
-        && let Some(color) = colors.border
-    {
-        border_color = color;
+    let (mut border_color, border_width) = card_border(selected, status, colors.border, cx);
+    if status == Some(NodeStatus::Running) {
+        // A running card's border is the dashes [`paint_running_borders`] draws over it.
+        border_color = gpui::transparent_black();
     }
     let border_width = border_width * zoom;
     let tile = card.icon.map(|icon| {
@@ -920,7 +977,8 @@ fn render_card(
                     div()
                         .debug_selector(|| format!("diagram-node-title-{}", card.id))
                         .w_full()
-                        .truncate()
+                        .overflow_hidden()
+                        .line_clamp(2)
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(NODE_FONT_SIZE * zoom))
                         .text_color(palette.node_text)
@@ -1046,6 +1104,7 @@ impl Render for DiagramView {
         });
         let running_cards = self.glowing_cards(cx);
         let animating = self.wants_animation_frames(cx);
+        let dashed_cards = self.running_cards(cx);
         let flow = self.diagram.settings.animation;
         let preview = self.connection_preview();
         let drawn_at = self.bounds.clone();
@@ -1084,6 +1143,15 @@ impl Render for DiagramView {
                 });
             },
         )
+        .size_full();
+        let zoom = view.zoom;
+        let running_borders = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_running_borders(bounds, &dashed_cards, zoom, animating, &palette, window)
+            },
+        )
+        .absolute()
         .size_full();
         let cards: Vec<Div> = self
             .node_cards()
@@ -1168,6 +1236,7 @@ impl Render for DiagramView {
                     .child(background),
             )
             .children(cards)
+            .child(running_borders)
             .children(handles)
             .children(grips)
             .child(render_controls(&palette, cx))

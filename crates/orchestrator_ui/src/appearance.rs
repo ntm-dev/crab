@@ -20,10 +20,11 @@ use gpui::{
 use i18n::t;
 use orchestrator::{DiagramSettings, Node, is_valid_color};
 use std::{cell::Cell, rc::Rc};
-use ui::{Switch, SwitchLabelPosition, ToggleState, prelude::*};
+use ui::{Switch, SwitchLabelPosition, ToggleState, Tooltip, prelude::*};
 
-/// The icons a node can have: the key saved in the diagram and the icon it shows.
-pub(crate) const NODE_ICONS: [(&str, IconName); 12] = [
+/// The keys the first versions saved for the icons they offered, and the icon each one shows.
+/// Files that hold them keep working.
+pub(crate) const LEGACY_ICON_KEYS: [(&str, IconName); 12] = [
     ("chat", IconName::Chat),
     ("sparkle", IconName::Sparkle),
     ("search", IconName::MagnifyingGlass),
@@ -38,14 +39,35 @@ pub(crate) const NODE_ICONS: [(&str, IconName); 12] = [
     ("folder", IconName::Folder),
 ];
 
-/// The icon for a saved key. An unknown key (a file from a newer version, or edited by hand)
+/// The icon for a saved key: one of the [`LEGACY_ICON_KEYS`], else the name of an [`IconName`]
+/// (what [`icon_key`] saves). An unknown key (a file from a newer version, or edited by hand)
 /// shows no icon.
 pub(crate) fn node_icon(key: &str) -> Option<IconName> {
-    NODE_ICONS
+    LEGACY_ICON_KEYS
         .iter()
         .find(|(name, _)| *name == key)
         .map(|(_, icon)| *icon)
+        .or_else(|| key.parse().ok())
 }
+
+/// The key a node saves for `icon`.
+pub(crate) fn icon_key(icon: IconName) -> &'static str {
+    icon.into()
+}
+
+/// The icons the grid offers: every one that [`icon_key`] and [`node_icon`] round trip.
+pub(crate) fn grid_icons() -> Vec<IconName> {
+    IconName::all()
+        .filter(|icon| node_icon(icon_key(*icon)) == Some(*icon))
+        .collect()
+}
+
+/// Columns of the icon grid and the rows it shows before it scrolls.
+pub(crate) const ICON_GRID_COLUMNS: usize = 8;
+pub(crate) const ICON_GRID_ROWS: usize = 6;
+/// Side of a cell of the icon grid and the gap between two, in screen pixels.
+pub(crate) const ICON_GRID_CELL: f32 = 28.;
+pub(crate) const ICON_GRID_GAP: f32 = 2.;
 
 /// A `#rrggbb` or `#rrggbbaa` string as a color. `None` for anything else.
 pub(crate) fn parse_color(text: &str) -> Option<Hsla> {
@@ -164,38 +186,45 @@ pub(crate) fn palette_with(settings: &DiagramSettings, mut palette: Palette) -> 
     palette
 }
 
-/// What a [`swatch`] shows.
-pub(crate) enum Face {
-    /// A dash: no icon.
-    Nothing,
-    Icon(IconName),
+/// The glyph of the "no icon" choice: a crossed circle, muted, so it does not read as an icon.
+pub(crate) const NO_ICON_GLYPH: IconName = IconName::XCircle;
+
+pub(crate) fn no_icon_glyph() -> Icon {
+    Icon::new(NO_ICON_GLYPH)
+        .size(IconSize::XSmall)
+        .color(Color::Muted)
 }
 
-/// A small square to choose from, marked when chosen.
-pub(crate) fn swatch(id: String, face: Face, chosen: bool, palette: &Palette) -> Stateful<Div> {
+/// A square cell of the icon grid or the button that opens it, marked when `chosen`.
+fn icon_cell(
+    id: String,
+    icon: Option<IconName>,
+    side: f32,
+    chosen: bool,
+    palette: &Palette,
+) -> Stateful<Div> {
     let selector = id.clone();
     div()
         .id(SharedString::from(id))
         .debug_selector(move || selector.clone())
-        .size(px(SWATCH_SIZE))
+        .flex_none()
+        .size(px(side))
         .flex()
         .items_center()
         .justify_center()
         .rounded_sm()
         .cursor_pointer()
+        .bg(palette.field_background)
         .border(px(if chosen { 2. } else { CONTROL_SEPARATOR_WIDTH }))
         .border_color(if chosen {
             palette.edge_selected
         } else {
             palette.controls_separator
         })
-        .map(|swatch| match face {
-            Face::Nothing => swatch
-                .bg(palette.field_background)
-                .child(Icon::new(IconName::Dash).size(IconSize::XSmall)),
-            Face::Icon(icon) => swatch
-                .bg(palette.field_background)
-                .child(Icon::new(icon).size(IconSize::XSmall)),
+        .hover(|cell| cell.bg(palette.controls_hover))
+        .child(match icon {
+            Some(icon) => Icon::new(icon).size(IconSize::Small),
+            None => no_icon_glyph(),
         })
 }
 
@@ -309,6 +338,7 @@ impl DiagramView {
             cx.notify();
             return;
         }
+        self.editing.icon_grid = None;
         let initial = self
             .color_of(&target)
             .and_then(parse_color)
@@ -423,6 +453,127 @@ impl DiagramView {
                                     },
                                 ))
                                 .child(open.picker.clone()),
+                        ),
+                    )
+                    .with_priority(1),
+                ),
+            )
+    }
+
+    /// Opens the icon grid under its button, or closes it if it is open. Any color picker
+    /// closes: there is one popover at a time.
+    pub(crate) fn toggle_icon_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.editing.picker = None;
+        self.editing.icon_grid = match self.editing.icon_grid {
+            Some(_) => None,
+            None => Some(Rc::default()),
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn close_icon_grid(&mut self, cx: &mut Context<Self>) {
+        if self.editing.icon_grid.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// A button showing the icon of node `id` (a crossed circle for none) that opens a grid of
+    /// every icon in a popover under it. The first cell is "No icon".
+    pub(crate) fn icon_button(
+        &self,
+        id: &str,
+        current: Option<IconName>,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self.editing.icon_grid.clone();
+        let button = icon_cell(
+            "diagram-inspector-icon".into(),
+            current,
+            SWATCH_SIZE,
+            open.is_some(),
+            palette,
+        )
+        .on_click(cx.listener(|view, _, window, cx| view.toggle_icon_grid(window, cx)));
+        let wrapper = div().relative().size(px(SWATCH_SIZE)).child(button);
+        let Some(anchor) = open else {
+            return wrapper;
+        };
+        let measured = anchor.clone();
+
+        let cell = |index: usize, icon: Option<IconName>, cx: &mut Context<Self>| {
+            let node_id = id.to_string();
+            let name: SharedString = match icon {
+                Some(icon) => icon_key(icon).into(),
+                None => t!("No icon"),
+            };
+            icon_cell(
+                format!("diagram-icon-grid-{index}"),
+                icon,
+                ICON_GRID_CELL,
+                icon == current,
+                palette,
+            )
+            .tooltip(Tooltip::text(name))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.set_node_icon(&node_id, icon.map(|icon| icon_key(icon).to_string()), cx);
+                view.close_icon_grid(cx);
+            }))
+        };
+        let choices: Vec<Option<IconName>> = std::iter::once(None)
+            .chain(grid_icons().into_iter().map(Some))
+            .collect();
+        let rows: Vec<Div> = choices
+            .chunks(ICON_GRID_COLUMNS)
+            .enumerate()
+            .map(|(row, icons)| {
+                h_flex()
+                    .flex_none()
+                    .gap(px(ICON_GRID_GAP))
+                    .children(icons.iter().enumerate().map(|(column, icon)| {
+                        cell(row * ICON_GRID_COLUMNS + column, *icon, cx)
+                    }))
+            })
+            .collect();
+        let columns = ICON_GRID_COLUMNS as f32;
+        let visible = ICON_GRID_ROWS as f32;
+        let grid = v_flex()
+            .id("diagram-icon-grid-scroll")
+            .debug_selector(|| "diagram-icon-grid-scroll".into())
+            .w(px(columns * ICON_GRID_CELL + (columns - 1.) * ICON_GRID_GAP))
+            .h(px(visible * ICON_GRID_CELL + (visible - 1.) * ICON_GRID_GAP))
+            .gap(px(ICON_GRID_GAP))
+            .overflow_y_scroll()
+            .children(rows);
+        wrapper
+            .child(
+                canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+            .child(
+                div().absolute().top(px(SWATCH_SIZE + 4.)).left_0().child(
+                    deferred(
+                        anchored().snap_to_window_with_margin(px(8.)).child(
+                            div()
+                                .debug_selector(|| "diagram-icon-grid".into())
+                                .occlude()
+                                .p(px(INSPECTOR_PADDING / 2.))
+                                .bg(palette.controls_background)
+                                .border(px(CONTROL_SEPARATOR_WIDTH))
+                                .border_color(palette.controls_separator)
+                                .rounded_sm()
+                                .on_mouse_down_out(cx.listener(
+                                    move |view, event: &MouseDownEvent, _, cx| {
+                                        if !anchor.get().contains(&event.position) {
+                                            view.close_icon_grid(cx);
+                                        }
+                                    },
+                                ))
+                                .child(grid),
                         ),
                     )
                     .with_priority(1),
@@ -641,15 +792,44 @@ mod tests {
     }
 
     #[test]
-    fn every_preset_is_a_valid_color_and_every_icon_key_is_unique() {
+    fn every_preset_is_a_valid_color() {
         for hex in COLOR_PRESETS.iter().chain(BACKGROUND_PRESETS.iter()) {
             assert!(parse_color(hex).is_some(), "{hex}");
         }
-        for (index, (key, _)) in NODE_ICONS.iter().enumerate() {
-            assert!(node_icon(key).is_some());
-            assert!(NODE_ICONS[..index].iter().all(|(other, _)| other != key));
+    }
+
+    #[test]
+    fn old_icon_keys_still_resolve_and_new_ones_round_trip() {
+        let old = [
+            ("chat", IconName::Chat),
+            ("sparkle", IconName::Sparkle),
+            ("search", IconName::MagnifyingGlass),
+            ("send", IconName::Send),
+            ("code", IconName::Code),
+            ("file", IconName::File),
+            ("terminal", IconName::Terminal),
+            ("settings", IconName::Settings),
+            ("globe", IconName::Globe),
+            ("bolt", IconName::BoltFilled),
+            ("star", IconName::Star),
+            ("folder", IconName::Folder),
+        ];
+        for (key, icon) in old {
+            assert_eq!(node_icon(key), Some(icon), "{key}");
         }
+        let icons = grid_icons();
+        assert!(icons.len() > 100, "{} icons", icons.len());
+        for icon in &icons {
+            assert_eq!(node_icon(icon_key(*icon)), Some(*icon), "{icon:?}");
+        }
+        assert_eq!(icons.len(), {
+            let mut keys: Vec<_> = icons.iter().map(|icon| icon_key(*icon)).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys.len()
+        }, "one key per icon");
         assert_eq!(node_icon("no-such-icon"), None);
+        assert_eq!(node_icon(""), None);
     }
 
     #[test]
