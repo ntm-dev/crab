@@ -8317,11 +8317,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "editor",
+ "fs",
  "gpui",
  "i18n",
  "menu",
  "orchestrator",
  "paths",
+ "project",
  "serde_json",
  "settings",
  "tempfile",

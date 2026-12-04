@@ -1,7 +1,10 @@
 //! The "Diagrams" panel in the activity bar, below the chats: the diagrams saved under the app's
-//! data directory, newest first. A click selects a row; opening it in a tab comes later.
+//! data directory, newest first. A click selects a row and opens the diagram in a tab.
 
-use crate::{NewDiagram, ToggleFocus, view::display_title};
+use crate::{
+    NewDiagram, ToggleFocus,
+    view::{DiagramView, display_title},
+};
 use anyhow::Result;
 use editor::{Editor, EditorEvent};
 use gpui::{
@@ -11,7 +14,7 @@ use gpui::{
 };
 use i18n::{n, t};
 use orchestrator::{Diagram, DiagramStore, DiagramSummary, LoadError, diagrams_directory};
-use std::time::SystemTime;
+use std::{path::PathBuf, time::SystemTime};
 use ui::{ContextMenu, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
@@ -67,8 +70,32 @@ struct RowMenu {
     _dismiss: Subscription,
 }
 
+/// Opens diagram `id` in a tab of the active pane, or activates its tab if it is already open.
+/// A diagram that cannot be loaded opens nothing and returns the error.
+pub fn open_diagram(
+    workspace: &mut Workspace,
+    id: &str,
+    store: DiagramStore,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    let open = workspace
+        .items_of_type::<DiagramView>(cx)
+        .find(|view| view.read(cx).diagram_id() == id);
+    if let Some(view) = open {
+        workspace.activate_item(&view, true, true, window, cx);
+        return Ok(());
+    }
+    let diagram = store.load(id)?;
+    let view = cx.new(|cx| DiagramView::new(diagram, store, cx));
+    workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+    Ok(())
+}
+
 pub struct DiagramPanel {
     workspace: WeakEntity<Workspace>,
+    /// Where `store` reads and writes: each opened tab gets its own store on the same directory.
+    directory: PathBuf,
     store: DiagramStore,
     /// The store's list at the last refresh: newest first, broken files last.
     entries: Vec<Result<DiagramSummary, LoadError>>,
@@ -82,12 +109,13 @@ pub struct DiagramPanel {
 impl DiagramPanel {
     pub fn new(
         workspace: WeakEntity<Workspace>,
-        store: DiagramStore,
+        directory: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut panel = Self {
             workspace,
-            store,
+            store: DiagramStore::new(directory.clone()),
+            directory,
             entries: Vec::new(),
             selected: None,
             renaming: None,
@@ -103,11 +131,16 @@ impl DiagramPanel {
         workspace: WeakEntity<Workspace>,
         mut cx: AsyncWindowContext,
     ) -> Result<Entity<Self>> {
-        let store = DiagramStore::new(diagrams_directory(paths::data_dir()));
+        let directory = diagrams_directory(paths::data_dir());
         workspace.update_in(&mut cx, |_, _, cx| {
             let workspace = cx.entity().downgrade();
-            cx.new(|cx| Self::new(workspace, store, cx))
+            cx.new(|cx| Self::new(workspace, directory, cx))
         })
+    }
+
+    /// A store on the panel's directory, for a tab to own.
+    pub(crate) fn store_for_tab(&self) -> DiagramStore {
+        DiagramStore::new(self.directory.clone())
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -132,19 +165,34 @@ impl DiagramPanel {
         cx.notify();
     }
 
-    pub(crate) fn new_diagram(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = self.create_diagram(cx) {
-            self.show_error(
-                t!(
-                    "Couldn't create a diagram: {error}",
-                    error = format!("{error:#}")
-                ),
-                cx,
-            );
+    /// Selects the row and opens its diagram in a tab. A diagram whose file is gone or unreadable
+    /// opens nothing: the list is refreshed and the error is shown.
+    fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(id, cx);
+        let store = self.store_for_tab();
+        let Some(opened) = self
+            .workspace
+            .update(cx, |workspace, cx| {
+                open_diagram(workspace, id, store, window, cx)
+            })
+            .log_err()
+        else {
+            return;
+        };
+        if let Err(error) = opened {
+            self.refresh(cx);
+            self.show_error(open_error_message(&error), cx);
         }
     }
 
-    fn create_diagram(&mut self, cx: &mut Context<Self>) -> Result<String> {
+    fn new_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.create_diagram(cx) {
+            Ok(id) => self.open(&id, window, cx),
+            Err(error) => self.show_error(create_error_message(&error), cx),
+        }
+    }
+
+    pub(crate) fn create_diagram(&mut self, cx: &mut Context<Self>) -> Result<String> {
         let diagram = self.store.save_new(Diagram::new(&t!("New diagram")))?;
         self.selected = Some(diagram.id.clone());
         self.refresh(cx);
@@ -166,14 +214,7 @@ impl DiagramPanel {
     fn show_error(&self, message: SharedString, cx: &mut Context<Self>) {
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.show_toast(
-                    Toast::new(
-                        NotificationId::unique::<DiagramPanel>(),
-                        message.to_string(),
-                    )
-                    .autohide(),
-                    cx,
-                )
+                workspace.show_toast(error_toast(message), cx)
             })
             .log_err();
     }
@@ -330,7 +371,7 @@ impl DiagramPanel {
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)
                         .tooltip(Tooltip::for_action_title(t!("New Diagram"), &NewDiagram))
-                        .on_click(cx.listener(|this, _, _, cx| this.new_diagram(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.new_diagram(window, cx))),
                 ),
             )
     }
@@ -364,7 +405,7 @@ impl DiagramPanel {
                     .text_color(muted)
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover).text_color(text))
-                    .on_click(cx.listener(|this, _, _, cx| this.new_diagram(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_diagram(window, cx)))
                     .child(
                         Icon::new(IconName::Plus)
                             .size(IconSize::Small)
@@ -454,7 +495,7 @@ impl DiagramPanel {
             .when(selected, |this| this.bg(colors.element_selected))
             .hover(move |style| style.bg(hover_background).text_color(text))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.select(&id, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open(&id, window, cx)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -496,7 +537,7 @@ impl DiagramPanel {
     }
 
     /// A file that is not a readable diagram: shown so it is not silently lost, but it cannot be
-    /// selected, renamed or deleted from here.
+    /// selected, opened, renamed or deleted from here.
     fn render_broken_row(&self, error: &LoadError, cx: &Context<Self>) -> AnyElement {
         let selector = format!("diagram-broken-{}", error.file_name);
         h_flex()
@@ -541,6 +582,53 @@ impl DiagramPanel {
                 Err(error) => self.render_broken_row(error, cx),
             }))
     }
+}
+
+/// The [`NewDiagram`] action: creates a diagram in `panel` and opens it in a tab. It runs inside a
+/// workspace update, so it opens the tab and shows errors on `workspace` directly instead of
+/// going through the panel's handle, which would update the workspace a second time.
+pub(crate) fn new_diagram_in_workspace(
+    workspace: &mut Workspace,
+    panel: &Entity<DiagramPanel>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let (created, store) = panel.update(cx, |panel, cx| {
+        (panel.create_diagram(cx), panel.store_for_tab())
+    });
+    let message = match created {
+        Ok(id) => match open_diagram(workspace, &id, store, window, cx) {
+            Ok(()) => return,
+            Err(error) => {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+                open_error_message(&error)
+            }
+        },
+        Err(error) => create_error_message(&error),
+    };
+    workspace.show_toast(error_toast(message), cx);
+}
+
+fn error_toast(message: SharedString) -> Toast {
+    Toast::new(
+        NotificationId::unique::<DiagramPanel>(),
+        message.to_string(),
+    )
+    .autohide()
+}
+
+fn create_error_message(error: &anyhow::Error) -> SharedString {
+    t!(
+        "Couldn't create a diagram: {error}",
+        error = format!("{error:#}")
+    )
+}
+
+fn open_error_message(error: &anyhow::Error) -> SharedString {
+    t!(
+        "Couldn't open the diagram: {error}",
+        error = format!("{error:#}")
+    )
 }
 
 /// How long ago something changed, in the same short units as the chat list.
@@ -671,6 +759,7 @@ mod tests {
         path::Path,
         time::{Duration, SystemTime},
     };
+    use workspace::item::Item as _;
 
     const MINUTE: Duration = Duration::from_secs(60);
     const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -688,11 +777,68 @@ mod tests {
         cx: &'a mut TestAppContext,
     ) -> (Entity<DiagramPanel>, &'a mut VisualTestContext) {
         init(cx);
-        let store = DiagramStore::new(directory.to_path_buf());
+        let directory = directory.to_path_buf();
         let (panel, cx) =
-            cx.add_window_view(|_, cx| DiagramPanel::new(WeakEntity::new_invalid(), store, cx));
+            cx.add_window_view(|_, cx| DiagramPanel::new(WeakEntity::new_invalid(), directory, cx));
         cx.run_until_parked();
         (panel, cx)
+    }
+
+    /// The panel open in the left dock of a real workspace, so it can open tabs and show toasts.
+    async fn open_in_workspace<'a>(
+        directory: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        Entity<DiagramPanel>,
+        &'a mut VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            crate::init(cx);
+        });
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        // The multi-workspace root is what routes workspace actions such as `NewDiagram`.
+        let (multi_workspace, cx) = cx
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let directory = directory.to_path_buf();
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.entity().downgrade();
+            let panel = cx.new(|cx| DiagramPanel::new(weak, directory, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<DiagramPanel>(window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        (workspace, panel, cx)
+    }
+
+    /// The ids of the diagram tabs, in tab order.
+    fn diagram_tabs(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<DiagramView>(cx)
+                .map(|view| view.read(cx).diagram_id().to_string())
+                .collect()
+        })
+    }
+
+    fn active_diagram(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Option<Entity<DiagramView>> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<DiagramView>(cx)
+        })
+    }
+
+    fn active_diagram_id(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Option<String> {
+        let view = active_diagram(workspace, cx)?;
+        Some(view.read_with(cx, |view, _| view.diagram_id().to_string()))
     }
 
     /// Saves a diagram and backdates its file, so the list order does not depend on timing.
@@ -884,6 +1030,110 @@ mod tests {
         click(row_selector(&ship), cx);
 
         assert_eq!(selected(&panel, cx), Some(ship));
+    }
+
+    #[gpui::test]
+    async fn clicking_a_row_opens_the_diagram_in_a_tab(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        save(directory.path(), "Plan", HOUR);
+        let ship = save(directory.path(), "Ship", 2 * HOUR);
+        let (workspace, panel, cx) = open_in_workspace(directory.path(), cx).await;
+        assert!(diagram_tabs(&workspace, cx).is_empty());
+
+        click(row_selector(&ship), cx);
+
+        assert_eq!(diagram_tabs(&workspace, cx), std::slice::from_ref(&ship));
+        assert_eq!(active_diagram_id(&workspace, cx), Some(ship.clone()));
+        let title = active_diagram(&workspace, cx)
+            .unwrap()
+            .read_with(cx, |view, cx| view.tab_content_text(0, cx));
+        assert_eq!(title.as_ref(), "Ship");
+        assert_eq!(selected(&panel, cx), Some(ship), "the row is selected too");
+    }
+
+    #[gpui::test]
+    async fn opening_the_same_diagram_twice_activates_the_existing_tab(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let plan = save(directory.path(), "Plan", HOUR);
+        let ship = save(directory.path(), "Ship", 2 * HOUR);
+        let (workspace, _panel, cx) = open_in_workspace(directory.path(), cx).await;
+
+        click(row_selector(&plan), cx);
+        let first = active_diagram(&workspace, cx).expect("plan is open");
+        click(row_selector(&plan), cx);
+        assert_eq!(
+            diagram_tabs(&workspace, cx),
+            std::slice::from_ref(&plan),
+            "a second click opens no second tab"
+        );
+
+        click(row_selector(&ship), cx);
+        assert_eq!(active_diagram_id(&workspace, cx), Some(ship.clone()));
+        click(row_selector(&plan), cx);
+
+        assert_eq!(diagram_tabs(&workspace, cx), [plan.clone(), ship]);
+        let active = active_diagram(&workspace, cx).expect("a diagram tab is active");
+        assert_eq!(
+            active.entity_id(),
+            first.entity_id(),
+            "the first tab of the diagram is activated again"
+        );
+    }
+
+    #[gpui::test]
+    async fn opening_a_diagram_whose_file_vanished_shows_an_error_and_opens_no_tab(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let keep = save(directory.path(), "Keep", HOUR);
+        let gone = save(directory.path(), "Gone", 2 * HOUR);
+        let (workspace, panel, cx) = open_in_workspace(directory.path(), cx).await;
+        std::fs::remove_file(directory.path().join(format!("{gone}.json"))).unwrap();
+
+        click(row_selector(&gone), cx);
+
+        assert!(diagram_tabs(&workspace, cx).is_empty(), "no tab is opened");
+        let notifications = workspace.read_with(cx, |workspace, _| workspace.notification_ids());
+        assert!(
+            notifications.contains(&NotificationId::unique::<DiagramPanel>()),
+            "an error is shown: {notifications:?}"
+        );
+        assert_eq!(rows(&panel, cx), ["Keep"], "the vanished row is gone");
+        assert_eq!(selected(&panel, cx), None);
+        click(row_selector(&keep), cx);
+        assert_eq!(diagram_tabs(&workspace, cx), [keep]);
+    }
+
+    #[gpui::test]
+    async fn new_diagram_opens_a_tab_immediately(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        save(directory.path(), "Existing", HOUR);
+        let (workspace, panel, cx) = open_in_workspace(directory.path(), cx).await;
+
+        click("diagram-panel-new", cx);
+
+        let id = selected(&panel, cx).expect("the new diagram is selected");
+        assert_eq!(diagram_tabs(&workspace, cx), std::slice::from_ref(&id));
+        assert_eq!(active_diagram_id(&workspace, cx), Some(id));
+        assert_eq!(rows(&panel, cx), ["New diagram", "Existing"]);
+    }
+
+    #[gpui::test]
+    async fn the_new_diagram_action_opens_a_tab(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, panel, cx) = open_in_workspace(directory.path(), cx).await;
+        // Actions reach the workspace's handlers from whatever has focus inside it.
+        workspace.update_in(cx, |workspace, window, cx| {
+            window.focus(&workspace.active_pane().focus_handle(cx), cx)
+        });
+
+        cx.dispatch_action(NewDiagram);
+        cx.run_until_parked();
+
+        let id = selected(&panel, cx).expect("the new diagram is selected");
+        assert_eq!(json_files(directory.path()), [format!("{id}.json")]);
+        assert_eq!(diagram_tabs(&workspace, cx), std::slice::from_ref(&id));
+        assert_eq!(active_diagram_id(&workspace, cx), Some(id));
     }
 
     #[gpui::test]

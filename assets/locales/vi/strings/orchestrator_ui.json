@@ -1,6 +1,7 @@
 {
   "Couldn't create a diagram: {error}": "Không thể tạo sơ đồ: {error}",
   "Couldn't delete the diagram: {error}": "Không thể xóa sơ đồ: {error}",
+  "Couldn't open the diagram: {error}": "Không thể mở sơ đồ: {error}",
   "Couldn't rename the diagram: {error}": "Không thể đổi tên sơ đồ: {error}",
   "Diagrams": "Sơ đồ",
   "New Diagram": "Tạo sơ đồ",

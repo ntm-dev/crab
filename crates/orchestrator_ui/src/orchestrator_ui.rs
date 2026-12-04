@@ -11,7 +11,7 @@ pub use geometry::{
     arrow_head, bezier_path, bounds_of_rects, edge_curve, fit, input_handle_at, node_at, node_rect,
     output_handle_at, to_screen, to_world, viewport_for_bounds, zoom_at,
 };
-pub use panel::DiagramPanel;
+pub use panel::{DiagramPanel, open_diagram};
 pub use view::{BadgeColor, DiagramView, NodeBadge, NodeStatus, node_status_color};
 
 actions!(
@@ -19,7 +19,7 @@ actions!(
     [
         /// Toggles focus on the diagrams panel.
         ToggleFocus,
-        /// Creates an empty diagram and selects it in the diagrams panel.
+        /// Creates an empty diagram, selects it in the diagrams panel and opens it in a tab.
         NewDiagram,
     ]
 );
@@ -32,7 +32,7 @@ pub fn init(cx: &mut App) {
             })
             .register_action(|workspace, _: &NewDiagram, window, cx| {
                 if let Some(panel) = workspace.focus_panel::<DiagramPanel>(window, cx) {
-                    panel.update(cx, |panel, cx| panel.new_diagram(cx));
+                    panel::new_diagram_in_workspace(workspace, &panel, window, cx);
                 }
             });
     })
