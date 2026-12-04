@@ -204,21 +204,21 @@ impl DiagramPanel {
         let diagram = self.store.save_new(Diagram::new(&t!("New diagram")))?;
         self.selected = Some(diagram.id.clone());
         self.refresh(cx);
-        DiagramEvents::emit(&diagram.id, ChangeKind::Created, cx);
+        DiagramEvents::emit(&diagram.id, ChangeKind::Created, None, cx);
         Ok(diagram.id)
     }
 
     fn rename_diagram(&mut self, id: &str, title: &str, cx: &mut Context<Self>) -> Result<()> {
         self.store.rename(id, title)?;
         self.refresh(cx);
-        DiagramEvents::emit(id, ChangeKind::Renamed, cx);
+        DiagramEvents::emit(id, ChangeKind::Renamed, None, cx);
         Ok(())
     }
 
     fn delete_diagram(&mut self, id: &str, cx: &mut Context<Self>) -> Result<()> {
         self.store.delete(id)?;
         self.refresh(cx);
-        DiagramEvents::emit(id, ChangeKind::Deleted, cx);
+        DiagramEvents::emit(id, ChangeKind::Deleted, None, cx);
         Ok(())
     }
 

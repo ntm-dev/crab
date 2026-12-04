@@ -1,7 +1,7 @@
 //! A hub the diagrams panel and the open diagram tabs tell about their changes to the store, so
 //! each hears about the other's. The store is plain data without gpui: whoever changes it emits.
 
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
+use gpui::{App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChangeKind {
@@ -15,6 +15,9 @@ pub(crate) enum ChangeKind {
 pub(crate) struct DiagramsChanged {
     pub id: String,
     pub kind: ChangeKind,
+    /// The diagram view that made the change, so it can tell its own saves from another view's.
+    /// `None` for a change made from the panel.
+    pub emitter: Option<EntityId>,
 }
 
 pub(crate) struct DiagramEvents;
@@ -36,10 +39,11 @@ impl DiagramEvents {
         hub
     }
 
-    pub(crate) fn emit(id: &str, kind: ChangeKind, cx: &mut App) {
+    pub(crate) fn emit(id: &str, kind: ChangeKind, emitter: Option<EntityId>, cx: &mut App) {
         let event = DiagramsChanged {
             id: id.to_string(),
             kind,
+            emitter,
         };
         Self::global(cx).update(cx, |_, cx| cx.emit(event));
     }

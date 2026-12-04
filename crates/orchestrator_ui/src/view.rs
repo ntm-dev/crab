@@ -10,7 +10,7 @@
 use crate::{
     MAX_ZOOM, MIN_ZOOM,
     edge_paths::{EdgePath, EdgePathCache, EdgeShape, auto_place, edge_shapes},
-    edit::Editing,
+    edit::{Editing, Selection},
     events::{self, ChangeKind, DiagramEvents},
     geometry::{self, Rect, Size, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
@@ -27,7 +27,7 @@ use gpui::{
     WeakEntity, Window, canvas, fill, point, size,
 };
 use i18n::t;
-use orchestrator::{Diagram, DiagramStore, Viewport};
+use orchestrator::{Diagram, DiagramStore, Edge, Node, Viewport};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 use ui::prelude::*;
 use util::ResultExt as _;
@@ -131,16 +131,55 @@ fn save_error_message(error: &anyhow::Error) -> SharedString {
     )
 }
 
-/// Writes the parts of a diagram the view owns (viewport, nodes, edges) and returns the title on
+/// The parts of a diagram a view owns (viewport, nodes, edges) as the view last read them from
+/// disk or wrote them there. Whatever differs from them is a change of the view's own that is
+/// not saved yet.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Written {
+    viewport: Viewport,
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+}
+
+impl Written {
+    fn of(diagram: &Diagram) -> Self {
+        Self {
+            viewport: diagram.viewport,
+            nodes: diagram.nodes.clone(),
+            edges: diagram.edges.clone(),
+        }
+    }
+}
+
+/// What a save writes: only the parts the view changed since it last read or wrote them. A pan
+/// or a zoom writes the viewport alone, so it never puts back nodes that another view of the
+/// same diagram (in another window) saved in the meantime.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Unsaved {
+    viewport: Option<Viewport>,
+    nodes_and_edges: Option<(Vec<Node>, Vec<Edge>)>,
+}
+
+impl Unsaved {
+    fn is_empty(&self) -> bool {
+        self.viewport.is_none() && self.nodes_and_edges.is_none()
+    }
+}
+
+/// Writes the parts of a diagram the view changed (see [`Unsaved`]) and returns the title on
 /// disk. The title is not the view's: the panel renames through the store while the tab keeps
 /// the copy it opened with. [`DiagramStore::update`] reads and writes under the store's lock, so
-/// a rename cannot slip in between. A diagram whose file is gone, deleted from the panel, is not
-/// written back.
-fn write_owned_fields(store: &DiagramStore, diagram: &Diagram) -> anyhow::Result<String> {
-    let updated = store.update(&diagram.id, |on_disk| {
-        on_disk.viewport = diagram.viewport;
-        on_disk.nodes = diagram.nodes.clone();
-        on_disk.edges = diagram.edges.clone();
+/// a rename or another view's save cannot slip in between. A diagram whose file is gone, deleted
+/// from the panel, is not written back.
+fn write_owned_fields(store: &DiagramStore, id: &str, unsaved: &Unsaved) -> anyhow::Result<String> {
+    let updated = store.update(id, |on_disk| {
+        if let Some(viewport) = unsaved.viewport {
+            on_disk.viewport = viewport;
+        }
+        if let Some((nodes, edges)) = &unsaved.nodes_and_edges {
+            on_disk.nodes = nodes.clone();
+            on_disk.edges = edges.clone();
+        }
     })?;
     Ok(updated.title)
 }
@@ -165,10 +204,12 @@ pub struct DiagramView {
     pub(crate) bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The edges' paths, routed again only when the drawn diagram changes.
     edge_paths: EdgePathCache,
-    /// The save waiting for the viewport to stay still for [`SAVE_DELAY`]. Each change replaces
-    /// it, which drops (cancels) the one before. Set from a change until its write is done, so
-    /// closing the view or quitting in between writes at once instead.
+    /// The save waiting for the diagram to stay still for [`SAVE_DELAY`]. Each change replaces
+    /// it, which drops (cancels) the one before.
     pending_save: Option<Task<()>>,
+    /// The owned parts as last read or written. Closing the view or quitting writes whatever
+    /// differs from them at once, including a change whose save failed.
+    written: Written,
     _flush_on_quit: Subscription,
     /// Follows a rename or a delete of this diagram made from the panel.
     _changes: Subscription,
@@ -189,6 +230,7 @@ impl DiagramView {
     pub fn new(mut diagram: Diagram, store: DiagramStore, cx: &mut Context<Self>) -> Self {
         diagram.viewport = sanitize_viewport(diagram.viewport);
         Self {
+            written: Written::of(&diagram),
             diagram,
             store: Arc::new(store),
             focus_handle: cx.focus_handle(),
@@ -203,8 +245,9 @@ impl DiagramView {
                 view.flush_pending_save();
                 async {}
             }),
+            // A view's own saves come back here too; it skips them.
             _changes: events::subscribe(cx, |view: &mut Self, event, cx| {
-                if event.id == view.diagram.id {
+                if event.id == view.diagram.id && event.emitter != Some(cx.entity_id()) {
                     view.follow(event.kind, cx);
                 }
             }),
@@ -213,19 +256,53 @@ impl DiagramView {
         }
     }
 
-    /// Writes a change still waiting for [`SAVE_DELAY`] right away, on this thread. Runs when
-    /// the view goes away (its tab closed) or the app quits, when the waiting task would be
-    /// dropped with the change unsaved. A failure is logged: there is no view left to show it.
-    fn flush_pending_save(&mut self) {
-        if self.pending_save.take().is_some()
-            && let Err(error) = write_owned_fields(&self.store, &self.diagram)
-            && !is_missing(&error)
-        {
-            Err::<(), _>(error).log_err();
+    /// The parts the view changed and has not written yet.
+    fn unsaved(&self) -> Unsaved {
+        let diagram = &self.diagram;
+        Unsaved {
+            viewport: (diagram.viewport != self.written.viewport).then_some(diagram.viewport),
+            nodes_and_edges: self
+                .has_unsaved_nodes()
+                .then(|| (diagram.nodes.clone(), diagram.edges.clone())),
         }
     }
 
-    /// A rename takes the title on disk. A delete drops the waiting save and closes the tab.
+    fn has_unsaved_nodes(&self) -> bool {
+        self.diagram.nodes != self.written.nodes || self.diagram.edges != self.written.edges
+    }
+
+    fn mark_written(&mut self, written: Unsaved) {
+        if let Some(viewport) = written.viewport {
+            self.written.viewport = viewport;
+        }
+        if let Some((nodes, edges)) = written.nodes_and_edges {
+            self.written.nodes = nodes;
+            self.written.edges = edges;
+        }
+    }
+
+    /// Writes what the view changed and has not saved yet right away, on this thread. Runs when
+    /// the view goes away (its tab closed) or the app quits, when a waiting save would be
+    /// dropped, or a failed one lost. A failure is logged: there is no view left to show it.
+    fn flush_pending_save(&mut self) {
+        self.pending_save = None;
+        let unsaved = self.unsaved();
+        if unsaved.is_empty() {
+            return;
+        }
+        match write_owned_fields(&self.store, &self.diagram.id, &unsaved) {
+            Ok(_) => self.mark_written(unsaved),
+            Err(error) if is_missing(&error) => {}
+            Err(error) => {
+                Err::<(), _>(error).log_err();
+            }
+        }
+    }
+
+    /// Follows a change made elsewhere: by the panel, or by another view of this diagram (in
+    /// another window). A rename takes the title on disk. A delete drops the waiting save and
+    /// closes the tab. Another view's save hands its nodes and edges over, see
+    /// [`Self::take_saved_nodes`].
     fn follow(&mut self, kind: ChangeKind, cx: &mut Context<Self>) {
         match kind {
             ChangeKind::Renamed => {
@@ -239,10 +316,56 @@ impl DiagramView {
             }
             ChangeKind::Deleted => {
                 self.pending_save = None;
+                // Nothing is left to save it to.
+                self.written = Written::of(&self.diagram);
                 cx.emit(ItemEvent::CloseItem);
             }
-            ChangeKind::Created | ChangeKind::Saved => {}
+            ChangeKind::Saved => self.take_saved_nodes(cx),
+            ChangeKind::Created => {}
         }
+    }
+
+    /// Another view of this diagram saved it. A view with no node or edge change of its own
+    /// waiting takes the nodes and edges on disk, so its next save cannot write back the ones it
+    /// opened with. A view with such a change keeps its nodes and edges, and its save replaces
+    /// the other view's: between two views, the last one to save nodes and edges wins, as a
+    /// whole (the save still goes through [`DiagramStore::update`], so the title and the other
+    /// view's viewport stay). The viewport is never taken: each view keeps its own.
+    fn take_saved_nodes(&mut self, cx: &mut Context<Self>) {
+        if self.has_unsaved_nodes() {
+            return;
+        }
+        let Some(on_disk) = self.store.load(&self.diagram.id).log_err() else {
+            return;
+        };
+        let (nodes, edges) = (on_disk.nodes, on_disk.edges);
+        if nodes == self.diagram.nodes && edges == self.diagram.edges {
+            return;
+        }
+        let selected_before = self
+            .selected()
+            .and_then(|id| self.diagram.nodes.iter().find(|node| node.id == id))
+            .cloned();
+        self.diagram.nodes = nodes.clone();
+        self.diagram.edges = edges.clone();
+        self.written.nodes = nodes;
+        self.written.edges = edges;
+        match self.editing.selection.clone() {
+            Some(Selection::Node(id)) => {
+                let now = self.diagram.nodes.iter().find(|node| node.id == id);
+                if now.is_none() {
+                    self.select(None, cx);
+                } else if now != selected_before.as_ref() {
+                    // The inspector shows the node as it was; it is made again from the new one.
+                    self.editing.inspector = None;
+                }
+            }
+            Some(Selection::Edge(edge)) if !self.diagram.edges.contains(&edge) => {
+                self.select(None, cx);
+            }
+            Some(Selection::Edge(_)) | None => {}
+        }
+        cx.notify();
     }
 
     pub fn diagram_id(&self) -> &str {
@@ -296,22 +419,34 @@ impl DiagramView {
     pub(crate) fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.pending_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            let Ok((store, diagram)) =
-                this.read_with(cx, |this, _| (this.store.clone(), this.diagram.clone()))
-            else {
+            let Ok((store, id, unsaved)) = this.read_with(cx, |this, _| {
+                (this.store.clone(), this.diagram.id.clone(), this.unsaved())
+            }) else {
                 return;
             };
+            if unsaved.is_empty() {
+                return;
+            }
+            let written = unsaved.clone();
             let saved = cx
-                .background_spawn(async move { write_owned_fields(&store, &diagram) })
+                .background_spawn(async move { write_owned_fields(&store, &id, &unsaved) })
                 .await;
-            this.update(cx, |this, cx| this.finish_save(saved, cx)).ok();
+            this.update(cx, |this, cx| this.finish_save(written, saved, cx))
+                .ok();
         }));
     }
 
-    fn finish_save(&mut self, saved: anyhow::Result<String>, cx: &mut Context<Self>) {
+    /// A failed save leaves its changes unsaved, so closing the view or quitting tries again.
+    fn finish_save(
+        &mut self,
+        written: Unsaved,
+        saved: anyhow::Result<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_save = None;
         match saved {
             Ok(title) => {
+                self.mark_written(written);
                 #[cfg(test)]
                 {
                     self.saves += 1;
@@ -321,7 +456,12 @@ impl DiagramView {
                     cx.emit(ItemEvent::UpdateTab);
                     cx.notify();
                 }
-                DiagramEvents::emit(&self.diagram.id, ChangeKind::Saved, cx);
+                DiagramEvents::emit(
+                    &self.diagram.id,
+                    ChangeKind::Saved,
+                    Some(cx.entity_id()),
+                    cx,
+                );
             }
             // Deleted from the panel: the tab is closing, there is nothing to report.
             Err(error) if is_missing(&error) => {}
@@ -1042,6 +1182,222 @@ pub(crate) mod tests {
         assert_eq!(on_disk.viewport.x, 10.);
         let tab = view.read_with(cx, |view, cx| view.tab_content_text(0, cx));
         assert_eq!(tab.as_ref(), "Renamed");
+    }
+
+    /// Two views of one diagram, each with its own store on the same directory, as two project
+    /// windows have.
+    fn two_views(
+        diagram: &Diagram,
+        cx: &mut TestAppContext,
+    ) -> (tempfile::TempDir, Entity<DiagramView>, Entity<DiagramView>) {
+        init(cx);
+        let (directory, store) = saved(diagram);
+        let other = DiagramStore::new(directory.path().to_path_buf());
+        let a = cx.new(|cx| DiagramView::new(diagram.clone(), store, cx));
+        let b = cx.new(|cx| DiagramView::new(diagram.clone(), other, cx));
+        (directory, a, b)
+    }
+
+    /// Lets every waiting save happen.
+    fn settle(cx: &mut TestAppContext) {
+        cx.executor()
+            .advance_clock(crate::interaction::SAVE_DELAY * 2);
+        cx.run_until_parked();
+    }
+
+    fn on_disk(directory: &tempfile::TempDir, id: &str) -> Diagram {
+        DiagramStore::new(directory.path().to_path_buf())
+            .load(id)
+            .unwrap()
+    }
+
+    fn titles(nodes: &[orchestrator::Node]) -> Vec<String> {
+        nodes.iter().map(|node| node.title.clone()).collect()
+    }
+
+    #[gpui::test]
+    fn a_pan_in_one_view_keeps_the_nodes_another_view_saved(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, a, b) = two_views(&diagram, cx);
+
+        a.update(cx, |view, cx| {
+            view.edit(|diagram| diagram.add_node("Deploy", 800., 0.), cx)
+        });
+        settle(cx);
+        let moved = Viewport {
+            x: 40.,
+            y: 10.,
+            zoom: 1.,
+        };
+        b.update(cx, |view, cx| view.set_viewport(moved, cx));
+        settle(cx);
+
+        let disk = on_disk(&directory, &id);
+        assert_eq!(disk.viewport, moved);
+        assert_eq!(titles(&disk.nodes), ["Plan", "Build", "Deploy"]);
+        assert_eq!(disk.edges, diagram.edges);
+    }
+
+    #[gpui::test]
+    fn a_save_of_only_the_viewport_leaves_the_nodes_on_disk_alone(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        init(cx);
+        let (directory, store) = saved(&diagram);
+        let view = cx.new(|cx| DiagramView::new(diagram.clone(), store, cx));
+        // Changed behind the view's back, with no event: only the view's own changes are written.
+        let mut changed = diagram.clone();
+        changed.add_node("Elsewhere", 0., 600.);
+        DiagramStore::new(directory.path().to_path_buf())
+            .save(&changed)
+            .unwrap();
+
+        view.update(cx, |view, cx| {
+            view.set_viewport(
+                Viewport {
+                    x: 5.,
+                    y: 5.,
+                    zoom: 2.,
+                },
+                cx,
+            )
+        });
+        settle(cx);
+
+        let disk = on_disk(&directory, &id);
+        assert_eq!(disk.viewport.zoom, 2.);
+        assert_eq!(disk.nodes, changed.nodes);
+    }
+
+    #[gpui::test]
+    fn a_view_with_nothing_pending_takes_the_nodes_another_view_saved(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let (_directory, a, b) = two_views(&diagram, cx);
+        let viewport = Viewport {
+            x: -20.,
+            y: 30.,
+            zoom: 1.5,
+        };
+        b.update(cx, |view, cx| view.set_viewport(viewport, cx));
+        settle(cx);
+
+        a.update(cx, |view, cx| {
+            view.edit(
+                |diagram| {
+                    let deploy = diagram.add_node("Deploy", 800., 0.);
+                    diagram.connect("build", &deploy).unwrap();
+                },
+                cx,
+            )
+        });
+        settle(cx);
+
+        let (a_diagram, b_diagram) = (
+            a.read_with(cx, |view, _| view.diagram.clone()),
+            b.read_with(cx, |view, _| view.diagram.clone()),
+        );
+        assert_eq!(titles(&b_diagram.nodes), ["Plan", "Build", "Deploy"]);
+        assert_eq!(b_diagram.nodes, a_diagram.nodes);
+        assert_eq!(b_diagram.edges, a_diagram.edges);
+        assert_eq!(
+            b_diagram.viewport, viewport,
+            "each view keeps its own viewport"
+        );
+    }
+
+    #[gpui::test]
+    fn a_node_another_view_deleted_is_no_longer_selected(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let (_directory, a, b) = two_views(&diagram, cx);
+        b.update(cx, |view, cx| {
+            view.select(Some(Selection::Node("build".into())), cx)
+        });
+
+        a.update(cx, |view, cx| view.delete_node("build", cx));
+        settle(cx);
+
+        b.read_with(cx, |view, _| {
+            assert_eq!(titles(&view.diagram.nodes), ["Plan"]);
+            assert!(view.diagram.edges.is_empty());
+            assert_eq!(view.selection(), None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_view_with_its_own_pending_node_edits_keeps_them_and_its_save_wins(
+        cx: &mut TestAppContext,
+    ) {
+        use std::time::Duration;
+
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, a, b) = two_views(&diagram, cx);
+        let half = crate::interaction::SAVE_DELAY / 2;
+
+        a.update(cx, |view, cx| {
+            view.edit(|diagram| diagram.add_node("From A", 800., 0.), cx)
+        });
+        cx.executor().advance_clock(half);
+        cx.run_until_parked();
+        b.update(cx, |view, cx| {
+            view.edit(|diagram| diagram.add_node("From B", 0., 400.), cx)
+        });
+        // A's save happens while B's edit still waits.
+        cx.executor().advance_clock(half + Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(
+            titles(&on_disk(&directory, &id).nodes),
+            ["Plan", "Build", "From A"]
+        );
+        assert_eq!(
+            titles(&b.read_with(cx, |view, _| view.diagram.nodes.clone())),
+            ["Plan", "Build", "From B"],
+            "B keeps its own edit"
+        );
+
+        settle(cx);
+        let disk = on_disk(&directory, &id);
+        assert_eq!(titles(&disk.nodes), ["Plan", "Build", "From B"]);
+        assert_eq!(
+            a.read_with(cx, |view, _| view.diagram.nodes.clone()),
+            disk.nodes,
+            "A had nothing pending and takes B's nodes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_save_that_failed_is_written_when_the_view_closes(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        init(cx);
+        let (directory, store) = saved(&diagram);
+        let view = cx.new(|cx| DiagramView::new(diagram, store, cx));
+        let permissions = |mode: u32| {
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(mode))
+                .unwrap()
+        };
+        let moved = Viewport {
+            x: 70.,
+            y: -30.,
+            zoom: 1.5,
+        };
+
+        // The file can be read but not replaced, so the save fails.
+        permissions(0o555);
+        view.update(cx, |view, cx| view.set_viewport(moved, cx));
+        settle(cx);
+        permissions(0o755);
+        assert_eq!(view.read_with(cx, |view, _| view.saves()), 0);
+        assert_eq!(on_disk(&directory, &id).viewport, Viewport::default());
+
+        drop(view);
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert_eq!(on_disk(&directory, &id).viewport, moved);
     }
 
     #[gpui::test]
