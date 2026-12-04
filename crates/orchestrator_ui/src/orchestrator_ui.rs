@@ -18,8 +18,8 @@ use workspace::Workspace;
 pub use edit::Selection;
 pub use geometry::{
     BezierPath, EDGE_HIT_TOLERANCE, HANDLE_RADIUS, MAX_ZOOM, MIN_ZOOM, NODE_SIZE, Point, Position,
-    Rect, Size, arrow_head, bezier_path, bounds_of_rects, connection_curve, edge_at, edge_curve,
-    fit, input_handle_at, node_at, node_rect, output_handle_at, to_screen, to_world,
+    Rect, Size, arrow_head, bezier_path, bounds_of_rects, connection_curve, edge_curve, fit,
+    input_handle_at, node_at, node_rect, output_handle_at, to_screen, to_world,
     viewport_for_bounds, zoom_at,
 };
 pub use panel::{DiagramPanel, open_diagram};

@@ -35,8 +35,12 @@ pub const DOT_GAP: f32 = 20.0;
 /// Diameter of a background dot (`<Background size={1} />` for dots).
 pub const DOT_DIAMETER: f32 = 1.0;
 /// Below this distance between dots, in screen pixels, the grid is not drawn: the dots would
-/// blur into a gray area and cost tens of thousands of quads per frame.
-pub const MIN_DOT_SPACING: f32 = 8.0;
+/// blur into a gray area, and each dot is a quad painted every frame. With [`DOT_GAP`] 20 the
+/// grid shows down to a zoom of 0.6: two zoom-out steps from 1 (0.69) still show it, the third
+/// (0.58) does not. A view of 2560 by 1440 pixels then paints at most about 26,000 dots (3840 by
+/// 2160: about 58,000), against 58,000 (130,000) with a spacing of 8. 16 would halve that again
+/// but hide the grid from the second step on.
+pub const MIN_DOT_SPACING: f32 = 12.0;
 
 /// Distance of the controls from the corner of the view (`.xy-flow__panel { margin: 15px }`).
 pub const CONTROLS_MARGIN: f32 = 15.0;

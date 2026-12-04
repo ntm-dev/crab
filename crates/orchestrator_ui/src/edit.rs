@@ -376,7 +376,9 @@ impl DiagramView {
             self.select(Some(Selection::Node(id)), cx);
             return true;
         }
-        if let Some(edge) = edge_at(&self.diagram, &view, position) {
+        // The paths as last drawn: routing them again on every press would search the grid.
+        let paths = self.edge_paths.paths(&self.diagram);
+        if let Some(edge) = edge_at(&paths, &view, position) {
             self.editing.gesture = None;
             self.select(Some(Selection::Edge(edge)), cx);
             return true;

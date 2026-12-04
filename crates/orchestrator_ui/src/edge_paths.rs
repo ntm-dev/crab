@@ -130,10 +130,12 @@ pub(crate) fn edge_paths(diagram: &Diagram) -> Vec<(Edge, EdgePath)> {
 }
 
 /// The topmost edge (the last one in the list) whose drawn path passes within
-/// [`EDGE_HIT_TOLERANCE`] screen pixels of `screen`.
-pub(crate) fn edge_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<Edge> {
-    edge_paths(diagram)
-        .into_iter()
+/// [`EDGE_HIT_TOLERANCE`] screen pixels of `screen`. `paths` are those of [`edge_paths`], in
+/// world units; the view passes the ones it drew, from its [`EdgePathCache`]. An edge to a
+/// missing node has no path, so it cannot be hit.
+pub(crate) fn edge_at(paths: &[(Edge, EdgePath)], view: &Viewport, screen: Point) -> Option<Edge> {
+    paths
+        .iter()
         .rev()
         .find(|(_, path)| {
             path.map(|world| to_screen(view, world))
@@ -141,7 +143,7 @@ pub(crate) fn edge_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Opti
                 .windows(2)
                 .any(|piece| distance_to_segment(screen, piece[0], piece[1]) <= EDGE_HIT_TOLERANCE)
         })
-        .map(|(edge, _)| edge)
+        .map(|(edge, _)| edge.clone())
 }
 
 /// The paths of the last diagram drawn, worked out again only when a node moves or an edge
@@ -336,16 +338,19 @@ mod tests {
                 y: (a.y + b.y) / 2.,
             },
         );
-        assert_eq!(edge_at(&d, &view, on_route), Some(edge("a", "c")));
+        assert_eq!(edge_at(&paths, &view, on_route), Some(edge("a", "c")));
         // The straight bezier from `a` to `c` runs at y = 44 through `b`; it is not drawn.
         let undrawn = to_screen(&view, Point { x: 520., y: 44. });
-        assert_eq!(edge_at(&d, &view, undrawn), None);
+        assert_eq!(edge_at(&paths, &view, undrawn), None);
         // A bezier that is drawn is still hit along its curve.
         let clear = diagram(
             vec![node("a", 0., 0.), node("c", 800., 0.)],
             vec![edge("a", "c")],
         );
-        assert_eq!(edge_at(&clear, &view, undrawn), Some(edge("a", "c")));
+        assert_eq!(
+            edge_at(&edge_paths(&clear), &view, undrawn),
+            Some(edge("a", "c"))
+        );
     }
 
     #[test]

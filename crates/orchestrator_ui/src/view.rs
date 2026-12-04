@@ -112,6 +112,20 @@ fn sanitize_viewport(view: Viewport) -> Viewport {
     }
 }
 
+/// A node position that is not finite moves to 0 on that axis. A file edited by hand can hold
+/// 1e39, which serde_json reads as an `f32` infinity; it could not be drawn, and a save would
+/// write it as `null`, which no longer loads.
+fn sanitize_nodes(nodes: &mut [Node]) {
+    for node in nodes {
+        if !node.x.is_finite() {
+            node.x = 0.;
+        }
+        if !node.y.is_finite() {
+            node.y = 0.;
+        }
+    }
+}
+
 pub(crate) fn display_title(title: &str) -> SharedString {
     if title.trim().is_empty() {
         t!("Untitled")
@@ -203,7 +217,7 @@ pub struct DiagramView {
     /// coordinates; hit tests and zoom anchors need them inside the view.
     pub(crate) bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The edges' paths, routed again only when the drawn diagram changes.
-    edge_paths: EdgePathCache,
+    pub(crate) edge_paths: EdgePathCache,
     /// The save waiting for the diagram to stay still for [`SAVE_DELAY`]. Each change replaces
     /// it, which drops (cancels) the one before.
     pending_save: Option<Task<()>>,
@@ -229,6 +243,7 @@ fn is_missing(error: &anyhow::Error) -> bool {
 impl DiagramView {
     pub fn new(mut diagram: Diagram, store: DiagramStore, cx: &mut Context<Self>) -> Self {
         diagram.viewport = sanitize_viewport(diagram.viewport);
+        sanitize_nodes(&mut diagram.nodes);
         Self {
             written: Written::of(&diagram),
             diagram,
@@ -338,7 +353,8 @@ impl DiagramView {
         let Some(on_disk) = self.store.load(&self.diagram.id).log_err() else {
             return;
         };
-        let (nodes, edges) = (on_disk.nodes, on_disk.edges);
+        let (mut nodes, edges) = (on_disk.nodes, on_disk.edges);
+        sanitize_nodes(&mut nodes);
         if nodes == self.diagram.nodes && edges == self.diagram.edges {
             return;
         }
@@ -965,6 +981,48 @@ pub(crate) mod tests {
         assert_eq!(applied(at(f32::NAN, 7., 1.), cx), Viewport::default());
         assert_eq!(applied(at(5., 7., 10.), cx), at(5., 7., MAX_ZOOM));
         assert_eq!(applied(at(5., 7., 0.01), cx), at(5., 7., MIN_ZOOM));
+    }
+
+    #[gpui::test]
+    fn a_node_at_a_position_that_is_not_finite_opens_at_the_origin_and_saves_cleanly(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let directory = tempfile::tempdir().unwrap();
+        let store = DiagramStore::new(directory.path().to_path_buf());
+        // serde_json reads 1e39 as an f32 infinity, and would write it back as `null`, which
+        // no longer loads.
+        std::fs::write(
+            directory.path().join("far.json"),
+            r#"{"id": "far", "title": "Far", "nodes": [
+                {"id": "a", "x": 1e39, "y": -1e39},
+                {"id": "b", "x": 5, "y": 6}
+            ]}"#,
+        )
+        .unwrap();
+        let mut diagram = store.load("far").unwrap();
+        assert!(diagram.nodes[0].x.is_infinite());
+        diagram.nodes[1].y = f32::NAN;
+
+        let view = cx.new(|cx| DiagramView::new(diagram, store, cx));
+        let positions = |cx: &mut TestAppContext| {
+            view.read_with(cx, |view, _| {
+                view.diagram
+                    .nodes
+                    .iter()
+                    .map(|node| (node.x, node.y))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(positions(cx), [(0., 0.), (5., 0.)]);
+
+        view.update(cx, |view, cx| {
+            view.edit(|diagram| diagram.add_node("C", 10., 10.), cx)
+        });
+        settle(cx);
+        let reloaded = on_disk(&directory, "far");
+        assert_eq!(reloaded.nodes.len(), 3);
+        assert_eq!((reloaded.nodes[0].x, reloaded.nodes[0].y), (0., 0.));
     }
 
     #[test]

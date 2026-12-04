@@ -2,7 +2,7 @@
 //! never changes, whatever the title becomes.
 
 use crate::diagram::{Diagram, generate_id};
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
@@ -82,7 +82,13 @@ impl DiagramStore {
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or_default();
-            let loaded = read_diagram(&path, stem).and_then(|diagram| {
+            // A name that is not a valid id could be listed but never opened, renamed or deleted.
+            let read = if valid_id(stem) {
+                read_diagram(&path, stem)
+            } else {
+                Err(anyhow!("`{stem}` is not a valid diagram id"))
+            };
+            let loaded = read.and_then(|diagram| {
                 let modified = entry.metadata()?.modified()?;
                 Ok(DiagramSummary {
                     id: diagram.id,
@@ -409,9 +415,15 @@ mod tests {
         let (_directory, store) = store();
         let older = Diagram::new("Older");
         store.save(&older).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
         let newer = Diagram::new("Newer");
         store.save(&newer).unwrap();
+        // Backdated, so the order does not depend on how fast the two saves follow each other.
+        std::fs::File::options()
+            .write(true)
+            .open(store.directory.join(format!("{}.json", older.id)))
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(60 * 60))
+            .unwrap();
         let titles: Vec<_> = store
             .list()
             .into_iter()
@@ -463,6 +475,21 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].as_ref().unwrap_err().file_name, "a.json");
         assert!(store.load("a").is_err());
+    }
+
+    #[test]
+    fn a_file_whose_name_is_not_a_valid_id_is_listed_as_broken() {
+        let (_directory, store) = store();
+        std::fs::create_dir_all(&store.directory).unwrap();
+        std::fs::write(
+            store.directory.join("a.b.json"),
+            r#"{"id": "a.b", "title": "Dotted"}"#,
+        )
+        .unwrap();
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].as_ref().unwrap_err().file_name, "a.b.json");
+        assert!(store.load("a.b").is_err(), "it could not be opened either");
     }
 
     #[test]

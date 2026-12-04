@@ -241,7 +241,9 @@ xyflow (@xyflow/system)
 https://github.com/xyflow/xyflow
 commit 510a0c407862637b4ee4e8c43ef17174e770fce0
 
-Derived files: src/geometry.rs (see its header) and tests/xyflow_cases.jsonl.
+Derived files: src/geometry.rs (see its header), src/style.rs (sizes taken from xyflow's
+default theme, styles/style.css and styles/xy-theme.css, and from its `Background` and
+`Controls` components; see its header) and tests/xyflow_cases.jsonl.
 
 MIT License
 

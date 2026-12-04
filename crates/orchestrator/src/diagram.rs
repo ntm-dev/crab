@@ -243,13 +243,21 @@ impl Diagram {
         }
     }
 
-    /// Every arrow joins two existing boxes and no arrows form a loop (Kahn's algorithm).
+    /// Every box has its own id, every arrow joins two existing boxes and no arrows form a loop
+    /// (Kahn's algorithm). Two boxes with one id, from a file edited by hand, would both count
+    /// down the arrows leaving that id, which could free a box that waits on a loop.
     fn arrows_are_sound(&self) -> bool {
         let known = |id: &str| self.nodes.iter().any(|node| node.id == id);
-        if self
-            .edges
+        let unique = self
+            .nodes
             .iter()
-            .any(|edge| !known(&edge.from) || !known(&edge.to))
+            .enumerate()
+            .all(|(index, node)| self.nodes[..index].iter().all(|other| other.id != node.id));
+        if !unique
+            || self
+                .edges
+                .iter()
+                .any(|edge| !known(&edge.from) || !known(&edge.to))
         {
             return false;
         }
@@ -270,9 +278,12 @@ impl Diagram {
         while let Some(id) = ready.pop() {
             done += 1;
             for edge in self.edges.iter().filter(|edge| edge.from == id) {
-                if let Some((_, count)) = waiting.iter_mut().find(|(other, _)| *other == edge.to) {
-                    *count -= 1;
-                    if *count == 0 {
+                // With unique ids a count never goes below zero; checked all the same.
+                if let Some((_, count)) = waiting.iter_mut().find(|(other, _)| *other == edge.to)
+                    && let Some(left) = count.checked_sub(1)
+                {
+                    *count = left;
+                    if left == 0 {
                         ready.push(&edge.to);
                     }
                 }
@@ -509,6 +520,57 @@ mod tests {
         diagram.edges = vec![edge(&ids[0], "missing")];
         diagram.auto_layout();
         assert_eq!(diagram.nodes, before);
+    }
+
+    /// A diagram as a hand-edited file can hold it: nodes with these ids (taken twice where they
+    /// repeat) and these arrows, unchecked.
+    fn hand_edited(ids: &[&str], edges: &[(&str, &str)]) -> Diagram {
+        let mut diagram = Diagram::new("Hand edited");
+        diagram.nodes = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| Node {
+                id: id.to_string(),
+                title: id.to_string(),
+                agent: None,
+                prompt: String::new(),
+                x: index as f32 * 7.,
+                y: 3.,
+            })
+            .collect();
+        diagram.edges = edges
+            .iter()
+            .map(|(from, to)| Edge {
+                from: from.to_string(),
+                to: to.to_string(),
+            })
+            .collect();
+        diagram
+    }
+
+    #[test]
+    fn duplicate_node_ids_are_not_sound_and_do_not_panic() {
+        // The two "a" boxes both start out ready, so "a"'s arrow was counted down twice.
+        let duplicate = hand_edited(&["a", "a", "b"], &[("a", "b")]);
+        assert!(!duplicate.arrows_are_sound());
+
+        // A count that stopped at zero instead of going below would free "d" and "e" twice and
+        // make up for "b" and "c", which wait on each other.
+        let freed_twice = hand_edited(
+            &["a", "a", "d", "e", "b", "c"],
+            &[("a", "d"), ("a", "e"), ("b", "c"), ("c", "b")],
+        );
+        assert!(!freed_twice.arrows_are_sound());
+
+        // Counted down by both "a" boxes, "b" would look free although it waits on a loop with
+        // "c", even with a count that never goes below zero.
+        let hiding_a_loop =
+            hand_edited(&["a", "a", "b", "c"], &[("a", "b"), ("c", "b"), ("b", "c")]);
+        assert!(!hiding_a_loop.arrows_are_sound());
+
+        let mut laid_out = duplicate.clone();
+        laid_out.auto_layout();
+        assert_eq!(laid_out.nodes, duplicate.nodes, "left as it is");
     }
 
     #[test]

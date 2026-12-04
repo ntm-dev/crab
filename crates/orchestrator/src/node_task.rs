@@ -1,4 +1,4 @@
-//! What the diagram's "Hand to agent" and "Explain" actions send to an agent about one node.
+//! What the diagram's "Assign to agent" and "Explain" actions send to an agent about one node.
 //!
 //! Derived from Archify (https://github.com/tt-a1i/archify, commit
 //! 3dccf81688933b5a019b2487c806ccf2c54e840b), module `archify/modules/code-analysis`, MIT License,

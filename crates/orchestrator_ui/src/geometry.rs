@@ -6,7 +6,7 @@
 //! Pure diagram geometry on `f32`. A [`Viewport`] maps world to screen as
 //! `screen = world * zoom + (x, y)`.
 
-use orchestrator::{Diagram, Edge, Node, Viewport};
+use orchestrator::{Diagram, Node, Viewport};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
@@ -265,7 +265,7 @@ pub fn input_handle_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Opt
 
 /// How far from an edge's curve, in screen pixels, a click still lands on the edge.
 pub const EDGE_HIT_TOLERANCE: f32 = 6.0;
-/// Straight pieces an edge's curve is cut into for [`edge_at`].
+/// Straight pieces an edge's curve is cut into for the edge hit test (`edge_paths::edge_at`).
 pub(crate) const EDGE_HIT_SEGMENTS: usize = 32;
 
 /// The point at `t` (0 to 1) on a cubic bezier.
@@ -288,41 +288,6 @@ pub(crate) fn distance_to_segment(p: Point, a: Point, b: Point) -> f32 {
         0.0
     };
     (p.x - (a.x + t * dx)).hypot(p.y - (a.y + t * dy))
-}
-
-/// The topmost edge (the last one in the list) whose curve passes within
-/// [`EDGE_HIT_TOLERANCE`] screen pixels of `screen`. An edge to a missing node is not drawn and
-/// cannot be hit.
-///
-/// This tests the bezier of [`edge_curve`] only. The diagram view draws an edge that a card
-/// blocks along a route instead, so it hit-tests with `edge_paths::edge_at`, which follows the
-/// drawn line; this function is not what the view uses.
-pub fn edge_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<Edge> {
-    let rect_of = |id: &str| {
-        diagram
-            .nodes
-            .iter()
-            .find(|node| node.id == id)
-            .map(node_rect)
-    };
-    diagram
-        .edges
-        .iter()
-        .rev()
-        .find(|edge| {
-            let (Some(from), Some(to)) = (rect_of(&edge.from), rect_of(&edge.to)) else {
-                return false;
-            };
-            let curve = edge_curve(&from, &to).map(|world| to_screen(view, world));
-            let mut previous = curve[0];
-            (1..=EDGE_HIT_SEGMENTS).any(|step| {
-                let next = cubic_point(curve, step as f32 / EDGE_HIT_SEGMENTS as f32);
-                let near = distance_to_segment(screen, previous, next) <= EDGE_HIT_TOLERANCE;
-                previous = next;
-                near
-            })
-        })
-        .cloned()
 }
 
 /// `calculateControlOffset`.
@@ -560,10 +525,15 @@ mod tests {
         assert_eq!(node_at(&d, &v, handle), None);
     }
 
+    /// The view's edge hit test, on the bezier this file draws (see [`crate::edge_paths`] for
+    /// the routed case).
     #[test]
     fn a_click_near_an_edge_curve_hits_it_and_a_click_further_away_does_not() {
+        let edge_at = |d: &Diagram, v: &Viewport, screen: Point| {
+            crate::edge_paths::edge_at(&crate::edge_paths::edge_paths(d), v, screen)
+        };
         let mut d = diagram(vec![node("a", 0.0, 0.0), node("b", 400.0, 100.0)]);
-        d.edges.push(Edge {
+        d.edges.push(orchestrator::Edge {
             from: "a".into(),
             to: "b".into(),
         });
