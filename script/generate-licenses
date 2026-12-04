@@ -24,6 +24,11 @@ echo -n "" >"$OUTPUT_FILE"
     echo -e "\n# ###### ICON LICENSES ######\n"
     cat assets/icons/LICENSES
 
+    echo -e "\n# ###### THIRD-PARTY NOTICES ######\n"
+    cat crates/orchestrator/NOTICE
+    echo
+    cat crates/orchestrator_ui/NOTICE
+
     echo -e "\n# ###### CODE LICENSES ######\n"
 } >>"$OUTPUT_FILE"
 
