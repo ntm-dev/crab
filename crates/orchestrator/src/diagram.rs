@@ -228,6 +228,44 @@ impl Diagram {
         }
     }
 
+    /// Every arrow joins two existing boxes and no arrows form a loop (Kahn's algorithm).
+    fn arrows_are_sound(&self) -> bool {
+        let known = |id: &str| self.nodes.iter().any(|node| node.id == id);
+        if self
+            .edges
+            .iter()
+            .any(|edge| !known(&edge.from) || !known(&edge.to))
+        {
+            return false;
+        }
+        let mut waiting: Vec<(&str, usize)> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let count = self.edges.iter().filter(|edge| edge.to == node.id).count();
+                (node.id.as_str(), count)
+            })
+            .collect();
+        let mut ready: Vec<&str> = waiting
+            .iter()
+            .filter(|(_, count)| *count == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut done = 0;
+        while let Some(id) = ready.pop() {
+            done += 1;
+            for edge in self.edges.iter().filter(|edge| edge.from == id) {
+                if let Some((_, count)) = waiting.iter_mut().find(|(other, _)| *other == edge.to) {
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.push(&edge.to);
+                    }
+                }
+            }
+        }
+        done == self.nodes.len()
+    }
+
     /// Fails when the diagram is not yet a runnable workflow, for example when it is empty or a
     /// box has no prompt.
     pub fn to_workflow(&self) -> Result<Workflow> {
@@ -239,6 +277,11 @@ impl Diagram {
     /// Puts every box in a column by how many boxes it waits for in a row. Boxes keep their order
     /// inside a column. Works while prompts are still empty: only the arrows matter.
     pub fn auto_layout(&mut self) {
+        // A file edited by hand can hold a loop or a dangling arrow, and `layers` would recurse
+        // forever on a loop. Leave such a diagram as it is.
+        if !self.arrows_are_sound() {
+            return;
+        }
         let workflow = self.unchecked_workflow();
         let mut positions = Vec::new();
         for (column, layer) in workflow.layers().iter().enumerate() {
@@ -361,6 +404,29 @@ mod tests {
         assert!(x(0) < x(1));
         assert_eq!(x(1), x(2));
         assert_ne!(diagram.nodes[1].y, diagram.nodes[2].y);
+    }
+
+    #[test]
+    fn auto_layout_leaves_a_broken_diagram_alone() {
+        let (mut diagram, ids) = diagram_with(&["a", "b", "c"]);
+        let edge = |from: &str, to: &str| Edge {
+            from: from.into(),
+            to: to.into(),
+        };
+        for (index, node) in diagram.nodes.iter_mut().enumerate() {
+            node.x = index as f32 * 7.;
+            node.y = 3.;
+        }
+        let before = diagram.nodes.clone();
+        diagram.edges = vec![edge(&ids[0], &ids[1]), edge(&ids[1], &ids[0])];
+        diagram.auto_layout();
+        assert_eq!(diagram.nodes, before);
+        diagram.edges = vec![edge(&ids[2], &ids[2])];
+        diagram.auto_layout();
+        assert_eq!(diagram.nodes, before);
+        diagram.edges = vec![edge(&ids[0], "missing")];
+        diagram.auto_layout();
+        assert_eq!(diagram.nodes, before);
     }
 
     #[test]

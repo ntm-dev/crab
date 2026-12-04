@@ -2,7 +2,7 @@
 //! never changes, whatever the title becomes.
 
 use crate::diagram::{Diagram, generate_id};
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use std::{
     path::{Path, PathBuf},
     time::SystemTime,
@@ -45,8 +45,9 @@ impl DiagramStore {
         Self { directory }
     }
 
-    fn path(&self, id: &str) -> PathBuf {
-        self.directory.join(format!("{id}.json"))
+    fn path(&self, id: &str) -> Result<PathBuf> {
+        ensure!(valid_id(id), "`{id}` is not a valid diagram id");
+        Ok(self.directory.join(format!("{id}.json")))
     }
 
     /// Every diagram file. A file that cannot be read shows up as an `Err` and the rest still
@@ -63,7 +64,11 @@ impl DiagramStore {
                 continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
-            let loaded = read_diagram(&path).and_then(|diagram| {
+            let stem = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default();
+            let loaded = read_diagram(&path, stem).and_then(|diagram| {
                 let modified = entry.metadata()?.modified()?;
                 Ok(DiagramSummary {
                     id: diagram.id,
@@ -89,16 +94,16 @@ impl DiagramStore {
     }
 
     pub fn load(&self, id: &str) -> Result<Diagram> {
-        read_diagram(&self.path(id))
+        read_diagram(&self.path(id)?, id)
     }
 
     /// Writes through a temporary file in the same directory, then renames it over the target, so
     /// a crash never leaves half a file.
     pub fn save(&self, diagram: &Diagram) -> Result<()> {
+        let target = self.path(&diagram.id)?;
         std::fs::create_dir_all(&self.directory)
             .with_context(|| format!("cannot create {}", self.directory.display()))?;
         let text = serde_json::to_string_pretty(diagram)?;
-        let target = self.path(&diagram.id);
         let temporary = self
             .directory
             .join(format!(".{}.{}.tmp", diagram.id, generate_id()));
@@ -114,7 +119,7 @@ impl DiagramStore {
     /// Saves a diagram that is not on disk yet. If its id is already a file, it gets a new id
     /// first, so it never overwrites another diagram.
     pub fn save_new(&self, mut diagram: Diagram) -> Result<Diagram> {
-        while self.path(&diagram.id).exists() {
+        while self.path(&diagram.id)?.exists() {
             diagram.id = generate_id();
         }
         self.save(&diagram)?;
@@ -123,7 +128,7 @@ impl DiagramStore {
 
     /// Deleting a diagram that is already gone is fine.
     pub fn delete(&self, id: &str) -> Result<()> {
-        match std::fs::remove_file(self.path(id)) {
+        match std::fs::remove_file(self.path(id)?) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error).with_context(|| format!("cannot delete diagram {id}")),
@@ -138,10 +143,27 @@ impl DiagramStore {
     }
 }
 
-fn read_diagram(path: &Path) -> Result<Diagram> {
+/// Ids become file names, so they may hold only letters, digits, `_` and `-`.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
+}
+
+/// Reads a diagram file whose name says it is `expected_id`. The body must agree.
+fn read_diagram(path: &Path, expected_id: &str) -> Result<Diagram> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("{} is not a diagram", path.display()))
+    let diagram: Diagram = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not a diagram", path.display()))?;
+    ensure!(
+        diagram.id == expected_id,
+        "id does not match file name ({} in {}.json)",
+        diagram.id,
+        expected_id
+    );
+    Ok(diagram)
 }
 
 #[cfg(test)]
@@ -279,6 +301,51 @@ mod tests {
             .map(|item| item.unwrap().title)
             .collect();
         assert_eq!(titles, vec!["Newer", "Older"]);
+    }
+
+    #[test]
+    fn load_refuses_an_id_that_leaves_the_store() {
+        let (directory, store) = store();
+        std::fs::write(
+            directory.path().join("x.json"),
+            r#"{"id":"x","title":"Outside"}"#,
+        )
+        .unwrap();
+        assert!(store.load("../x").is_err());
+        assert!(directory.path().join("x.json").exists());
+    }
+
+    #[test]
+    fn delete_refuses_an_id_that_leaves_the_store() {
+        let (directory, store) = store();
+        std::fs::write(directory.path().join("x.json"), "{}").unwrap();
+        assert!(store.delete("../x").is_err());
+        assert!(directory.path().join("x.json").exists());
+    }
+
+    #[test]
+    fn save_refuses_an_id_that_leaves_the_store() {
+        let (directory, store) = store();
+        let mut diagram = Diagram::new("Escape");
+        diagram.id = "../x".into();
+        assert!(store.save(&diagram).is_err());
+        assert!(!directory.path().join("x.json").exists());
+        assert!(store.rename("../x", "New").is_err());
+    }
+
+    #[test]
+    fn a_file_whose_body_id_differs_from_its_name_is_an_error() {
+        let (_directory, store) = store();
+        std::fs::create_dir_all(&store.directory).unwrap();
+        std::fs::write(
+            store.directory.join("a.json"),
+            r#"{"id": "b", "title": "Mismatch"}"#,
+        )
+        .unwrap();
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].as_ref().unwrap_err().file_name, "a.json");
+        assert!(store.load("a").is_err());
     }
 
     #[test]
