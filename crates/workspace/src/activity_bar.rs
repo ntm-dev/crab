@@ -50,13 +50,14 @@ pub(crate) fn bar_width(window: &Window, cx: &App) -> Pixels {
 
 /// Entries are shown in this order by `Panel::panel_key()` until the user drags
 /// them around. Panels not listed come after, in dock order (left dock first).
-const DEFAULT_ORDER: [&str; 6] = [
+const DEFAULT_ORDER: [&str; 7] = [
     "ProjectPanel",
     "SearchPanel",
     "GitPanel",
     "OutlinePanel",
     "DebugPanel",
     "AgentPanel",
+    "DiagramPanel",
 ];
 
 const ORDER_KEY: &str = "activity_bar_order";
@@ -523,6 +524,13 @@ mod tests {
         fn activation_priority(&self) -> u32 {
             INDEX as u32
         }
+    }
+
+    #[test]
+    fn the_diagram_panel_comes_right_after_the_agent_panel_in_the_default_order() {
+        let position = |key: &str| DEFAULT_ORDER.iter().position(|entry| *entry == key);
+        let agent = position("AgentPanel").expect("the agent panel is in the default order");
+        assert_eq!(position("DiagramPanel"), Some(agent + 1));
     }
 
     #[gpui::test]

@@ -2381,6 +2381,7 @@ dependencies = [
  "notifications",
  "objc",
  "onboarding",
+ "orchestrator_ui",
  "outline",
  "outline_panel",
  "parking_lot",
@@ -8314,14 +8315,20 @@ dependencies = [
 name = "orchestrator_ui"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "editor",
  "gpui",
  "i18n",
+ "menu",
  "orchestrator",
+ "paths",
  "serde_json",
  "settings",
+ "tempfile",
  "theme",
  "theme_settings",
  "ui",
+ "util",
  "workspace",
 ]
 

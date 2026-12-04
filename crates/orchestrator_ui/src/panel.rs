@@ -1,0 +1,1025 @@
+//! The "Diagrams" panel in the activity bar, below the chats: the diagrams saved under the app's
+//! data directory, newest first. A click selects a row; opening it in a tab comes later.
+
+use crate::{NewDiagram, ToggleFocus, view::display_title};
+use anyhow::Result;
+use editor::{Editor, EditorEvent};
+use gpui::{
+    Action, AnyElement, App, AsyncWindowContext, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, MouseButton, MouseDownEvent, Pixels, Point, PromptButton, PromptLevel,
+    Rems, Render, ScrollHandle, Subscription, WeakEntity, Window, anchored, deferred, rems,
+};
+use i18n::{n, t};
+use orchestrator::{Diagram, DiagramStore, DiagramSummary, LoadError, diagrams_directory};
+use std::time::SystemTime;
+use ui::{ContextMenu, Tooltip, prelude::*};
+use util::ResultExt as _;
+use workspace::{
+    Toast, Workspace,
+    dock::{DockPosition, Panel, PanelEvent},
+    notifications::NotificationId,
+};
+
+const DEFAULT_WIDTH: f32 = 300.;
+const ACTIVATION_PRIORITY: u32 = 10;
+
+const SPACING: f32 = 8.;
+const TOOLBAR_PADDING_TOP: f32 = 8.;
+const TOOLBAR_PADDING_BOTTOM: f32 = 4.;
+const TOOLBAR_HEIGHT: f32 = 29.;
+const LIST_PADDING_TOP: f32 = 4.;
+const LIST_GAP: f32 = 2.;
+const ROW_GAP: f32 = 2.;
+const ROW_PADDING_Y: f32 = 6.;
+const ROW_CORNER_RADIUS: f32 = 8.;
+/// The width of a small icon plus the gap after it, so the details line up under the title.
+const DETAILS_INDENT: f32 = 22.;
+const EMPTY_BUTTON_HEIGHT: f32 = 36.;
+const EMPTY_BUTTON_GAP: f32 = 10.;
+const EMPTY_BUTTON_CORNER_RADIUS: f32 = 6.;
+const RENAME_FIELD_HEIGHT: f32 = 21.;
+const RENAME_FIELD_PADDING_X: f32 = 4.;
+const RENAME_FIELD_CORNER_RADIUS: f32 = 4.;
+
+/// Font sizes in pixels at the default UI size.
+const TITLE_FONT_SIZE: f32 = 13.;
+const DETAILS_FONT_SIZE: f32 = 11.;
+const HINT_FONT_SIZE: f32 = 12.;
+const DEFAULT_FONT_SIZE: f32 = 16.;
+
+const SECONDS_PER_MINUTE: u64 = 60;
+const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
+const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
+
+fn font_size(pixels_at_default: f32) -> Rems {
+    rems(pixels_at_default / DEFAULT_FONT_SIZE)
+}
+
+struct RenameField {
+    id: String,
+    editor: Entity<Editor>,
+    _subscription: Subscription,
+}
+
+struct RowMenu {
+    menu: Entity<ContextMenu>,
+    position: Point<Pixels>,
+    _dismiss: Subscription,
+}
+
+pub struct DiagramPanel {
+    workspace: WeakEntity<Workspace>,
+    store: DiagramStore,
+    /// The store's list at the last refresh: newest first, broken files last.
+    entries: Vec<Result<DiagramSummary, LoadError>>,
+    selected: Option<String>,
+    renaming: Option<RenameField>,
+    row_menu: Option<RowMenu>,
+    list_scroll: ScrollHandle,
+    focus_handle: FocusHandle,
+}
+
+impl DiagramPanel {
+    pub fn new(
+        workspace: WeakEntity<Workspace>,
+        store: DiagramStore,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut panel = Self {
+            workspace,
+            store,
+            entries: Vec::new(),
+            selected: None,
+            renaming: None,
+            row_menu: None,
+            list_scroll: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+        };
+        panel.refresh(cx);
+        panel
+    }
+
+    pub async fn load(
+        workspace: WeakEntity<Workspace>,
+        mut cx: AsyncWindowContext,
+    ) -> Result<Entity<Self>> {
+        let store = DiagramStore::new(diagrams_directory(paths::data_dir()));
+        workspace.update_in(&mut cx, |_, _, cx| {
+            let workspace = cx.entity().downgrade();
+            cx.new(|cx| Self::new(workspace, store, cx))
+        })
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.entries = self.store.list();
+        if let Some(selected) = &self.selected
+            && self.summary(selected).is_none()
+        {
+            self.selected = None;
+        }
+        cx.notify();
+    }
+
+    fn summary(&self, id: &str) -> Option<&DiagramSummary> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.as_ref().ok())
+            .find(|summary| summary.id == id)
+    }
+
+    fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.selected = Some(id.to_string());
+        cx.notify();
+    }
+
+    pub(crate) fn new_diagram(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.create_diagram(cx) {
+            self.show_error(
+                t!(
+                    "Couldn't create a diagram: {error}",
+                    error = format!("{error:#}")
+                ),
+                cx,
+            );
+        }
+    }
+
+    fn create_diagram(&mut self, cx: &mut Context<Self>) -> Result<String> {
+        let diagram = self.store.save_new(Diagram::new(&t!("New diagram")))?;
+        self.selected = Some(diagram.id.clone());
+        self.refresh(cx);
+        Ok(diagram.id)
+    }
+
+    fn rename_diagram(&mut self, id: &str, title: &str, cx: &mut Context<Self>) -> Result<()> {
+        self.store.rename(id, title)?;
+        self.refresh(cx);
+        Ok(())
+    }
+
+    fn delete_diagram(&mut self, id: &str, cx: &mut Context<Self>) -> Result<()> {
+        self.store.delete(id)?;
+        self.refresh(cx);
+        Ok(())
+    }
+
+    fn show_error(&self, message: SharedString, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<DiagramPanel>(),
+                        message.to_string(),
+                    )
+                    .autohide(),
+                    cx,
+                )
+            })
+            .log_err();
+    }
+
+    fn start_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.summary(&id).map(|summary| summary.title.clone()) else {
+            return;
+        };
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_text(current, window, cx);
+            editor.select_all(&Default::default(), window, cx);
+            editor
+        });
+        let subscription = cx.subscribe_in(
+            &editor,
+            window,
+            |this, _, event: &EditorEvent, window, cx| {
+                if matches!(event, EditorEvent::Blurred) {
+                    this.finish_rename(true, window, cx);
+                }
+            },
+        );
+        window.focus(&editor.focus_handle(cx), cx);
+        self.renaming = Some(RenameField {
+            id,
+            editor,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// A blank title is not saved: the diagram keeps its old one.
+    fn finish_rename(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.renaming.take() else {
+            return;
+        };
+        if save {
+            let text = field.editor.read(cx).text(cx);
+            let title = text.trim();
+            if !title.is_empty()
+                && let Err(error) = self.rename_diagram(&field.id, title, cx)
+            {
+                self.show_error(
+                    t!(
+                        "Couldn't rename the diagram: {error}",
+                        error = format!("{error:#}")
+                    ),
+                    cx,
+                );
+            }
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn confirm_delete(
+        &mut self,
+        id: String,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &t!("Delete \"{title}\"?", title = title),
+            Some(&t!("This cannot be undone.")),
+            &[
+                PromptButton::new(t!("Delete")),
+                PromptButton::cancel(t!("Cancel")),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                if let Err(error) = this.delete_diagram(&id, cx) {
+                    this.show_error(
+                        t!(
+                            "Couldn't delete the diagram: {error}",
+                            error = format!("{error:#}")
+                        ),
+                        cx,
+                    );
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn show_row_menu(
+        &mut self,
+        id: String,
+        title: SharedString,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity().downgrade();
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            menu.entry(t!("Rename"), None, {
+                let (panel, id) = (panel.clone(), id.clone());
+                move |window, cx| {
+                    panel
+                        .update(cx, |panel, cx| panel.start_rename(id.clone(), window, cx))
+                        .log_err();
+                }
+            })
+            .separator()
+            .entry(t!("Delete…"), None, move |window, cx| {
+                panel
+                    .update(cx, |panel, cx| {
+                        panel.confirm_delete(id.clone(), title.clone(), window, cx)
+                    })
+                    .log_err();
+            })
+        });
+        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.row_menu = None;
+            cx.notify();
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        self.row_menu = Some(RowMenu {
+            menu,
+            position,
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+
+    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+        h_flex()
+            .flex_none()
+            .gap(px(SPACING / 2.))
+            .px(px(SPACING))
+            .pt(px(TOOLBAR_PADDING_TOP))
+            .pb(px(TOOLBAR_PADDING_BOTTOM))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(TOOLBAR_HEIGHT))
+                    .px(px(SPACING))
+                    .text_size(font_size(TITLE_FONT_SIZE))
+                    .text_color(cx.theme().colors().text)
+                    .child(div().truncate().child(t!("Diagrams"))),
+            )
+            .child(
+                div().debug_selector(|| "diagram-panel-new".into()).child(
+                    IconButton::new("diagram-panel-new", IconName::Plus)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::for_action_title(t!("New Diagram"), &NewDiagram))
+                        .on_click(cx.listener(|this, _, _, cx| this.new_diagram(cx))),
+                ),
+            )
+    }
+
+    fn render_empty_state(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let text = colors.text;
+        let muted = colors.text_muted;
+        let hover = colors.element_hover;
+        v_flex()
+            .debug_selector(|| "diagram-panel-empty".into())
+            .px(px(SPACING))
+            .pt(px(LIST_PADDING_TOP))
+            .child(
+                div()
+                    .px(px(SPACING))
+                    .pb(px(SPACING))
+                    .text_size(font_size(HINT_FONT_SIZE))
+                    .text_color(colors.text_placeholder)
+                    .child(t!("No diagrams yet.")),
+            )
+            .child(
+                h_flex()
+                    .id("diagram-panel-empty-new")
+                    .debug_selector(|| "diagram-panel-empty-new".into())
+                    .h(px(EMPTY_BUTTON_HEIGHT))
+                    .gap(px(EMPTY_BUTTON_GAP))
+                    .px(px(SPACING))
+                    .rounded(px(EMPTY_BUTTON_CORNER_RADIUS))
+                    .text_size(font_size(TITLE_FONT_SIZE))
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover).text_color(text))
+                    .on_click(cx.listener(|this, _, _, cx| this.new_diagram(cx)))
+                    .child(
+                        Icon::new(IconName::Plus)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(t!("New Diagram")),
+            )
+    }
+
+    fn rename_field(&self, editor: &Entity<Editor>, cx: &Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors();
+        div()
+            .flex_1()
+            .min_w_0()
+            .h(px(RENAME_FIELD_HEIGHT))
+            .px(px(RENAME_FIELD_PADDING_X))
+            .flex()
+            .items_center()
+            .rounded(px(RENAME_FIELD_CORNER_RADIUS))
+            .border_1()
+            .border_color(colors.border_focused)
+            .bg(colors.editor_background)
+            .text_color(colors.text)
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                this.finish_rename(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                this.finish_rename(false, window, cx)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(editor.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_row(
+        &self,
+        summary: &DiagramSummary,
+        now: SystemTime,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors();
+        let text = colors.text;
+        let details_color = colors.text_placeholder;
+        let selected = self.selected.as_deref() == Some(summary.id.as_str());
+        let hover_background = if selected {
+            colors.element_selected
+        } else {
+            colors.element_hover
+        };
+        let age = now
+            .duration_since(summary.modified)
+            .map_or(0, |age| age.as_secs());
+        let title_text = display_title(&summary.title);
+        let title = match self
+            .renaming
+            .as_ref()
+            .filter(|field| field.id == summary.id)
+        {
+            Some(field) => self.rename_field(&field.editor, cx),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(font_size(TITLE_FONT_SIZE))
+                .child(title_text.clone())
+                .into_any_element(),
+        };
+        let selector = format!("diagram-row-{}", summary.id);
+        let id = summary.id.clone();
+        let menu_id = summary.id.clone();
+        v_flex()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .w_full()
+            .gap(px(ROW_GAP))
+            .px(px(SPACING))
+            .py(px(ROW_PADDING_Y))
+            .rounded(px(ROW_CORNER_RADIUS))
+            .text_color(if selected { text } else { colors.text_muted })
+            .when(selected, |this| this.bg(colors.element_selected))
+            .hover(move |style| style.bg(hover_background).text_color(text))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.select(&id, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.show_row_menu(
+                        menu_id.clone(),
+                        title_text.clone(),
+                        event.position,
+                        window,
+                        cx,
+                    )
+                }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(SPACING))
+                    .child(
+                        Icon::new(IconName::GitGraph)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(title)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(font_size(DETAILS_FONT_SIZE))
+                            .text_color(details_color)
+                            .child(format_age(age)),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(DETAILS_INDENT))
+                    .text_size(font_size(DETAILS_FONT_SIZE))
+                    .text_color(details_color)
+                    .child(node_count_label(summary.node_count)),
+            )
+            .into_any_element()
+    }
+
+    /// A file that is not a readable diagram: shown so it is not silently lost, but it cannot be
+    /// selected, renamed or deleted from here.
+    fn render_broken_row(&self, error: &LoadError, cx: &Context<Self>) -> AnyElement {
+        let selector = format!("diagram-broken-{}", error.file_name);
+        h_flex()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .w_full()
+            .gap(px(SPACING))
+            .px(px(SPACING))
+            .py(px(ROW_PADDING_Y))
+            .rounded(px(ROW_CORNER_RADIUS))
+            .text_size(font_size(TITLE_FONT_SIZE))
+            .text_color(cx.theme().colors().text_muted)
+            .tooltip(Tooltip::text(error.reason.clone()))
+            .child(
+                Icon::new(IconName::Warning)
+                    .size(IconSize::Small)
+                    .color(Color::Warning),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(error.file_name.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_list(&self, cx: &Context<Self>) -> impl IntoElement {
+        let now = SystemTime::now();
+        v_flex()
+            .id("diagram-list")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
+            .px(px(SPACING))
+            .pt(px(LIST_PADDING_TOP))
+            .pb(px(SPACING))
+            .gap(px(LIST_GAP))
+            .children(self.entries.iter().map(|entry| match entry {
+                Ok(summary) => self.render_row(summary, now, cx),
+                Err(error) => self.render_broken_row(error, cx),
+            }))
+    }
+}
+
+/// How long ago something changed, in the same short units as the chat list.
+fn format_age(seconds: u64) -> String {
+    if seconds < SECONDS_PER_MINUTE {
+        return t!("now").to_string();
+    }
+    let minutes = seconds / SECONDS_PER_MINUTE;
+    if seconds < SECONDS_PER_HOUR {
+        return t!("{count}m", count = minutes).to_string();
+    }
+    let hours = seconds / SECONDS_PER_HOUR;
+    if seconds < SECONDS_PER_DAY {
+        return t!("{count}h", count = hours).to_string();
+    }
+    let days = seconds / SECONDS_PER_DAY;
+    if days < 7 {
+        return t!("{count}d", count = days).to_string();
+    }
+    if days < 30 {
+        return t!("{count}w", count = days / 7).to_string();
+    }
+    if days < 365 {
+        return t!("{count}mo", count = days / 30).to_string();
+    }
+    t!("{count}y", count = days / 365).to_string()
+}
+
+fn node_count_label(count: usize) -> SharedString {
+    if count == 1 {
+        t!("{count} node", count = count)
+    } else {
+        t!("{count} nodes", count = count)
+    }
+}
+
+impl EventEmitter<PanelEvent> for DiagramPanel {}
+
+impl Focusable for DiagramPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for DiagramPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = if self.entries.is_empty() {
+            self.render_empty_state(cx).into_any_element()
+        } else {
+            self.render_list(cx).into_any_element()
+        };
+        v_flex()
+            .id("diagram-panel")
+            .key_context("DiagramPanel")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(cx.theme().colors().panel_background)
+            .child(self.render_toolbar(cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .when_some(self.row_menu.as_ref(), |this, row_menu| {
+                this.child(
+                    deferred(
+                        anchored()
+                            .position(row_menu.position)
+                            .anchor(gpui::Anchor::TopLeft)
+                            .child(row_menu.menu.clone()),
+                    )
+                    .with_priority(1),
+                )
+            })
+    }
+}
+
+impl Panel for DiagramPanel {
+    fn persistent_name() -> &'static str {
+        "Diagram Panel"
+    }
+
+    fn panel_key() -> &'static str {
+        "DiagramPanel"
+    }
+
+    /// Always the left dock, next to the chats.
+    fn position(&self, _: &Window, _: &App) -> DockPosition {
+        DockPosition::Left
+    }
+
+    fn position_is_valid(&self, position: DockPosition) -> bool {
+        position == DockPosition::Left
+    }
+
+    fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn default_size(&self, _: &Window, _: &App) -> Pixels {
+        px(DEFAULT_WIDTH)
+    }
+
+    fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
+        Some(IconName::GitGraph)
+    }
+
+    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
+        Some(n!("Diagrams"))
+    }
+
+    fn toggle_action(&self) -> Box<dyn Action> {
+        Box::new(ToggleFocus)
+    }
+
+    fn activation_priority(&self) -> u32 {
+        ACTIVATION_PRIORITY
+    }
+
+    /// Shown whatever agent chat's setting is: diagrams do not depend on it.
+    fn enabled(&self, _: &App) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, UpdateGlobal as _, VisualTestContext};
+    use orchestrator::Diagram;
+    use settings::SettingsStore;
+    use std::{
+        fs::File,
+        path::Path,
+        time::{Duration, SystemTime},
+    };
+
+    const MINUTE: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    fn init(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+    }
+
+    fn open<'a>(
+        directory: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<DiagramPanel>, &'a mut VisualTestContext) {
+        init(cx);
+        let store = DiagramStore::new(directory.to_path_buf());
+        let (panel, cx) =
+            cx.add_window_view(|_, cx| DiagramPanel::new(WeakEntity::new_invalid(), store, cx));
+        cx.run_until_parked();
+        (panel, cx)
+    }
+
+    /// Saves a diagram and backdates its file, so the list order does not depend on timing.
+    fn save(directory: &Path, title: &str, age: Duration) -> String {
+        let diagram = DiagramStore::new(directory.to_path_buf())
+            .save_new(Diagram::new(title))
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(directory.join(format!("{}.json", diagram.id)))
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+        diagram.id
+    }
+
+    fn json_files(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.ends_with(".json"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// The rows as the panel lists them: a title, or `broken: <file name>`.
+    fn rows(panel: &Entity<DiagramPanel>, cx: &mut VisualTestContext) -> Vec<String> {
+        panel.read_with(cx, |panel, _| {
+            panel
+                .entries
+                .iter()
+                .map(|entry| match entry {
+                    Ok(summary) => summary.title.clone(),
+                    Err(error) => format!("broken: {}", error.file_name),
+                })
+                .collect()
+        })
+    }
+
+    fn selected(panel: &Entity<DiagramPanel>, cx: &mut VisualTestContext) -> Option<String> {
+        panel.read_with(cx, |panel, _| panel.selected.clone())
+    }
+
+    fn selector(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
+
+    fn row_selector(id: &str) -> &'static str {
+        selector(format!("diagram-row-{id}"))
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn the_panel_lists_saved_diagrams_newest_first(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let oldest = save(directory.path(), "Oldest", 72 * HOUR);
+        let newest = save(directory.path(), "Newest", 2 * MINUTE);
+        let middle = save(directory.path(), "Middle", 5 * HOUR);
+
+        let (panel, cx) = open(directory.path(), cx);
+
+        assert_eq!(rows(&panel, cx), ["Newest", "Middle", "Oldest"]);
+        let tops: Vec<_> = [&newest, &middle, &oldest]
+            .into_iter()
+            .map(|id| {
+                cx.debug_bounds(row_selector(id))
+                    .unwrap_or_else(|| panic!("row {id} is drawn"))
+                    .origin
+                    .y
+            })
+            .collect();
+        assert!(
+            tops[0] < tops[1] && tops[1] < tops[2],
+            "rows are drawn newest first: {tops:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_broken_diagram_file_is_listed_with_an_error_and_the_rest_still_show(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let plan = save(directory.path(), "Plan", HOUR);
+        let ship = save(directory.path(), "Ship", 2 * HOUR);
+        std::fs::write(directory.path().join("broken.json"), "{ not a diagram").unwrap();
+
+        let (panel, cx) = open(directory.path(), cx);
+
+        assert_eq!(rows(&panel, cx), ["Plan", "Ship", "broken: broken.json"]);
+        let reason = panel.read_with(cx, |panel, _| match panel.entries.last() {
+            Some(Err(error)) => error.reason.clone(),
+            other => panic!("the last row is the broken file, got {other:?}"),
+        });
+        assert!(!reason.is_empty(), "the row keeps why the file is broken");
+        for id in [&plan, &ship] {
+            assert!(
+                cx.debug_bounds(row_selector(id)).is_some(),
+                "row {id} is drawn"
+            );
+        }
+        click("diagram-broken-broken.json", cx);
+        assert_eq!(
+            selected(&panel, cx),
+            None,
+            "a broken row cannot be selected"
+        );
+    }
+
+    #[gpui::test]
+    async fn an_empty_store_shows_an_empty_state_with_a_new_button(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (panel, cx) = open(directory.path(), cx);
+
+        assert!(rows(&panel, cx).is_empty());
+        assert!(
+            cx.debug_bounds("diagram-panel-empty").is_some(),
+            "the empty state is drawn"
+        );
+        click("diagram-panel-empty-new", cx);
+
+        let files = json_files(directory.path());
+        assert_eq!(files.len(), 1, "the button creates a diagram: {files:?}");
+        let id = selected(&panel, cx).expect("the new diagram is selected");
+        assert_eq!(files, [format!("{id}.json")]);
+        assert!(
+            cx.debug_bounds("diagram-panel-empty").is_none(),
+            "the empty state is gone"
+        );
+        assert!(
+            cx.debug_bounds(row_selector(&id)).is_some(),
+            "its row is drawn"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_new_button_creates_a_file_named_after_a_fresh_id_and_selects_it(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let existing = save(directory.path(), "Existing", HOUR);
+        let (panel, cx) = open(directory.path(), cx);
+
+        click("diagram-panel-new", cx);
+
+        let id = selected(&panel, cx).expect("the new diagram is selected");
+        assert_ne!(id, existing);
+        assert!(directory.path().join(format!("{id}.json")).exists());
+        assert_eq!(json_files(directory.path()).len(), 2);
+        assert_eq!(rows(&panel, cx), ["New diagram", "Existing"]);
+    }
+
+    #[gpui::test]
+    async fn creating_twice_gives_two_files_and_selects_the_second(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (panel, cx) = open(directory.path(), cx);
+
+        let first = panel
+            .update(cx, |panel, cx| panel.create_diagram(cx))
+            .unwrap();
+        let second = panel
+            .update(cx, |panel, cx| panel.create_diagram(cx))
+            .unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(json_files(directory.path()).len(), 2);
+        assert_eq!(selected(&panel, cx), Some(second));
+    }
+
+    #[gpui::test]
+    async fn clicking_a_row_selects_it(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        save(directory.path(), "Plan", HOUR);
+        let ship = save(directory.path(), "Ship", 2 * HOUR);
+        let (panel, cx) = open(directory.path(), cx);
+        assert_eq!(selected(&panel, cx), None);
+
+        click(row_selector(&ship), cx);
+
+        assert_eq!(selected(&panel, cx), Some(ship));
+    }
+
+    #[gpui::test]
+    async fn renaming_changes_the_title_but_not_the_id_or_the_file_name(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let id = save(directory.path(), "Draft", HOUR);
+        let (panel, cx) = open(directory.path(), cx);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.start_rename(id.clone(), window, cx)
+        });
+        let editor = panel.read_with(cx, |panel, _| {
+            panel
+                .renaming
+                .as_ref()
+                .map(|field| field.editor.clone())
+                .expect("a rename field is open")
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Release plan", window, cx)
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.finish_rename(true, window, cx)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(rows(&panel, cx), ["Release plan"]);
+        assert_eq!(json_files(directory.path()), [format!("{id}.json")]);
+        let saved = DiagramStore::new(directory.path().to_path_buf())
+            .load(&id)
+            .unwrap();
+        assert_eq!((saved.id, saved.title.as_str()), (id, "Release plan"));
+    }
+
+    #[gpui::test]
+    async fn deleting_asks_first_then_removes_the_file_and_the_row(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let keep = save(directory.path(), "Keep", HOUR);
+        let old = save(directory.path(), "Old", 2 * HOUR);
+        let (panel, cx) = open(directory.path(), cx);
+        click(row_selector(&old), cx);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.confirm_delete(old.clone(), "Old".into(), window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt(), "deleting asks first");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(rows(&panel, cx), ["Keep", "Old"], "cancel keeps it");
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.confirm_delete(old.clone(), "Old".into(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Delete");
+        cx.run_until_parked();
+
+        assert_eq!(json_files(directory.path()), [format!("{keep}.json")]);
+        assert_eq!(rows(&panel, cx), ["Keep"]);
+        assert!(
+            cx.debug_bounds(row_selector(&old)).is_none(),
+            "its row is gone"
+        );
+        assert_eq!(
+            selected(&panel, cx),
+            None,
+            "the deleted row is not selected"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_panel_is_enabled_independently_of_agent_chat(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (panel, cx) = open(directory.path(), cx);
+
+        for agent_chat_enabled in [false, true] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        content.agent_chat.get_or_insert_default().enabled =
+                            Some(agent_chat_enabled)
+                    })
+                })
+            });
+            let (enabled, icon) = panel.update_in(cx, |panel, window, cx| {
+                (panel.enabled(cx), panel.icon(window, cx))
+            });
+            assert!(enabled, "agent chat enabled: {agent_chat_enabled}");
+            assert_eq!(icon, Some(IconName::GitGraph));
+        }
+    }
+
+    #[gpui::test]
+    async fn the_panel_stays_in_the_left_dock(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (panel, cx) = open(directory.path(), cx);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.set_position(DockPosition::Right, window, cx);
+            assert_eq!(panel.position(window, cx), DockPosition::Left);
+            assert!(panel.position_is_valid(DockPosition::Left));
+            assert!(!panel.position_is_valid(DockPosition::Right));
+            assert!(!panel.position_is_valid(DockPosition::Bottom));
+            assert_eq!(panel.default_size(window, cx), px(300.));
+            assert_eq!(panel.activation_priority(), 10);
+            assert_eq!(panel.icon_tooltip(window, cx), Some("Diagrams"));
+            assert!(panel.toggle_action().partial_eq(&ToggleFocus));
+        });
+        assert_eq!(DiagramPanel::persistent_name(), "Diagram Panel");
+        assert_eq!(DiagramPanel::panel_key(), "DiagramPanel");
+    }
+
+    #[test]
+    fn ages_use_compact_units() {
+        const DAY: u64 = 24 * 60 * 60;
+        let cases = [
+            (0, "now"),
+            (59, "now"),
+            (60, "1m"),
+            (17 * 60, "17m"),
+            (5 * 60 * 60, "5h"),
+            (3 * DAY, "3d"),
+            (14 * DAY, "2w"),
+            (90 * DAY, "3mo"),
+            (800 * DAY, "2y"),
+        ];
+        for (seconds, expected) in cases {
+            assert_eq!(format_age(seconds), expected, "{seconds} seconds");
+        }
+    }
+
+    #[test]
+    fn node_counts_are_singular_for_one() {
+        assert_eq!(node_count_label(0).as_ref(), "0 nodes");
+        assert_eq!(node_count_label(1).as_ref(), "1 node");
+        assert_eq!(node_count_label(3).as_ref(), "3 nodes");
+    }
+}

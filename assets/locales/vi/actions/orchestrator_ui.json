@@ -1,0 +1,10 @@
+{
+  "orchestrator_ui::NewDiagram": {
+    "name": "Tạo sơ đồ",
+    "description": "Tạo một sơ đồ trống mới và chọn nó trong bảng sơ đồ."
+  },
+  "orchestrator_ui::ToggleFocus": {
+    "name": "Bật/tắt tiêu điểm",
+    "description": "Chuyển tiêu điểm vào hoặc ra khỏi bảng sơ đồ."
+  }
+}

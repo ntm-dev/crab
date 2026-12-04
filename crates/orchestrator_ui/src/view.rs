@@ -134,7 +134,7 @@ fn sanitize_viewport(view: Viewport) -> Viewport {
     }
 }
 
-fn display_title(title: &str) -> SharedString {
+pub(crate) fn display_title(title: &str) -> SharedString {
     if title.trim().is_empty() {
         t!("Untitled")
     } else {
