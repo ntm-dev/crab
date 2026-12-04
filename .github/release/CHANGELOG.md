@@ -4,6 +4,13 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+## 1.0.6 - 2026-12-04
+
+- Search, Source Control and Chat panel titles match Explorer, and sub-section headers share one style. Explorer hides the root entry when a single folder is open.
+- Sections in Explorer and Source Control can be resized by dragging the sashes and reordered by dragging the headers.
+- Zoom (UI and editor font size), Explorer section order and heights, and Git section sizes are remembered between sessions. Icons scale with zoom, the commit editor zooms, and a toast appears at the zoom limit.
+- The loading icon is the same size as the download icon.
+
 ## 1.0.5 - 2026-12-03
 
 - Hovering a commit in Git History shows GitLens-style buttons on the row (Undo, Push, Open All Changes, Copy SHA, Open on Remote). The commit popup shows branch, tag and remote refs with distinct icons and keeps its message on one line up to 66% of the window width.
