@@ -160,6 +160,16 @@ impl Diagram {
     }
 
     pub fn connect(&mut self, from: &str, to: &str) -> Result<(), DiagramError> {
+        self.check_connection(from, to)?;
+        self.edges.push(Edge {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Why [`Self::connect`] would refuse an edge from `from` to `to`, without adding it.
+    pub fn check_connection(&self, from: &str, to: &str) -> Result<(), DiagramError> {
         let known = |id: &str| self.nodes.iter().any(|node| node.id == id);
         if !known(from) || !known(to) {
             return Err(DiagramError::UnknownNode);
@@ -177,10 +187,6 @@ impl Diagram {
         if self.reaches(to, from) {
             return Err(DiagramError::Cycle);
         }
-        self.edges.push(Edge {
-            from: from.to_string(),
-            to: to.to_string(),
-        });
         Ok(())
     }
 
@@ -334,6 +340,31 @@ mod tests {
         diagram.connect(&ids[1], &ids[2]).unwrap();
         assert_eq!(diagram.connect(&ids[2], &ids[0]), Err(DiagramError::Cycle));
         assert_eq!(diagram.edges.len(), 2);
+    }
+
+    #[test]
+    fn checking_a_connection_answers_like_connect_and_adds_nothing() {
+        let (mut diagram, ids) = diagram_with(&["a", "b"]);
+        assert_eq!(diagram.check_connection(&ids[0], &ids[1]), Ok(()));
+        assert!(diagram.edges.is_empty());
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        assert_eq!(
+            diagram.check_connection(&ids[1], &ids[0]),
+            Err(DiagramError::Cycle)
+        );
+        assert_eq!(
+            diagram.check_connection(&ids[0], &ids[1]),
+            Err(DiagramError::Duplicate)
+        );
+        assert_eq!(
+            diagram.check_connection(&ids[0], &ids[0]),
+            Err(DiagramError::SelfLoop)
+        );
+        assert_eq!(
+            diagram.check_connection(&ids[0], "missing"),
+            Err(DiagramError::UnknownNode)
+        );
+        assert_eq!(diagram.edges.len(), 1);
     }
 
     #[test]

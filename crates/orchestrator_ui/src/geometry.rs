@@ -6,7 +6,7 @@
 //! Pure diagram geometry on `f32`. A [`Viewport`] maps world to screen as
 //! `screen = world * zoom + (x, y)`.
 
-use orchestrator::{Diagram, Node, Viewport};
+use orchestrator::{Diagram, Edge, Node, Viewport};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
@@ -263,6 +263,64 @@ pub fn input_handle_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Opt
         .map(|node| node.id.clone())
 }
 
+/// How far from an edge's curve, in screen pixels, a click still lands on the edge.
+pub const EDGE_HIT_TOLERANCE: f32 = 6.0;
+/// Straight pieces an edge's curve is cut into for [`edge_at`].
+const EDGE_HIT_SEGMENTS: usize = 32;
+
+/// The point at `t` (0 to 1) on a cubic bezier.
+fn cubic_point([start, control_a, control_b, end]: [Point; 4], t: f32) -> Point {
+    let u = 1.0 - t;
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    point(
+        a * start.x + b * control_a.x + c * control_b.x + d * end.x,
+        a * start.y + b * control_a.y + c * control_b.y + d * end.y,
+    )
+}
+
+/// Distance from `p` to the segment from `a` to `b`.
+fn distance_to_segment(p: Point, a: Point, b: Point) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let length_squared = dx * dx + dy * dy;
+    let t = if length_squared > 0.0 {
+        (((p.x - a.x) * dx + (p.y - a.y) * dy) / length_squared).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.x - (a.x + t * dx)).hypot(p.y - (a.y + t * dy))
+}
+
+/// The topmost edge (the last one in the list) whose curve passes within
+/// [`EDGE_HIT_TOLERANCE`] screen pixels of `screen`. An edge to a missing node is not drawn and
+/// cannot be hit.
+pub fn edge_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<Edge> {
+    let rect_of = |id: &str| {
+        diagram
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .map(node_rect)
+    };
+    diagram
+        .edges
+        .iter()
+        .rev()
+        .find(|edge| {
+            let (Some(from), Some(to)) = (rect_of(&edge.from), rect_of(&edge.to)) else {
+                return false;
+            };
+            let curve = edge_curve(&from, &to).map(|world| to_screen(view, world));
+            let mut previous = curve[0];
+            (1..=EDGE_HIT_SEGMENTS).any(|step| {
+                let next = cubic_point(curve, step as f32 / EDGE_HIT_SEGMENTS as f32);
+                let near = distance_to_segment(screen, previous, next) <= EDGE_HIT_TOLERANCE;
+                previous = next;
+                near
+            })
+        })
+        .cloned()
+}
+
 /// `calculateControlOffset`.
 fn control_offset(distance: f32, curvature: f32) -> f32 {
     if distance >= 0.0 {
@@ -307,13 +365,19 @@ pub fn bezier_path(
 /// Cubic bezier control points from the right edge middle of `from` to the
 /// left edge middle of `to`.
 pub fn edge_curve(from: &Rect, to: &Rect) -> [Point; 4] {
+    connection_curve(from, point(to.origin.x, to.origin.y + to.size.height / 2.0))
+}
+
+/// Cubic bezier control points from the right edge middle of `from` to `end`, entering it from
+/// the left: an edge, or the line that follows the pointer while a connection is dragged.
+pub fn connection_curve(from: &Rect, end: Point) -> [Point; 4] {
     let path = bezier_path(
         point(
             from.origin.x + from.size.width,
             from.origin.y + from.size.height / 2.0,
         ),
         Position::Right,
-        point(to.origin.x, to.origin.y + to.size.height / 2.0),
+        end,
         Position::Left,
         EDGE_CURVATURE,
     );
@@ -490,6 +554,34 @@ mod tests {
         let handle = pt(0.0, NODE_SIZE.height / 2.0);
         assert_eq!(input_handle_at(&d, &v, handle).as_deref(), Some("a"));
         assert_eq!(node_at(&d, &v, handle), None);
+    }
+
+    #[test]
+    fn a_click_near_an_edge_curve_hits_it_and_a_click_further_away_does_not() {
+        let mut d = diagram(vec![node("a", 0.0, 0.0), node("b", 400.0, 100.0)]);
+        d.edges.push(Edge {
+            from: "a".into(),
+            to: "b".into(),
+        });
+        let edge = Some(d.edges[0].clone());
+        let v = view(10.0, 20.0, 2.0);
+        // The middle of the curve, as xyflow places an edge label.
+        let [start, control_a, control_b, end] =
+            edge_curve(&rect_at(0.0, 0.0), &rect_at(400.0, 100.0));
+        let middle = bezier_path(start, Position::Right, end, Position::Left, EDGE_CURVATURE).label;
+        assert_eq!((control_a, control_b), (pt(320.0, 44.0), pt(320.0, 144.0)));
+        let on_curve = to_screen(&v, middle);
+        assert_eq!(edge_at(&d, &v, on_curve), edge);
+        let near = pt(on_curve.x, on_curve.y + EDGE_HIT_TOLERANCE - 1.0);
+        assert_eq!(edge_at(&d, &v, near), edge);
+        let away = pt(on_curve.x, on_curve.y + EDGE_HIT_TOLERANCE * 3.0);
+        assert_eq!(edge_at(&d, &v, away), None);
+        // Both ends of the curve, at the handles.
+        assert_eq!(edge_at(&d, &v, to_screen(&v, start)), edge);
+        assert_eq!(edge_at(&d, &v, to_screen(&v, end)), edge);
+        // An edge to a node that is gone is not drawn, so it cannot be hit.
+        d.nodes.pop();
+        assert_eq!(edge_at(&d, &v, on_curve), None);
     }
 
     #[test]

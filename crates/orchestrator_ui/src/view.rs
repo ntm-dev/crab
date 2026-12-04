@@ -1,18 +1,20 @@
 //! A diagram opened as a tab in the editor area: a dot grid that follows the viewport, edges as
 //! bezier curves with an arrowhead, nodes as cards with an input handle on the left and an output
-//! handle on the right, the zoom controls in the bottom left corner and a toolbar ("Fit view",
-//! "Auto layout") in the top right. Scrolling and dragging the background pan, `Cmd`-scrolling
-//! and pinching zoom (see [`crate::interaction`]), and a click selects a node. The viewport is
-//! saved once it has stayed still for a moment. The look follows xyflow; see [`crate::style`].
+//! handle on the right, the zoom controls in the bottom left corner and a toolbar with the
+//! inspector under it in the top right (see [`crate::toolbar`]). Scrolling and dragging the
+//! background pan, `Cmd`-scrolling and pinching zoom (see [`crate::interaction`]); nodes and
+//! edges are added, moved, selected and deleted in [`crate::edit`]. The diagram is saved once it
+//! has stayed still for a moment. The look follows xyflow; see [`crate::style`].
 
 use crate::{
     MAX_ZOOM, MIN_ZOOM,
+    edit::{Editing, Selection},
     geometry::{self, Rect, Size, arrow_head, edge_curve, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
     style::{
         CONTROL_BUTTON_SIZE, CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, DOT_DIAMETER, DOT_GAP,
-        EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH, HANDLE_DIAMETER, MIN_DOT_SPACING,
-        NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_PADDING, Palette, TOOLBAR_PADDING, node_border,
+        EDGE_SELECTED_STROKE_WIDTH, EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH, HANDLE_DIAMETER,
+        MIN_DOT_SPACING, NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_PADDING, Palette, node_border,
     },
 };
 use gpui::{
@@ -99,11 +101,16 @@ pub(crate) fn node_cards(diagram: &Diagram, view: &Viewport) -> Vec<NodeCard> {
 struct EdgeShape {
     curve: [geometry::Point; 4],
     arrow: [geometry::Point; 3],
+    selected: bool,
 }
 
 /// The shape of every edge whose two nodes exist. Computed in world units and then mapped to
 /// the screen, so the arrowhead scales with the zoom like the rest of the diagram.
-fn edge_shapes(diagram: &Diagram, view: &Viewport) -> Vec<EdgeShape> {
+fn edge_shapes(
+    diagram: &Diagram,
+    view: &Viewport,
+    selection: Option<&Selection>,
+) -> Vec<EdgeShape> {
     let rect_of = |id: &str| {
         diagram
             .nodes
@@ -127,6 +134,7 @@ fn edge_shapes(diagram: &Diagram, view: &Viewport) -> Vec<EdgeShape> {
             Some(EdgeShape {
                 curve: curve.map(|world| to_screen(view, world)),
                 arrow: arrow.map(|world| to_screen(view, world)),
+                selected: selection == Some(&Selection::Edge(edge.clone())),
             })
         })
         .collect()
@@ -184,7 +192,8 @@ pub struct DiagramView {
     pub(crate) focus_handle: FocusHandle,
     /// Shows a toast when a save fails. Unset until the view is added to a workspace.
     workspace: Option<WeakEntity<Workspace>>,
-    selected: Option<String>,
+    /// The selection, the gesture under way, the inspector and the rest of [`crate::edit`].
+    pub(crate) editing: Editing,
     /// A press of the left button on the background, until it is released. Driven by the
     /// pointer handlers in [`crate::interaction`].
     pub(crate) pan: Option<Pan>,
@@ -208,7 +217,7 @@ impl DiagramView {
             store: Arc::new(store),
             focus_handle: cx.focus_handle(),
             workspace: None,
-            selected: None,
+            editing: Editing::default(),
             pan: None,
             bounds: Rc::default(),
             pending_save: None,
@@ -242,17 +251,6 @@ impl DiagramView {
         node_cards(&self.diagram, &self.diagram.viewport)
     }
 
-    pub fn selected(&self) -> Option<&str> {
-        self.selected.as_deref()
-    }
-
-    pub(crate) fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        if self.selected != id {
-            self.selected = id;
-            cx.notify();
-        }
-    }
-
     /// Shows every node, zoomed in at most to 1. A diagram without nodes, or a view that has not
     /// been drawn yet, gets a finite viewport too.
     pub fn fit_to_window(&mut self, cx: &mut Context<Self>) {
@@ -268,11 +266,9 @@ impl DiagramView {
     }
 
     /// Lays the nodes out in columns by dependency, shows them all and saves the new positions.
-    fn auto_layout(&mut self, cx: &mut Context<Self>) {
-        self.diagram.auto_layout();
+    pub(crate) fn auto_layout(&mut self, cx: &mut Context<Self>) {
+        self.edit(Diagram::auto_layout, cx);
         self.fit_to_window(cx);
-        self.schedule_save(cx);
-        cx.notify();
     }
 
     /// Every viewport change goes through here: it is normalised (a zoom of 0 or NaN would make
@@ -288,8 +284,8 @@ impl DiagramView {
     }
 
     /// Writes the diagram once nothing has changed for [`SAVE_DELAY`]. Each call restarts the
-    /// wait.
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+    /// wait. Called only by [`Self::set_viewport`] and [`Self::edit`].
+    pub(crate) fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.pending_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
             let Ok((store, diagram)) =
@@ -335,7 +331,7 @@ impl DiagramView {
     }
 
     #[cfg(test)]
-    fn saves(&self) -> usize {
+    pub(crate) fn saves(&self) -> usize {
         self.saves
     }
 }
@@ -408,27 +404,48 @@ fn paint_dots(bounds: Bounds<Pixels>, view: &Viewport, color: Hsla, window: &mut
     }
 }
 
+/// The edges, the selected one in the accent color, and the line of a connection being dragged
+/// (`preview`, in view coordinates).
 fn paint_edges(
     bounds: Bounds<Pixels>,
     edges: &[EdgeShape],
+    preview: Option<[geometry::Point; 4]>,
     zoom: f32,
-    color: Hsla,
+    palette: &Palette,
     window: &mut Window,
 ) {
     let at = |point: geometry::Point| bounds.origin + pixels(point);
-    for edge in edges {
-        let [start, control_a, control_b, end] = edge.curve;
-        let mut line = PathBuilder::stroke(px(EDGE_STROKE_WIDTH * zoom));
+    let stroke = |[start, control_a, control_b, end]: [geometry::Point; 4],
+                  width: f32,
+                  color: Hsla,
+                  window: &mut Window| {
+        let mut line = PathBuilder::stroke(px(width * zoom));
         line.move_to(at(start));
         line.cubic_bezier_to(at(end), at(control_a), at(control_b));
         if let Ok(path) = line.build() {
             window.paint_path(path, color);
         }
+    };
+    for edge in edges {
+        let (color, width) = if edge.selected {
+            (palette.edge_selected, EDGE_SELECTED_STROKE_WIDTH)
+        } else {
+            (palette.edge, EDGE_STROKE_WIDTH)
+        };
+        stroke(edge.curve, width, color, window);
         let mut arrow = PathBuilder::fill();
         arrow.add_polygon(&edge.arrow.map(at), true);
         if let Ok(path) = arrow.build() {
             window.paint_path(path, color);
         }
+    }
+    if let Some(curve) = preview {
+        stroke(
+            curve,
+            EDGE_SELECTED_STROKE_WIDTH,
+            palette.edge_selected,
+            window,
+        );
     }
 }
 
@@ -545,38 +562,9 @@ fn render_controls(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
         ))
 }
 
-/// "Fit view" and "Auto layout" in the top right corner, over the diagram.
-fn render_toolbar(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
-    let fit_view = Button::new("diagram-fit-view", t!("Fit view"))
-        .label_size(LabelSize::Small)
-        .on_click(cx.listener(|view, _, _, cx| view.fit_to_window(cx)));
-    let auto_layout = Button::new("diagram-auto-layout", t!("Auto layout"))
-        .label_size(LabelSize::Small)
-        .on_click(cx.listener(|view, _, _, cx| view.auto_layout(cx)));
-    h_flex()
-        .absolute()
-        .top(px(CONTROLS_MARGIN))
-        .right(px(CONTROLS_MARGIN))
-        .occlude()
-        .p(px(TOOLBAR_PADDING))
-        .gap(px(TOOLBAR_PADDING))
-        .bg(palette.controls_background)
-        .border(px(CONTROL_SEPARATOR_WIDTH))
-        .border_color(palette.controls_separator)
-        .child(
-            div()
-                .debug_selector(|| "diagram-fit-view".into())
-                .child(fit_view),
-        )
-        .child(
-            div()
-                .debug_selector(|| "diagram-auto-layout".into())
-                .child(auto_layout),
-        )
-}
-
 impl Render for DiagramView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_inspector(window, cx);
         let palette = Palette::from_theme(cx);
         let root = div()
             .key_context("DiagramView")
@@ -584,27 +572,37 @@ impl Render for DiagramView {
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(palette.background);
+            .bg(palette.background)
+            .on_key_down(cx.listener(Self::key_down));
         if self.diagram.nodes.is_empty() {
-            return root.child(
-                v_flex()
-                    .debug_selector(|| "diagram-empty-hint".into())
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .child(Label::new(empty_hint()).color(Color::Muted)),
-            );
+            // Measured here too, so "Add node" knows where the middle of the view is.
+            let drawn_at = self.bounds.clone();
+            let measure = canvas(move |bounds, _, _| drawn_at.set(bounds), |_, _, _, _| {})
+                .absolute()
+                .size_full();
+            return root
+                .child(measure)
+                .child(
+                    v_flex()
+                        .debug_selector(|| "diagram-empty-hint".into())
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .child(Label::new(empty_hint()).color(Color::Muted)),
+                )
+                .child(self.render_side(&palette, cx));
         }
 
         let view = self.diagram.viewport;
-        let edges = edge_shapes(&self.diagram, &view);
+        let edges = edge_shapes(&self.diagram, &view, self.selection());
+        let preview = self.connection_preview();
         let drawn_at = self.bounds.clone();
         let this = cx.entity().downgrade();
         let background = canvas(
             move |bounds, _, _| drawn_at.set(bounds),
             move |bounds, _, window, _| {
                 paint_dots(bounds, &view, palette.dot, window);
-                paint_edges(bounds, &edges, view.zoom, palette.edge, window);
+                paint_edges(bounds, &edges, preview, view.zoom, &palette, window);
                 // A pan follows the pointer and ends on release even outside the view.
                 let moving = this.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
@@ -615,7 +613,9 @@ impl Render for DiagramView {
                 let releasing = this.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                        releasing.update(cx, |view, cx| view.release(cx)).ok();
+                        releasing
+                            .update(cx, |view, cx| view.release(event.position, cx))
+                            .ok();
                     }
                 });
             },
@@ -625,7 +625,7 @@ impl Render for DiagramView {
             .node_cards()
             .iter()
             .map(|card| {
-                let selected = self.selected.as_deref() == Some(card.id.as_str());
+                let selected = self.selected() == Some(card.id.as_str());
                 render_card(card, view.zoom, selected, &palette, cx)
             })
             .collect();
@@ -642,7 +642,7 @@ impl Render for DiagramView {
             )
             .children(cards)
             .child(render_controls(&palette, cx))
-            .child(render_toolbar(&palette, cx))
+            .child(self.render_side(&palette, cx))
     }
 }
 

@@ -46,6 +46,21 @@ pub const CONTROL_BUTTON_SIZE: f32 = 26.0;
 pub const CONTROL_SEPARATOR_WIDTH: f32 = 1.0;
 /// Space around and between the buttons of the toolbar in the top right corner.
 pub const TOOLBAR_PADDING: f32 = 4.0;
+/// Stroke of the selected edge and of the line that follows the pointer while a connection is
+/// dragged, in world units like [`EDGE_STROKE_WIDTH`].
+pub const EDGE_SELECTED_STROKE_WIDTH: f32 = 2.0;
+
+/// Width of the inspector on the right of the diagram, in screen pixels.
+pub const INSPECTOR_WIDTH: f32 = 280.0;
+/// Space around and between the fields of the inspector.
+pub const INSPECTOR_PADDING: f32 = 8.0;
+/// Inner space of a text field in the inspector.
+pub const INSPECTOR_FIELD_PADDING: f32 = 6.0;
+/// Corner radius of a text field in the inspector.
+pub const INSPECTOR_FIELD_CORNER_RADIUS: f32 = 4.0;
+/// Lines the prompt field shows when empty, and at most before it scrolls.
+pub const INSPECTOR_PROMPT_MIN_LINES: usize = 4;
+pub const INSPECTOR_PROMPT_MAX_LINES: usize = 12;
 
 /// The colors of a diagram, taken from the active theme.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +68,10 @@ pub struct Palette {
     pub background: Hsla,
     pub dot: Hsla,
     pub edge: Hsla,
+    /// The selected edge and the line of a connection being dragged.
+    pub edge_selected: Hsla,
+    pub field_background: Hsla,
+    pub field_border: Hsla,
     pub node_background: Hsla,
     pub node_text: Hsla,
     pub handle_fill: Hsla,
@@ -69,6 +88,9 @@ impl Palette {
             background: colors.editor_background,
             dot: colors.border,
             edge: colors.text_muted,
+            edge_selected: colors.border_focused,
+            field_background: colors.editor_background,
+            field_border: colors.border,
             node_background: colors.elevated_surface_background,
             node_text: colors.text,
             handle_fill: colors.editor_background,

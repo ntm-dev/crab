@@ -1,10 +1,10 @@
 //! How the pointer moves a diagram: a scroll pans, a scroll with `Cmd` or a pinch zooms around
-//! the pointer, a press on a node selects it, and a press on the background becomes a pan once
-//! it moves (or stays a click that clears the selection). The arithmetic is in pure functions;
-//! the handlers at the end apply it to a [`DiagramView`].
+//! the pointer, a press on a node, a handle or an edge is handed to [`crate::edit`], and a press
+//! on the background becomes a pan once it moves (or stays a click that clears the selection).
+//! The arithmetic is in pure functions; the handlers at the end apply it to a [`DiagramView`].
 
 use crate::{
-    geometry::{Point, node_at, zoom_at},
+    geometry::{Point, zoom_at},
     view::DiagramView,
 };
 use gpui::{
@@ -116,32 +116,37 @@ impl DiagramView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        self.clear_message(cx);
         let position = self.local(event.position);
-        match node_at(&self.diagram, &self.diagram.viewport, position) {
-            Some(id) => {
-                self.pan = None;
-                self.select(Some(id), cx);
-            }
-            None => self.pan = Some(Pan::new(position, self.diagram.viewport)),
+        self.pan = None;
+        if !self.press_on_diagram(position, cx) {
+            self.pan = Some(Pan::new(position, self.diagram.viewport));
         }
     }
 
-    /// Follows the pointer during a pan. A move with the left button up means the release
-    /// happened where the view could not see it: the pan ends there.
+    /// Follows the pointer during a pan or a gesture of [`crate::edit`]. A move with the left
+    /// button up means the release happened where the view could not see it: the pan or the
+    /// gesture ends there.
     pub(crate) fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
             self.pan = None;
+            self.end_gesture(None, cx);
             return;
         }
         let position = self.local(event.position);
+        if self.drag_gesture(position, cx) {
+            return;
+        }
         if let Some(viewport) = self.pan.as_mut().and_then(|pan| pan.moved_to(position)) {
             self.set_viewport(viewport, cx);
         }
     }
 
-    /// Ends a press on the background: a pan stays where it was dropped, a click clears the
-    /// selection.
-    pub(crate) fn release(&mut self, cx: &mut Context<Self>) {
+    /// Ends a press at `position` (window coordinates): a gesture is finished, a pan stays
+    /// where it was dropped, and a click on the background clears the selection.
+    pub(crate) fn release(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let position = self.local(position);
+        self.end_gesture(Some(position), cx);
         if let Some(pan) = self.pan.take()
             && pan.is_click()
         {
@@ -190,7 +195,7 @@ impl DiagramView {
 mod tests {
     use super::*;
     use crate::{
-        geometry::to_world,
+        geometry::{node_at, to_world},
         view::tests::{BACKGROUND, at, init, saved, scroll, two_nodes},
     };
     use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, px};

@@ -1,0 +1,933 @@
+//! Changing a diagram from its view: adding a node at the middle of the view, dragging a node,
+//! dragging from an output handle to an input handle to connect two nodes, selecting a node or
+//! an edge, deleting the selection with `Delete` or `Backspace`, and undoing the last deleted
+//! node with `Cmd-Z` (`Ctrl-Z` off macOS). Every change to the diagram goes through
+//! [`DiagramView::edit`], the one place that redraws and saves it.
+
+use crate::{
+    geometry::{
+        NODE_SIZE, Point, Size, connection_curve, edge_at, input_handle_at, node_at, node_rect,
+        output_handle_at, to_screen, to_world,
+    },
+    inspector::Inspector,
+    interaction::CLICK_SLOP,
+    view::DiagramView,
+};
+use gpui::{Context, KeyDownEvent, SharedString, Task, Window};
+use i18n::t;
+use orchestrator::{Diagram, DiagramError, Edge, Node, Viewport};
+use std::time::Duration;
+
+/// How long a refused connection's message stays under the toolbar, unless the next press
+/// clears it sooner.
+pub(crate) const MESSAGE_TIMEOUT: Duration = Duration::from_secs(4);
+/// The id a new node starts from; [`Diagram::add_node`] adds a number when it is taken.
+const NEW_NODE_ID: &str = "task";
+
+/// What is selected in a diagram: a node or an edge.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Selection {
+    Node(String),
+    Edge(Edge),
+}
+
+/// A press of the left button that changes the diagram as the pointer moves.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Gesture {
+    /// A press on a node's body: the node follows the pointer.
+    MoveNode(NodeMove),
+    /// A press on a node's output handle: a line follows the pointer (`cursor`, in view
+    /// coordinates) until it is dropped on an input handle.
+    Connect { from: String, cursor: Point },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NodeMove {
+    id: String,
+    pressed_at: Point,
+    /// The node's position when the press began, in world units.
+    start: Point,
+    zoom: f32,
+    moved: bool,
+}
+
+impl NodeMove {
+    /// The node's position with the pointer at `position`. Until the pointer has moved past
+    /// [`CLICK_SLOP`] the press is still a click and the node stays.
+    fn moved_to(&mut self, position: Point) -> Option<Point> {
+        let (dx, dy) = (
+            position.x - self.pressed_at.x,
+            position.y - self.pressed_at.y,
+        );
+        if !self.moved && dx.abs() + dy.abs() < CLICK_SLOP {
+            return None;
+        }
+        self.moved = true;
+        Some(dragged_position(
+            self.start,
+            self.pressed_at,
+            position,
+            self.zoom,
+        ))
+    }
+}
+
+/// Where a node that started at `start` (world units) ends up when the pointer moves from
+/// `pressed_at` to `now` (screen pixels): the distance on screen divided by the zoom.
+pub(crate) fn dragged_position(start: Point, pressed_at: Point, now: Point, zoom: f32) -> Point {
+    Point {
+        x: start.x + (now.x - pressed_at.x) / zoom,
+        y: start.y + (now.y - pressed_at.y) / zoom,
+    }
+}
+
+/// A node deleted from the diagram, with where it stood in the list and its edges, so it can
+/// come back.
+#[derive(Clone, Debug)]
+struct Removed {
+    index: usize,
+    node: Node,
+    edges: Vec<Edge>,
+}
+
+/// The editing state of a [`DiagramView`].
+#[derive(Default)]
+pub(crate) struct Editing {
+    pub(crate) selection: Option<Selection>,
+    pub(crate) gesture: Option<Gesture>,
+    /// Why the last connection was refused, shown under the toolbar.
+    message: Option<SharedString>,
+    message_timeout: Option<Task<()>>,
+    /// The last deleted node, for one level of undo.
+    removed: Option<Removed>,
+    /// The agents a node can be given, besides the default (none).
+    pub(crate) agents: Vec<SharedString>,
+    pub(crate) inspector: Option<Inspector>,
+}
+
+/// Why [`Diagram::connect`] refused an edge, in words for the user.
+pub(crate) fn connect_error_message(error: DiagramError) -> SharedString {
+    match error {
+        DiagramError::UnknownNode => t!("That task no longer exists."),
+        DiagramError::SelfLoop => t!("A task cannot wait for itself."),
+        DiagramError::Cycle => t!("That arrow would make tasks wait for each other."),
+        DiagramError::Duplicate => t!("Those tasks are already connected."),
+    }
+}
+
+/// "Task 1", "Task 2", …: the first number no node has as its title.
+pub(crate) fn new_node_title(diagram: &Diagram) -> String {
+    let title = |number: usize| t!("Task {number}", number = number).to_string();
+    (1..)
+        .map(title)
+        .find(|candidate| diagram.nodes.iter().all(|node| node.title != *candidate))
+        .unwrap_or_default()
+}
+
+/// Where a new node goes, in world units, so that its middle is the middle of a view of
+/// `area` screen pixels.
+pub(crate) fn new_node_origin(view: &Viewport, area: Size) -> Point {
+    let middle = to_world(
+        view,
+        Point {
+            x: area.width / 2.,
+            y: area.height / 2.,
+        },
+    );
+    Point {
+        x: middle.x - NODE_SIZE.width / 2.,
+        y: middle.y - NODE_SIZE.height / 2.,
+    }
+}
+
+impl DiagramView {
+    /// Every change to the diagram goes through here: it applies `change`, redraws, and saves
+    /// once nothing has changed for a moment.
+    pub(crate) fn edit<R>(
+        &mut self,
+        change: impl FnOnce(&mut Diagram) -> R,
+        cx: &mut Context<Self>,
+    ) -> R {
+        let result = change(&mut self.diagram);
+        self.schedule_save(cx);
+        cx.notify();
+        result
+    }
+
+    pub fn selection(&self) -> Option<&Selection> {
+        self.editing.selection.as_ref()
+    }
+
+    /// The id of the selected node, if a node is selected.
+    pub fn selected(&self) -> Option<&str> {
+        match &self.editing.selection {
+            Some(Selection::Node(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn select(&mut self, selection: Option<Selection>, cx: &mut Context<Self>) {
+        if self.editing.selection != selection {
+            self.editing.selection = selection;
+            cx.notify();
+        }
+    }
+
+    /// The agents the inspector offers, besides the default. Empty until the app passes in the
+    /// enabled ones.
+    pub fn set_agents(&mut self, agents: Vec<SharedString>, cx: &mut Context<Self>) {
+        self.editing.agents = agents;
+        cx.notify();
+    }
+
+    pub(crate) fn message(&self) -> Option<&SharedString> {
+        self.editing.message.as_ref()
+    }
+
+    fn show_message(&mut self, message: SharedString, cx: &mut Context<Self>) {
+        self.editing.message = Some(message);
+        self.editing.message_timeout = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MESSAGE_TIMEOUT).await;
+            this.update(cx, |this, cx| this.clear_message(cx)).ok();
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_message(&mut self, cx: &mut Context<Self>) {
+        self.editing.message_timeout = None;
+        if self.editing.message.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Adds a node in the middle of the view and selects it.
+    pub(crate) fn add_node(&mut self, cx: &mut Context<Self>) {
+        let area = self.bounds.get().size;
+        let origin = new_node_origin(
+            &self.diagram.viewport,
+            Size {
+                width: f32::from(area.width),
+                height: f32::from(area.height),
+            },
+        );
+        let title = new_node_title(&self.diagram);
+        // The id comes from a fixed ASCII base; the title is the user's language.
+        let id = self.edit(
+            |diagram| {
+                let id = diagram.add_node(NEW_NODE_ID, origin.x, origin.y);
+                if let Some(node) = diagram.nodes.iter_mut().find(|node| node.id == id) {
+                    node.title = title;
+                }
+                id
+            },
+            cx,
+        );
+        self.select(Some(Selection::Node(id)), cx);
+    }
+
+    /// Deletes a node and its edges. It can be brought back with [`Self::undo`].
+    pub(crate) fn delete_node(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.diagram.nodes.iter().position(|node| node.id == id) else {
+            return;
+        };
+        let removed = self.edit(
+            |diagram| {
+                let node = diagram.nodes[index].clone();
+                let edges = diagram
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.from == id || edge.to == id)
+                    .cloned()
+                    .collect();
+                diagram.remove_node(id);
+                Removed { index, node, edges }
+            },
+            cx,
+        );
+        self.editing.removed = Some(removed);
+        if self.selected() == Some(id) {
+            self.select(None, cx);
+        }
+    }
+
+    /// Deletes the selected node (with its edges) or the selected edge.
+    pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        match self.editing.selection.clone() {
+            None => {}
+            Some(Selection::Node(id)) => self.delete_node(&id, cx),
+            Some(Selection::Edge(edge)) => {
+                self.edit(|diagram| diagram.disconnect(&edge.from, &edge.to), cx);
+                self.select(None, cx);
+            }
+        }
+    }
+
+    /// Brings back the last deleted node with the edges it had, as far as they still fit: an
+    /// edge to a node deleted since, or one that would now close a loop, stays out. Nothing
+    /// happens if a node added since took its id.
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+        let Some(Removed { index, node, edges }) = self.editing.removed.take() else {
+            return;
+        };
+        if self.diagram.nodes.iter().any(|other| other.id == node.id) {
+            return;
+        }
+        let id = node.id.clone();
+        self.edit(
+            |diagram| {
+                let index = index.min(diagram.nodes.len());
+                diagram.nodes.insert(index, node);
+                for edge in edges {
+                    // Refused edges stay out; see above.
+                    diagram.connect(&edge.from, &edge.to).ok();
+                }
+            },
+            cx,
+        );
+        self.select(Some(Selection::Node(id)), cx);
+    }
+
+    fn change_node(
+        &mut self,
+        id: &str,
+        unchanged: impl Fn(&Node) -> bool,
+        change: impl FnOnce(&mut Node),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.diagram.nodes.iter().position(|node| node.id == id) else {
+            return;
+        };
+        if unchanged(&self.diagram.nodes[index]) {
+            return;
+        }
+        self.edit(
+            |diagram| {
+                if let Some(node) = diagram.nodes.get_mut(index) {
+                    change(node);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn set_node_title(&mut self, id: &str, title: String, cx: &mut Context<Self>) {
+        self.change_node(
+            id,
+            |node| node.title == title,
+            |node| node.title = title.clone(),
+            cx,
+        );
+    }
+
+    pub(crate) fn set_node_prompt(&mut self, id: &str, prompt: String, cx: &mut Context<Self>) {
+        self.change_node(
+            id,
+            |node| node.prompt == prompt,
+            |node| node.prompt = prompt.clone(),
+            cx,
+        );
+    }
+
+    pub(crate) fn set_node_agent(
+        &mut self,
+        id: &str,
+        agent: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_node(
+            id,
+            |node| node.agent == agent,
+            |node| node.agent = agent.clone(),
+            cx,
+        );
+    }
+
+    /// A press of the left button at `position` (view coordinates). On an output handle it
+    /// starts a connection, on a node's body it selects the node and starts moving it, and on
+    /// an edge it selects the edge. Returns false for a press on the background.
+    pub(crate) fn press_on_diagram(&mut self, position: Point, cx: &mut Context<Self>) -> bool {
+        let view = self.diagram.viewport;
+        if let Some(from) = output_handle_at(&self.diagram, &view, position) {
+            self.editing.gesture = Some(Gesture::Connect {
+                from,
+                cursor: position,
+            });
+            cx.notify();
+            return true;
+        }
+        if let Some(id) = node_at(&self.diagram, &view, position)
+            && let Some(node) = self.diagram.nodes.iter().find(|node| node.id == id)
+        {
+            self.editing.gesture = Some(Gesture::MoveNode(NodeMove {
+                id: id.clone(),
+                pressed_at: position,
+                start: Point {
+                    x: node.x,
+                    y: node.y,
+                },
+                zoom: view.zoom,
+                moved: false,
+            }));
+            self.select(Some(Selection::Node(id)), cx);
+            return true;
+        }
+        if let Some(edge) = edge_at(&self.diagram, &view, position) {
+            self.editing.gesture = None;
+            self.select(Some(Selection::Edge(edge)), cx);
+            return true;
+        }
+        self.editing.gesture = None;
+        false
+    }
+
+    /// Follows the pointer during a gesture. Returns false when there is none.
+    pub(crate) fn drag_gesture(&mut self, position: Point, cx: &mut Context<Self>) -> bool {
+        match &mut self.editing.gesture {
+            None => false,
+            Some(Gesture::Connect { cursor, .. }) => {
+                *cursor = position;
+                cx.notify();
+                true
+            }
+            Some(Gesture::MoveNode(drag)) => {
+                // Shown while dragging; written once, on release, by `end_gesture`.
+                if let Some(moved) = drag.moved_to(position)
+                    && let Some(node) = self.diagram.nodes.iter_mut().find(|n| n.id == drag.id)
+                {
+                    node.x = moved.x;
+                    node.y = moved.y;
+                    cx.notify();
+                }
+                true
+            }
+        }
+    }
+
+    /// Ends a gesture where the pointer was released (`None` when the release was not seen).
+    /// A moved node is saved where it was dropped. A connection dropped on an input handle is
+    /// added, or refused with a message; dropped anywhere else it is cancelled.
+    pub(crate) fn end_gesture(&mut self, position: Option<Point>, cx: &mut Context<Self>) {
+        match self.editing.gesture.take() {
+            None => {}
+            Some(Gesture::MoveNode(drag)) => {
+                if !drag.moved {
+                    return;
+                }
+                let Some(dropped) = self
+                    .diagram
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == drag.id)
+                    .map(|node| Point {
+                        x: node.x,
+                        y: node.y,
+                    })
+                else {
+                    return;
+                };
+                self.edit(
+                    |diagram| {
+                        if let Some(node) = diagram.nodes.iter_mut().find(|n| n.id == drag.id) {
+                            node.x = dropped.x;
+                            node.y = dropped.y;
+                        }
+                    },
+                    cx,
+                );
+            }
+            Some(Gesture::Connect { from, .. }) => {
+                let target = position.and_then(|position| {
+                    input_handle_at(&self.diagram, &self.diagram.viewport, position)
+                });
+                match target {
+                    // Refused: nothing changed, so nothing is drawn again or saved.
+                    Some(to) => match self.diagram.check_connection(&from, &to) {
+                        Ok(()) => {
+                            self.edit(|diagram| diagram.connect(&from, &to), cx).ok();
+                        }
+                        Err(error) => self.show_message(connect_error_message(error), cx),
+                    },
+                    None => cx.notify(),
+                }
+            }
+        }
+    }
+
+    /// The line from a connection's output handle to the pointer, in view coordinates.
+    pub(crate) fn connection_preview(&self) -> Option<[Point; 4]> {
+        let Some(Gesture::Connect { from, cursor }) = &self.editing.gesture else {
+            return None;
+        };
+        let view = self.diagram.viewport;
+        let node = self.diagram.nodes.iter().find(|node| &node.id == from)?;
+        let curve = connection_curve(&node_rect(node), to_world(&view, *cursor));
+        Some(curve.map(|world| to_screen(&view, world)))
+    }
+
+    /// `Delete` or `Backspace` deletes the selection, `Cmd-Z` (`Ctrl-Z` off macOS) undoes the
+    /// last deletion. Only while the diagram itself has focus, so typing in the inspector is
+    /// left alone.
+    pub(crate) fn key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        match keystroke.key.as_str() {
+            "backspace" | "delete" if !modifiers.modified() => self.delete_selection(cx),
+            "z" if modifiers.secondary() && !modifiers.shift && !modifiers.alt => self.undo(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        geometry::to_world,
+        interaction::SAVE_DELAY,
+        view::tests::{BACKGROUND, at, init, saved, two_nodes},
+    };
+    use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px};
+    use orchestrator::DiagramStore;
+
+    fn pt(x: f32, y: f32) -> Point {
+        Point { x, y }
+    }
+
+    /// Opens `diagram`, saved in a fresh directory, in a window. Returns the view, the window
+    /// and a store on the same directory to read the disk with.
+    fn open(
+        diagram: Diagram,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<DiagramView>,
+        &mut VisualTestContext,
+        DiagramStore,
+        tempfile::TempDir,
+    ) {
+        let (directory, store) = saved(&diagram);
+        let disk = DiagramStore::new(directory.path().to_path_buf());
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        (view, cx, disk, directory)
+    }
+
+    fn diagram_of(view: &Entity<DiagramView>, cx: &mut VisualTestContext) -> Diagram {
+        view.read_with(cx, |view, _| view.diagram.clone())
+    }
+
+    fn wait_for_save(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+    }
+
+    /// Presses at `from`, moves to each of `through` with the button held, and releases at the
+    /// last point.
+    fn drag(from: (f32, f32), through: &[(f32, f32)], cx: &mut VisualTestContext) {
+        let none = Modifiers::none();
+        cx.simulate_mouse_down(at(from.0, from.1), MouseButton::Left, none);
+        let mut last = from;
+        for &point in through {
+            cx.simulate_mouse_move(at(point.0, point.1), MouseButton::Left, none);
+            last = point;
+        }
+        cx.simulate_mouse_up(at(last.0, last.1), MouseButton::Left, none);
+        cx.run_until_parked();
+    }
+
+    /// The undo shortcut of the platform the tests run on.
+    fn undo_keystroke() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        }
+    }
+
+    /// "plan" at the origin and "build" to its lower right, not connected, drawn at zoom 1
+    /// shifted by (50, 50) so no handle sits on the window's edge.
+    fn unconnected() -> Diagram {
+        let mut diagram = Diagram::new("Connect");
+        diagram.add_node("Plan", 0., 0.);
+        diagram.add_node("Build", 400., 200.);
+        diagram.viewport = Viewport {
+            x: 50.,
+            y: 50.,
+            zoom: 1.,
+        };
+        diagram
+    }
+
+    /// The screen point of a node's output (right) or input (left) handle at zoom 1, for a
+    /// diagram shifted by (50, 50).
+    fn handle(diagram: &Diagram, id: &str, output: bool) -> (f32, f32) {
+        let node = diagram.nodes.iter().find(|node| node.id == id).unwrap();
+        let x = if output {
+            node.x + NODE_SIZE.width
+        } else {
+            node.x
+        };
+        (x + 50., node.y + NODE_SIZE.height / 2. + 50.)
+    }
+
+    #[gpui::test]
+    async fn adding_a_node_places_it_at_the_center_of_the_view_and_saves(cx: &mut TestAppContext) {
+        let diagram = Diagram::new("Empty");
+        let id = diagram.id.clone();
+        let (view, cx, disk, _directory) = open(diagram, cx);
+        let shifted = Viewport {
+            x: 120.,
+            y: -40.,
+            zoom: 2.,
+        };
+        view.update(cx, |view, cx| view.set_viewport(shifted, cx));
+        cx.run_until_parked();
+
+        // The toolbar is there even before the diagram has a node.
+        let button = cx.debug_bounds("diagram-add-node").expect("the add button");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+
+        let shown = diagram_of(&view, cx);
+        assert_eq!(shown.nodes.len(), 1);
+        let node = &shown.nodes[0];
+        let area = view.read_with(cx, |view, _| view.bounds.get().size);
+        assert!(area.width > px(0.), "the view was drawn");
+        let middle = to_world(
+            &shifted,
+            pt(f32::from(area.width) / 2., f32::from(area.height) / 2.),
+        );
+        assert!(
+            (node.x + NODE_SIZE.width / 2. - middle.x).abs() < 1e-3,
+            "{node:?} around {middle:?}"
+        );
+        assert!(
+            (node.y + NODE_SIZE.height / 2. - middle.y).abs() < 1e-3,
+            "{node:?} around {middle:?}"
+        );
+        assert_eq!(node.title, "Task 1");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string)),
+            Some(node.id.clone())
+        );
+
+        wait_for_save(cx);
+        assert_eq!(disk.load(&id).unwrap().nodes, shown.nodes);
+    }
+
+    #[gpui::test]
+    async fn dragging_a_node_moves_it_by_the_drag_distance_divided_by_zoom(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = two_nodes();
+        diagram.viewport = Viewport {
+            x: 0.,
+            y: 0.,
+            zoom: 2.,
+        };
+        let id = diagram.id.clone();
+        let (view, cx, disk, _directory) = open(diagram, cx);
+
+        // "plan" covers (0, 0) to (480, 176) on screen; press inside it, away from its handles.
+        drag((100., 40.), &[(130., 60.), (160., 80.)], cx);
+
+        let shown = diagram_of(&view, cx);
+        assert_eq!((shown.nodes[0].x, shown.nodes[0].y), (30., 20.));
+        assert_eq!((shown.nodes[1].x, shown.nodes[1].y), (400., 200.));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.viewport()),
+            Viewport {
+                x: 0.,
+                y: 0.,
+                zoom: 2.
+            },
+            "dragging a node does not pan"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string))
+                .as_deref(),
+            Some("plan")
+        );
+        wait_for_save(cx);
+        let on_disk = disk.load(&id).unwrap();
+        assert_eq!((on_disk.nodes[0].x, on_disk.nodes[0].y), (30., 20.));
+
+        // A press that does not move selects without moving.
+        cx.simulate_click(at(900., 440.), Modifiers::none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string))
+                .as_deref(),
+            Some("build")
+        );
+        let shown = diagram_of(&view, cx);
+        assert_eq!((shown.nodes[1].x, shown.nodes[1].y), (400., 200.));
+    }
+
+    #[gpui::test]
+    async fn dragging_from_an_output_handle_to_an_input_handle_adds_an_edge(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = unconnected();
+        let id = diagram.id.clone();
+        let from = handle(&diagram, "plan", true);
+        let to = handle(&diagram, "build", false);
+        let (view, cx, disk, _directory) = open(diagram, cx);
+        let none = Modifiers::none();
+
+        cx.simulate_mouse_down(at(from.0, from.1), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(400., 200.), MouseButton::Left, none);
+        let preview = view.read_with(cx, |view, _| view.connection_preview());
+        let [start, _, _, end] = preview.expect("a line follows the pointer");
+        assert_eq!((start, end), (pt(from.0, from.1), pt(400., 200.)));
+        cx.simulate_mouse_move(at(to.0, to.1), MouseButton::Left, none);
+        cx.simulate_mouse_up(at(to.0, to.1), MouseButton::Left, none);
+        cx.run_until_parked();
+
+        let shown = diagram_of(&view, cx);
+        assert_eq!(
+            shown.edges,
+            vec![Edge {
+                from: "plan".into(),
+                to: "build".into()
+            }]
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.connection_preview()),
+            None
+        );
+        assert_eq!(shown.viewport, unconnected().viewport, "no pan");
+        wait_for_save(cx);
+        assert_eq!(disk.load(&id).unwrap().edges, shown.edges);
+    }
+
+    #[gpui::test]
+    async fn dropping_a_connection_on_empty_space_adds_nothing(cx: &mut TestAppContext) {
+        let diagram = unconnected();
+        let from = handle(&diagram, "plan", true);
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+        let (x, y) = BACKGROUND;
+
+        drag(from, &[(x, y)], cx);
+
+        let shown = diagram_of(&view, cx);
+        assert!(shown.edges.is_empty(), "{:?}", shown.edges);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.connection_preview()),
+            None
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.message().cloned()), None);
+        assert_eq!(shown.viewport, unconnected().viewport, "no pan");
+    }
+
+    #[gpui::test]
+    async fn a_connection_that_would_close_a_loop_is_refused_with_a_message(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = unconnected();
+        diagram.connect("plan", "build").unwrap();
+        let from = handle(&diagram, "build", true);
+        let to = handle(&diagram, "plan", false);
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+
+        drag(from, &[(300., 150.), to], cx);
+
+        assert_eq!(diagram_of(&view, cx).edges.len(), 1, "no edge was added");
+        let message = view.read_with(cx, |view, _| view.message().cloned());
+        assert_eq!(
+            message.as_deref(),
+            Some("That arrow would make tasks wait for each other.")
+        );
+        assert!(
+            cx.debug_bounds("diagram-connect-message").is_some(),
+            "the message is drawn"
+        );
+
+        // It goes away by itself.
+        cx.executor().advance_clock(MESSAGE_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.message().cloned()), None);
+        assert!(cx.debug_bounds("diagram-connect-message").is_none());
+
+        // A connection onto its own node is refused too, and the next press clears it.
+        let own_input = handle(&diagram_of(&view, cx), "build", false);
+        drag(from, &[own_input], cx);
+        assert_eq!(diagram_of(&view, cx).edges.len(), 1);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.message().cloned())
+                .as_deref(),
+            Some("A task cannot wait for itself.")
+        );
+        let (x, y) = BACKGROUND;
+        cx.simulate_click(at(x, y), Modifiers::none());
+        assert_eq!(view.read_with(cx, |view, _| view.message().cloned()), None);
+    }
+
+    /// "a" → "b" → "c", with "b" in the middle of the view.
+    fn chain() -> Diagram {
+        let mut diagram = Diagram::new("Chain");
+        diagram.add_node("A", 0., 0.);
+        diagram.add_node("B", 400., 0.);
+        diagram.add_node("C", 800., 0.);
+        diagram.connect("a", "b").unwrap();
+        diagram.connect("b", "c").unwrap();
+        diagram
+    }
+
+    #[gpui::test]
+    async fn deleting_the_selected_node_removes_it_and_its_edges(cx: &mut TestAppContext) {
+        let diagram = chain();
+        let id = diagram.id.clone();
+        let (view, cx, disk, _directory) = open(diagram, cx);
+
+        cx.simulate_click(at(500., 30.), Modifiers::none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string))
+                .as_deref(),
+            Some("b")
+        );
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+
+        let shown = diagram_of(&view, cx);
+        let ids: Vec<&str> = shown.nodes.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert!(shown.edges.is_empty(), "{:?}", shown.edges);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selection().cloned()),
+            None
+        );
+        wait_for_save(cx);
+        let on_disk = disk.load(&id).unwrap();
+        assert_eq!((on_disk.nodes.len(), on_disk.edges.len()), (2, 0));
+    }
+
+    #[gpui::test]
+    async fn clicking_an_edge_selects_it_and_delete_removes_only_that_edge(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = chain();
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+
+        // The edge from "a" to "b" runs straight across y = 44 between x = 240 and x = 400.
+        cx.simulate_click(at(320., 44.), Modifiers::none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selection().cloned()),
+            Some(Selection::Edge(Edge {
+                from: "a".into(),
+                to: "b".into()
+            }))
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().is_none()),
+            true
+        );
+        cx.simulate_keystrokes("delete");
+        cx.run_until_parked();
+
+        let shown = diagram_of(&view, cx);
+        assert_eq!(shown.nodes.len(), 3);
+        assert_eq!(
+            shown.edges,
+            vec![Edge {
+                from: "b".into(),
+                to: "c".into()
+            }]
+        );
+    }
+
+    #[gpui::test]
+    async fn undo_restores_the_last_removed_node(cx: &mut TestAppContext) {
+        let diagram = chain();
+        let before = diagram.clone();
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+
+        cx.simulate_click(at(500., 30.), Modifiers::none());
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(diagram_of(&view, cx).nodes.len(), 2);
+
+        cx.simulate_keystrokes(undo_keystroke());
+        cx.run_until_parked();
+        let shown = diagram_of(&view, cx);
+        assert_eq!(shown.nodes, before.nodes, "back in its place");
+        let mut edges = shown.edges;
+        edges.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+        assert_eq!(edges, before.edges, "with its edges");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string))
+                .as_deref(),
+            Some("b")
+        );
+
+        // Only one level: a second undo changes nothing.
+        cx.simulate_keystrokes(undo_keystroke());
+        cx.run_until_parked();
+        assert_eq!(diagram_of(&view, cx).nodes.len(), 3);
+    }
+
+    #[test]
+    fn a_dragged_node_moves_by_the_screen_distance_divided_by_the_zoom() {
+        let moved = dragged_position(pt(10., 20.), pt(100., 100.), pt(160., 70.), 2.);
+        assert_eq!(moved, pt(40., 5.));
+        let mut drag = NodeMove {
+            id: "a".into(),
+            pressed_at: pt(100., 100.),
+            start: pt(10., 20.),
+            zoom: 0.5,
+            moved: false,
+        };
+        assert_eq!(drag.moved_to(pt(101., 101.)), None, "within the click slop");
+        assert_eq!(drag.moved_to(pt(110., 100.)), Some(pt(30., 20.)));
+    }
+
+    #[test]
+    fn a_new_node_is_centered_in_the_view_and_gets_an_unused_title() {
+        let view = Viewport {
+            x: 100.,
+            y: 50.,
+            zoom: 2.,
+        };
+        let area = Size {
+            width: 800.,
+            height: 600.,
+        };
+        let origin = new_node_origin(&view, area);
+        let middle = to_screen(
+            &view,
+            pt(
+                origin.x + NODE_SIZE.width / 2.,
+                origin.y + NODE_SIZE.height / 2.,
+            ),
+        );
+        assert_eq!(middle, pt(400., 300.));
+
+        let mut diagram = Diagram::new("Titles");
+        assert_eq!(new_node_title(&diagram), "Task 1");
+        diagram.add_node("Task 1", 0., 0.);
+        diagram.add_node("Task 3", 0., 0.);
+        assert_eq!(new_node_title(&diagram), "Task 2");
+    }
+
+    #[test]
+    fn every_refused_connection_has_its_own_message() {
+        let messages: std::collections::BTreeSet<SharedString> = [
+            DiagramError::UnknownNode,
+            DiagramError::SelfLoop,
+            DiagramError::Cycle,
+            DiagramError::Duplicate,
+        ]
+        .into_iter()
+        .map(connect_error_message)
+        .collect();
+        assert_eq!(messages.len(), 4);
+    }
+}
