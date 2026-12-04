@@ -5670,6 +5670,7 @@ mod tests {
                 "menu",
                 "new_process_modal",
                 "onboarding",
+                "orchestrator_ui",
                 "outline",
                 "outline_panel",
                 "pane",
