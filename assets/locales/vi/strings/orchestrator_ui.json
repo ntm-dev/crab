@@ -15,6 +15,7 @@
   "Couldn't run the diagram: {error}": "Không thể chạy sơ đồ: {error}",
   "Couldn't save the diagram: {error}": "Không thể lưu sơ đồ: {error}",
   "Default": "Mặc định",
+  "Default node background": "Nền node mặc định",
   "Default node color": "Màu node mặc định",
   "Delete node": "Xóa node",
   "Diagram settings": "Cài đặt sơ đồ",

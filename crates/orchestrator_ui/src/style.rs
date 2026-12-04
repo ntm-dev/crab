@@ -76,8 +76,10 @@ pub const BACKGROUND_PRESETS: [&str; 5] = ["#f8fafc", "#fef9ef", "#0f172a", "#18
 /// Side of the colored tile that holds a node's icon, and of the icon in it, in world units.
 pub const NODE_ICON_TILE: f32 = 40.0;
 pub const NODE_ICON_SIZE: f32 = 20.0;
-/// Alpha of the tile's background, of the node's color.
-pub const NODE_ICON_TILE_ALPHA: f32 = 0.15;
+/// Width of the tile's border, in world units.
+pub const NODE_ICON_TILE_BORDER_WIDTH: f32 = 1.0;
+/// The tile's background is the node's color with its alpha times this.
+pub const NODE_ICON_TILE_BACKGROUND_FACTOR: f32 = 0.5;
 /// Text size of the line under a node's title, in world units.
 pub const NODE_SUBTITLE_FONT_SIZE: f32 = 10.0;
 /// Side of a color or icon choice in the settings and the inspector, in screen pixels.

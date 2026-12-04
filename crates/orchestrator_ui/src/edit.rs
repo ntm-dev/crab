@@ -406,6 +406,21 @@ impl DiagramView {
         );
     }
 
+    /// Gives a node its own background (`#rrggbb`), or back the diagram's default with `None`.
+    pub(crate) fn set_node_background(
+        &mut self,
+        id: &str,
+        background: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_node(
+            id,
+            |node| node.background == background,
+            |node| node.background = background.clone(),
+            cx,
+        );
+    }
+
     /// Gives a node an icon by its key (see [`crate::appearance::NODE_ICONS`]), or none.
     pub(crate) fn set_node_icon(&mut self, id: &str, icon: Option<String>, cx: &mut Context<Self>) {
         self.change_node(

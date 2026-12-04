@@ -97,7 +97,8 @@ impl DiagramView {
         // The picker of a node's color goes when another node (or none) is selected.
         let stale = matches!(
             self.editing.picker.as_ref().map(|open| &open.target),
-            Some(PickerTarget::NodeColor(picked)) if node.as_ref().map(|node| &node.id) != Some(picked)
+            Some(PickerTarget::NodeColor(picked) | PickerTarget::NodeBackground(picked))
+                if node.as_ref().map(|node| &node.id) != Some(picked)
         );
         if stale {
             self.editing.picker = None;
@@ -165,6 +166,12 @@ impl DiagramView {
             palette,
             cx,
         );
+        let background_button = self.color_button(
+            "diagram-inspector-background",
+            PickerTarget::NodeBackground(id.clone()),
+            palette,
+            cx,
+        );
         let icon_choices: Vec<_> = std::iter::once(None)
             .chain(NODE_ICONS.iter().map(|(key, icon)| Some((*key, *icon))))
             .enumerate()
@@ -223,6 +230,7 @@ impl DiagramView {
                         ),
                 )
                 .child(choice_row(t!("Color"), [color_button]))
+                .child(choice_row(t!("Background"), [background_button]))
                 .child(choice_row(t!("Icon"), icon_choices))
                 .child(field(t!("Prompt"), &inspector.prompt, palette))
                 .child(chat_buttons)
@@ -337,12 +345,9 @@ mod tests {
         cx.simulate_click(pink.center(), Modifiers::none());
         cx.run_until_parked();
         assert_eq!(node(cx).0.as_deref(), Some("#ff0072"));
-        // A color with an alpha is saved as eight digits.
-        let alpha = cx.debug_bounds("color-picker-alpha").expect("alpha");
-        cx.simulate_mouse_down(alpha.origin, gpui::MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(alpha.origin, gpui::MouseButton::Left, Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(node(cx).0.as_deref(), Some("#ff007200"));
+        // There is no opacity to choose: no slider and no field, and the color is six digits.
+        assert!(cx.debug_bounds("color-picker-alpha").is_none());
+        assert!(cx.debug_bounds("color-picker-a").is_none());
         let pink = cx.debug_bounds("color-picker-preset-0").expect("pink");
         cx.simulate_click(pink.center(), Modifiers::none());
         cx.run_until_parked();
@@ -388,6 +393,58 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("color-picker").is_none());
         assert!(cx.debug_bounds("diagram-inspector").is_some());
+    }
+
+    #[gpui::test]
+    async fn the_inspector_sets_the_background_and_saves(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, store) = saved(&diagram);
+        let disk = DiagramStore::new(directory.path().to_path_buf());
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        cx.simulate_click(at(120., 30.), Modifiers::none());
+        cx.run_until_parked();
+        let background = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.diagram.nodes[0].background.clone())
+        };
+        assert_eq!(background(cx), None);
+
+        let swatch = cx
+            .debug_bounds("diagram-inspector-background")
+            .expect("swatch");
+        cx.simulate_click(swatch.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker-alpha").is_none());
+        // The background presets: the first is a light tint.
+        let first = cx.debug_bounds("color-picker-preset-0").expect("preset");
+        cx.simulate_click(first.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(background(cx).as_deref(), Some("#f8fafc"));
+        let card = view.read_with(cx, |view, _| view.node_cards()[0].clone());
+        assert_eq!(card.background, crate::appearance::parse_color("#f8fafc"));
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let on_disk = disk.load(&id).unwrap();
+        assert_eq!(on_disk.nodes[0].background.as_deref(), Some("#f8fafc"));
+        assert_eq!(on_disk.nodes[0].color, None, "the color is its own setting");
+        assert_eq!(on_disk.nodes[1].background, None, "only the selected node");
+
+        // Default puts back the diagram's, and selecting another node closes the picker.
+        let default = cx.debug_bounds("color-picker-default").unwrap();
+        cx.simulate_click(default.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(background(cx), None);
+        let swatch = cx.debug_bounds("diagram-inspector-background").unwrap();
+        cx.simulate_click(swatch.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_some());
+        view.update(cx, |view, cx| {
+            view.select(Some(crate::Selection::Node("build".into())), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_none());
     }
 
     #[gpui::test]

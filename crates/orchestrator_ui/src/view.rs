@@ -9,7 +9,7 @@
 
 use crate::{
     MAX_ZOOM, MIN_ZOOM,
-    appearance::{node_color, node_icon, palette_with},
+    appearance::{card_colors, node_background, node_color, node_icon, palette_with},
     edge_paths::{self, EdgePath, EdgePathCache, EdgeShape, auto_place, edge_shapes},
     edit::{Editing, Gesture, Selection},
     events::{self, ChangeKind, DiagramEvents},
@@ -20,7 +20,7 @@ use crate::{
         CONTROL_BUTTON_SIZE, CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, DOT_DIAMETER, DOT_GAP,
         EDGE_SELECTED_STROKE_WIDTH, EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH, HANDLE_DIAMETER,
         MIN_DOT_SPACING, NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_ICON_SIZE, NODE_ICON_TILE,
-        NODE_ICON_TILE_ALPHA, NODE_PADDING, NODE_SUBTITLE_FONT_SIZE, Palette,
+        NODE_ICON_TILE_BORDER_WIDTH, NODE_PADDING, NODE_SUBTITLE_FONT_SIZE, Palette,
     },
 };
 use gpui::{
@@ -82,6 +82,8 @@ pub(crate) struct NodeCard {
     pub icon: Option<IconName>,
     /// The node's own color, else the diagram's default; `None` is the theme's.
     pub color: Option<Hsla>,
+    /// The node's own background, else the diagram's default; `None` is the theme's.
+    pub background: Option<Hsla>,
     pub bounds: Rect,
 }
 
@@ -110,6 +112,7 @@ pub(crate) fn node_cards(diagram: &Diagram, view: &Viewport) -> Vec<NodeCard> {
                 subtitle: prompt_line(&node.prompt),
                 icon: node.icon.as_deref().and_then(node_icon),
                 color: node_color(node, &diagram.settings),
+                background: node_background(node, &diagram.settings),
                 bounds: Rect {
                     origin: to_screen(view, world.origin),
                     size: Size {
@@ -855,16 +858,16 @@ fn render_card(
 ) -> Div {
     let status = run.map(|run| run.status);
     let (mut border_color, border_width) = card_border(selected, status, cx);
+    let colors = card_colors(card, palette);
     // The node's color is the border of a card at rest; a selection or a run status wins.
     if !selected
         && matches!(status, None | Some(NodeStatus::Idle))
-        && let Some(color) = card.color
+        && let Some(color) = colors.border
     {
         border_color = color;
     }
     let border_width = border_width * zoom;
     let tile = card.icon.map(|icon| {
-        let color = card.color.unwrap_or(palette.node_text);
         div()
             .debug_selector(|| format!("diagram-node-icon-{}", card.id))
             .flex_none()
@@ -873,11 +876,13 @@ fn render_card(
             .items_center()
             .justify_center()
             .rounded(px(NODE_CORNER_RADIUS * zoom))
-            .bg(color.opacity(NODE_ICON_TILE_ALPHA))
+            .border(px(NODE_ICON_TILE_BORDER_WIDTH * zoom))
+            .border_color(colors.tile_border)
+            .bg(colors.tile_background)
             .child(
                 Icon::new(icon)
                     .size(IconSize::Custom(rems_from_px(NODE_ICON_SIZE * zoom)))
-                    .color(Color::Custom(color)),
+                    .color(Color::Custom(colors.icon)),
             )
     });
     let subtitle = (!card.subtitle.is_empty()).then(|| {
@@ -904,7 +909,7 @@ fn render_card(
         .rounded(px(NODE_CORNER_RADIUS * zoom))
         .border(px(border_width))
         .border_color(border_color)
-        .bg(palette.node_background)
+        .bg(colors.background)
         .children(tile)
         .child(
             v_flex()
@@ -1806,6 +1811,24 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn a_card_background_is_the_nodes_then_the_diagrams_then_the_themes(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = two_nodes();
+        diagram.nodes[0].background = Some("#101820".into());
+        diagram.settings.node_background = Some("#202830".into());
+        let (view, cx) = open(diagram, cx);
+        let cards = view.read_with(cx, |view, _| view.node_cards());
+        assert_eq!(cards[0].background, crate::appearance::parse_color("#101820"));
+        assert_eq!(cards[1].background, crate::appearance::parse_color("#202830"));
+        view.update(cx, |view, cx| {
+            view.change_settings(|settings| settings.node_background = None, cx)
+        });
+        let cards = view.read_with(cx, |view, _| view.node_cards());
+        assert_eq!(cards[1].background, None, "the theme's");
+    }
+
+    #[gpui::test]
     async fn the_gear_opens_the_settings_and_a_choice_saves(cx: &mut TestAppContext) {
         let diagram = two_nodes();
         let id = diagram.id.clone();
@@ -1924,6 +1947,46 @@ pub(crate) mod tests {
         cx.simulate_click(gear.center(), Modifiers::none());
         cx.run_until_parked();
         assert!(cx.debug_bounds("diagram-settings").is_none(), "gear closes");
+    }
+
+    #[gpui::test]
+    async fn the_gear_sets_the_default_node_background_and_saves(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let gear = cx.debug_bounds("diagram-settings-button").unwrap();
+        cx.simulate_click(gear.center(), Modifiers::none());
+        cx.run_until_parked();
+        let button = cx
+            .debug_bounds("diagram-setting-node-background")
+            .expect("the row");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        // Backgrounds come with the background presets: the third is dark blue.
+        let preset = cx.debug_bounds("color-picker-preset-2").expect("picker");
+        cx.simulate_click(preset.center(), Modifiers::none());
+        cx.run_until_parked();
+        let background =
+            |cx: &mut VisualTestContext| {
+                view.read_with(cx, |view, _| view.diagram.settings.node_background.clone())
+            };
+        assert_eq!(background(cx).as_deref(), Some("#0f172a"));
+        let cards = view.read_with(cx, |view, _| view.node_cards());
+        assert_eq!(cards[0].background, crate::appearance::parse_color("#0f172a"));
+        assert!(cx.debug_bounds("color-picker-alpha").is_none(), "no opacity to choose");
+        settle_window(cx);
+        assert_eq!(
+            on_disk(&directory, &id).settings.node_background.as_deref(),
+            Some("#0f172a")
+        );
+        // Default puts the theme's back.
+        let default = cx.debug_bounds("color-picker-default").unwrap();
+        cx.simulate_click(default.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(background(cx), None);
     }
 
     #[gpui::test]

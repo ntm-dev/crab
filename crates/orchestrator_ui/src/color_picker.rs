@@ -9,6 +9,10 @@
 //! color keeps the hue and the saturation the pointer chose. A field applies each valid text at
 //! once and leaves the color alone for an invalid one; `Enter` or leaving the field writes the
 //! color's own text back into it.
+//!
+//! The alpha controls (the slider and the `A` field) are an option, off by default (see
+//! [`ColorPicker::with_alpha`]): without them the picker always gives an opaque color, also when
+//! the color it was given has an alpha.
 
 use crate::style::{CONTROL_SEPARATOR_WIDTH, INSPECTOR_PADDING, Palette, SWATCH_SIZE};
 use editor::{Editor, EditorEvent};
@@ -181,7 +185,9 @@ pub(crate) struct ColorPicker {
     hue: f32,
     saturation: f32,
     value: f32,
+    /// What the color was given or the controls set; only used while `alpha_enabled`.
     alpha: f32,
+    alpha_enabled: bool,
     presets: Vec<Rgba>,
     fields: [Entity<Editor>; 5],
     drag: Option<Control>,
@@ -233,6 +239,7 @@ impl ColorPicker {
             saturation,
             value,
             alpha: initial.a,
+            alpha_enabled: false,
             presets,
             fields,
             drag: None,
@@ -245,10 +252,31 @@ impl ColorPicker {
         picker
     }
 
+    /// Turns the alpha controls on or off (they are off after [`ColorPicker::new`]). Off, the
+    /// slider and the `A` field are not shown and the color is always opaque, whatever alpha the
+    /// picker was given.
+    // No owner turns the alpha on yet; it is kept to be switched on later.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_alpha(
+        mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        self.alpha_enabled = enabled;
+        self.write_fields(None, window, cx);
+        self
+    }
+
+    /// The alpha that counts: the picker's own, or 1 while the alpha controls are off.
+    fn alpha(&self) -> f32 {
+        if self.alpha_enabled { self.alpha } else { 1. }
+    }
+
     /// The color as red, green, blue and alpha bytes.
     pub(crate) fn bytes(&self) -> [u8; 4] {
         let (r, g, b) = hsv_to_rgb(self.hue, self.saturation, self.value);
-        [to_byte(r), to_byte(g), to_byte(b), to_byte(self.alpha)]
+        [to_byte(r), to_byte(g), to_byte(b), to_byte(self.alpha())]
     }
 
     pub(crate) fn color(&self) -> Rgba {
@@ -257,14 +285,14 @@ impl ColorPicker {
             r,
             g,
             b,
-            a: self.alpha,
+            a: self.alpha(),
         }
     }
 
     /// Hue (0..360), saturation, value and alpha (0..=1).
     #[cfg(test)]
     pub(crate) fn hsva(&self) -> (f32, f32, f32, f32) {
-        (self.hue, self.saturation, self.value, self.alpha)
+        (self.hue, self.saturation, self.value, self.alpha())
     }
 
     /// Takes the color from bytes. The hue stays when the color has none (black, white, gray).
@@ -275,7 +303,7 @@ impl ColorPicker {
         }
         self.saturation = saturation;
         self.value = value;
-        self.alpha = to_unit(a);
+        self.alpha = if self.alpha_enabled { to_unit(a) } else { 1. };
     }
 
     /// Redraws, tells the owner, and writes the color into every field but `edited`.
@@ -327,6 +355,12 @@ impl ColorPicker {
         };
         // An invalid text leaves the color alone; so does one that says what it already is,
         // which is what a field shows after the color was written into it.
+        let parsed = parsed.map(|mut bytes| {
+            if !self.alpha_enabled {
+                bytes[3] = 255;
+            }
+            bytes
+        });
         let Some(bytes) = parsed.filter(|bytes| *bytes != current) else {
             return;
         };
@@ -368,7 +402,8 @@ impl ColorPicker {
                     );
             }
             Control::Hue => self.hue = along(self.hue_strip.get()) * 360.,
-            Control::Alpha => self.alpha = along(self.alpha_strip.get()),
+            Control::Alpha if self.alpha_enabled => self.alpha = along(self.alpha_strip.get()),
+            Control::Alpha => {}
         }
         self.changed(None, window, cx);
     }
@@ -651,7 +686,12 @@ impl Render for ColorPicker {
             .rounded_sm()
             .child(color_face(Some(color), 3.));
 
-        let fields = FIELDS.iter().enumerate().map(|(index, (_, name, width))| {
+        let alpha_enabled = self.alpha_enabled;
+        let shown = FIELDS
+            .iter()
+            .enumerate()
+            .filter(move |(_, (field, _, _))| alpha_enabled || *field != Field::Alpha);
+        let fields = shown.map(|(index, (_, name, width))| {
             v_flex()
                 .debug_selector(move || format!("color-picker-{name}"))
                 .w(px(*width))
@@ -762,7 +802,7 @@ impl Render for ColorPicker {
                 h_flex()
                     .gap(gap)
                     .child(preview)
-                    .child(v_flex().flex_1().gap(px(6.)).child(hue_slider).child(alpha_slider)),
+                    .child(v_flex().flex_1().gap(px(6.)).child(hue_slider).children(alpha_enabled.then_some(alpha_slider))),
             )
             .child(h_flex().gap(px(3.)).children(fields))
             .child(v_flex().gap(px(INSPECTOR_PADDING / 2.)).children(presets))
@@ -856,6 +896,7 @@ mod tests {
         assert_eq!(fraction(50., 10., 0.), 0.);
     }
 
+    /// A picker with the alpha controls on.
     fn open(
         initial: Option<Rgba>,
         presets: Vec<Rgba>,
@@ -865,9 +906,23 @@ mod tests {
         Rc<std::cell::RefCell<Vec<ColorPickerEvent>>>,
         &mut VisualTestContext,
     ) {
+        open_with(initial, presets, true, cx)
+    }
+
+    fn open_with(
+        initial: Option<Rgba>,
+        presets: Vec<Rgba>,
+        alpha: bool,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<ColorPicker>,
+        Rc<std::cell::RefCell<Vec<ColorPickerEvent>>>,
+        &mut VisualTestContext,
+    ) {
         init(cx);
-        let (picker, cx) =
-            cx.add_window_view(|window, cx| ColorPicker::new(initial, presets, window, cx));
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            ColorPicker::new(initial, presets, window, cx).with_alpha(alpha, window, cx)
+        });
         let events = Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = events.clone();
         cx.update(|_, cx| {
@@ -995,6 +1050,59 @@ mod tests {
         cx.simulate_mouse_up(strip.origin, MouseButton::Left, none);
         assert_eq!(picker.read_with(cx, |picker, _| picker.bytes())[3], 0);
         assert_eq!(text_of(&picker, cx, 0), "#ff000000");
+    }
+
+    #[gpui::test]
+    async fn without_alpha_the_slider_and_field_are_hidden_and_the_color_is_opaque(
+        cx: &mut TestAppContext,
+    ) {
+        // A stored color with an alpha is shown, and edited, as opaque.
+        let (picker, events, cx) = open_with(Some(gpui::rgba(0xff000040)), vec![], false, cx);
+        assert!(cx.debug_bounds("color-picker-alpha").is_none(), "no slider");
+        assert!(cx.debug_bounds("color-picker-a").is_none(), "no field");
+        for shown in ["color-picker-hex", "color-picker-r", "color-picker-g", "color-picker-b"] {
+            assert!(cx.debug_bounds(shown).is_some(), "{shown}");
+        }
+        assert_eq!(picker.read_with(cx, |picker, _| picker.bytes()), [255, 0, 0, 255]);
+        assert_eq!(text_of(&picker, cx, 0), "#ff0000");
+
+        // The square emits an opaque color.
+        let square = bounds_of(cx, "color-picker-square");
+        let none = Modifiers::none();
+        cx.simulate_mouse_down(square.origin + point(px(10.), px(10.)), MouseButton::Left, none);
+        cx.simulate_mouse_up(square.origin, MouseButton::Left, none);
+        assert!(matches!(
+            events.borrow().last(),
+            Some(ColorPickerEvent::Changed(color)) if color.a == 1.
+        ));
+        assert_eq!(picker.read_with(cx, |picker, _| picker.bytes())[3], 255);
+
+        // So does a typed hex with an alpha, and a preset.
+        let hex = picker.read_with(cx, |picker, _| picker.fields[0].clone());
+        hex.update_in(cx, |editor, window, cx| editor.set_text("#00ff0080", window, cx));
+        cx.run_until_parked();
+        assert_eq!(picker.read_with(cx, |picker, _| picker.bytes()), [0, 255, 0, 255]);
+        assert!(matches!(
+            events.borrow().last(),
+            Some(ColorPickerEvent::Changed(color)) if color.a == 1.
+        ));
+        picker.update_in(cx, |picker, window, cx| {
+            picker.choose(gpui::rgba(0x3b82f633), window, cx)
+        });
+        assert_eq!(picker.read_with(cx, |picker, _| picker.bytes()), [0x3b, 0x82, 0xf6, 255]);
+        assert!(matches!(
+            events.borrow().last(),
+            Some(ColorPickerEvent::Changed(color)) if color.a == 1.
+        ));
+    }
+
+    #[gpui::test]
+    async fn with_alpha_the_slider_and_field_show_and_an_alpha_is_kept(cx: &mut TestAppContext) {
+        let (picker, _, cx) = open_with(Some(gpui::rgba(0xff000040)), vec![], true, cx);
+        assert!(cx.debug_bounds("color-picker-alpha").is_some());
+        assert!(cx.debug_bounds("color-picker-a").is_some());
+        assert_eq!(picker.read_with(cx, |picker, _| picker.bytes()), [255, 0, 0, 0x40]);
+        assert_eq!(text_of(&picker, cx, 0), "#ff000040");
     }
 
     #[gpui::test]

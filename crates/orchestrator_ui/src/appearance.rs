@@ -9,9 +9,9 @@ use crate::{
     color_picker::{ColorPicker, ColorPickerEvent, NEUTRAL_PRESETS, color_face, hex_of},
     style::{
         BACKGROUND_PRESETS, COLOR_PRESETS, CONTROL_SEPARATOR_WIDTH, INSPECTOR_PADDING,
-        INSPECTOR_WIDTH, Palette, SWATCH_SIZE,
+        INSPECTOR_WIDTH, NODE_ICON_TILE_BACKGROUND_FACTOR, Palette, SWATCH_SIZE,
     },
-    view::DiagramView,
+    view::{DiagramView, NodeCard},
 };
 use gpui::{
     Bounds, Context, Entity, Hsla, MouseDownEvent, Pixels, Rgba, Stateful, Subscription, Window,
@@ -66,8 +66,11 @@ pub(crate) fn parse_color(text: &str) -> Option<Hsla> {
 pub(crate) enum PickerTarget {
     Background,
     DefaultNodeColor,
+    DefaultNodeBackground,
     /// The color of the node with this id.
     NodeColor(String),
+    /// The background of the node with this id.
+    NodeBackground(String),
 }
 
 /// The one color picker that is open, under the swatch of what it changes.
@@ -86,6 +89,55 @@ pub(crate) fn node_color(node: &Node, settings: &DiagramSettings) -> Option<Hsla
         .as_deref()
         .and_then(parse_color)
         .or_else(|| settings.node_color.as_deref().and_then(parse_color))
+}
+
+/// The background of a node: its own, else the diagram's default, else `None` (the theme's).
+pub(crate) fn node_background(node: &Node, settings: &DiagramSettings) -> Option<Hsla> {
+    node.background
+        .as_deref()
+        .and_then(parse_color)
+        .or_else(|| settings.node_background.as_deref().and_then(parse_color))
+}
+
+/// The background of an icon tile: the node's color at half of its own opacity.
+pub(crate) fn tile_background(color: Hsla) -> Hsla {
+    Hsla {
+        a: color.a * NODE_ICON_TILE_BACKGROUND_FACTOR,
+        ..color
+    }
+}
+
+/// The colors a card is drawn with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CardColors {
+    /// The border at rest (a selection or a run status wins over it); `None` is the theme's.
+    pub border: Option<Hsla>,
+    pub background: Hsla,
+    /// The icon.
+    pub icon: Hsla,
+    pub tile_border: Hsla,
+    pub tile_background: Hsla,
+}
+
+/// The node's color is the card's border, the icon and the icon tile's border, and the tile's
+/// background at half of its opacity; the node's background is the card's. Without a color the
+/// icon and its tile use the theme's.
+pub(crate) fn card_colors(card: &NodeCard, palette: &Palette) -> CardColors {
+    let (icon, tile_border, tile_background) = match card.color {
+        Some(color) => (color, color, tile_background(color)),
+        None => (
+            palette.node_text,
+            palette.controls_separator,
+            palette.field_background,
+        ),
+    };
+    CardColors {
+        border: card.color,
+        background: card.background.unwrap_or(palette.node_background),
+        icon,
+        tile_border,
+        tile_background,
+    }
 }
 
 /// The dots that stay readable on `background`: darker than it when it is light, lighter when it
@@ -199,7 +251,9 @@ impl DiagramView {
         if self.editing.picker.as_ref().is_some_and(|open| {
             matches!(
                 open.target,
-                PickerTarget::Background | PickerTarget::DefaultNodeColor
+                PickerTarget::Background
+                    | PickerTarget::DefaultNodeColor
+                    | PickerTarget::DefaultNodeBackground
             )
         }) {
             self.editing.picker = None;
@@ -217,12 +271,21 @@ impl DiagramView {
         match target {
             PickerTarget::Background => self.diagram.settings.background.as_deref(),
             PickerTarget::DefaultNodeColor => self.diagram.settings.node_color.as_deref(),
+            PickerTarget::DefaultNodeBackground => {
+                self.diagram.settings.node_background.as_deref()
+            }
             PickerTarget::NodeColor(id) => self
                 .diagram
                 .nodes
                 .iter()
                 .find(|node| &node.id == id)
                 .and_then(|node| node.color.as_deref()),
+            PickerTarget::NodeBackground(id) => self
+                .diagram
+                .nodes
+                .iter()
+                .find(|node| &node.id == id)
+                .and_then(|node| node.background.as_deref()),
         }
     }
 
@@ -251,8 +314,8 @@ impl DiagramView {
             .and_then(parse_color)
             .map(Hsla::to_rgb);
         let presets: Vec<Rgba> = match target {
-            PickerTarget::Background => BACKGROUND_PRESETS.iter(),
-            _ => COLOR_PRESETS.iter(),
+            PickerTarget::NodeColor(_) | PickerTarget::DefaultNodeColor => COLOR_PRESETS.iter(),
+            _ => BACKGROUND_PRESETS.iter(),
         }
         .chain(NEUTRAL_PRESETS.iter())
         .filter_map(|hex| parse_color(hex).map(Hsla::to_rgb))
@@ -288,7 +351,11 @@ impl DiagramView {
             PickerTarget::DefaultNodeColor => {
                 self.change_settings(|settings| settings.node_color = color, cx)
             }
+            PickerTarget::DefaultNodeBackground => {
+                self.change_settings(|settings| settings.node_background = color, cx)
+            }
             PickerTarget::NodeColor(id) => self.set_node_color(id, color, cx),
+            PickerTarget::NodeBackground(id) => self.set_node_background(id, color, cx),
         }
     }
 
@@ -386,6 +453,13 @@ impl DiagramView {
             cx,
         );
 
+        let node_background = self.color_button(
+            "diagram-setting-node-background",
+            PickerTarget::DefaultNodeBackground,
+            palette,
+            cx,
+        );
+
         let this = cx.entity().downgrade();
         let animation = Switch::new(
             "diagram-setting-animation-switch",
@@ -421,7 +495,11 @@ impl DiagramView {
                         .debug_selector(|| "diagram-setting-animation".into())
                         .child(animation),
                 )
-                .child(choice_row(t!("Default node color"), [node_color])),
+                .child(choice_row(t!("Default node color"), [node_color]))
+                .child(choice_row(
+                    t!("Default node background"),
+                    [node_background],
+                )),
         )
     }
 }
@@ -453,6 +531,7 @@ mod tests {
             x: 0.,
             y: 0.,
             color: None,
+            background: None,
             icon: None,
             width: None,
             height: None,
@@ -465,6 +544,100 @@ mod tests {
         assert_eq!(node_color(&node, &settings), parse_color("#ff0072"));
         node.color = Some("bogus".into());
         assert_eq!(node_color(&node, &settings), parse_color("#3b82f6"));
+    }
+
+    fn plain_node() -> Node {
+        Node {
+            id: "a".into(),
+            title: String::new(),
+            agent: None,
+            prompt: String::new(),
+            x: 0.,
+            y: 0.,
+            color: None,
+            background: None,
+            icon: None,
+            width: None,
+            height: None,
+        }
+    }
+
+    #[test]
+    fn a_node_background_is_its_own_then_the_diagrams_then_the_themes() {
+        let mut node = plain_node();
+        let mut settings = DiagramSettings::default();
+        assert_eq!(node_background(&node, &settings), None);
+        settings.node_background = Some("#101820".into());
+        assert_eq!(node_background(&node, &settings), parse_color("#101820"));
+        node.background = Some("#ff0072".into());
+        assert_eq!(node_background(&node, &settings), parse_color("#ff0072"));
+        node.background = Some("bogus".into());
+        assert_eq!(node_background(&node, &settings), parse_color("#101820"));
+    }
+
+    #[test]
+    fn the_tile_background_is_half_of_the_colors_own_opacity() {
+        let opaque = parse_color("#ff0072").unwrap();
+        let tile = tile_background(opaque);
+        assert_eq!(tile.a, 0.5);
+        assert_eq!((tile.h, tile.s, tile.l), (opaque.h, opaque.s, opaque.l));
+        let faint = parse_color("#ff007240").unwrap();
+        assert_eq!(tile_background(faint).a, faint.a * 0.5);
+    }
+
+    fn test_palette() -> Palette {
+        let gray = |l: f32| Hsla { h: 0., s: 0., l, a: 1. };
+        Palette {
+            background: gray(0.1),
+            dot: gray(0.2),
+            edge: gray(0.3),
+            edge_selected: gray(0.4),
+            flow_dot: gray(0.5),
+            field_background: gray(0.15),
+            field_border: gray(0.6),
+            node_background: gray(0.12),
+            node_text: gray(0.9),
+            node_muted: gray(0.7),
+            handle_fill: gray(0.8),
+            handle_border: gray(0.85),
+            controls_background: gray(0.11),
+            controls_separator: gray(0.25),
+            controls_hover: gray(0.35),
+        }
+    }
+
+    fn card(color: Option<Hsla>, background: Option<Hsla>) -> NodeCard {
+        NodeCard {
+            id: "a".into(),
+            title: "A".into(),
+            subtitle: "".into(),
+            icon: Some(IconName::Chat),
+            color,
+            background,
+            bounds: crate::geometry::Rect::default(),
+        }
+    }
+
+    #[test]
+    fn the_node_color_is_the_border_the_icon_and_the_tile_border_and_half_of_it_the_tile() {
+        let palette = test_palette();
+        let pink = parse_color("#ff0072").unwrap();
+        let colors = card_colors(&card(Some(pink), None), &palette);
+        assert_eq!(colors.border, Some(pink), "the full color, not the tile's");
+        assert_eq!(colors.icon, pink);
+        assert_eq!(colors.tile_border, pink);
+        assert_eq!(colors.tile_background.a, 0.5);
+        assert_eq!(colors.background, palette.node_background);
+
+        let plain = card_colors(&card(None, None), &palette);
+        assert_eq!(plain.border, None);
+        assert_eq!(plain.icon, palette.node_text);
+        assert_ne!(plain.tile_background, palette.node_text.opacity(0.5));
+
+        let blue = parse_color("#101820").unwrap();
+        let colored = card_colors(&card(Some(pink), Some(blue)), &palette);
+        assert_eq!(colored.background, blue, "the node's own background");
+        assert_eq!(colored.border, Some(pink), "the color stays the border's");
     }
 
     #[test]

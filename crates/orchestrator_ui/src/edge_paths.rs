@@ -276,6 +276,7 @@ mod tests {
             x,
             y,
             color: None,
+            background: None,
             icon: None,
             width: None,
             height: None,

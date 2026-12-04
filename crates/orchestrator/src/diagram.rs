@@ -50,6 +50,8 @@ pub struct DiagramSettings {
     pub animation: bool,
     /// Color of nodes that have none of their own.
     pub node_color: Option<String>,
+    /// Background of nodes that have none of their own.
+    pub node_background: Option<String>,
 }
 
 impl Default for DiagramSettings {
@@ -58,6 +60,7 @@ impl Default for DiagramSettings {
             background: None,
             animation: true,
             node_color: None,
+            node_background: None,
         }
     }
 }
@@ -90,6 +93,9 @@ pub struct Node {
     /// `#rrggbb`; `None` means the diagram's default node color.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// `#rrggbb`; `None` means the diagram's default node background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
     /// A key of the view's icon list; an unknown key shows no icon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -238,8 +244,10 @@ impl Diagram {
     pub fn sanitize(&mut self) {
         clean_color(&mut self.settings.background);
         clean_color(&mut self.settings.node_color);
+        clean_color(&mut self.settings.node_background);
         for node in &mut self.nodes {
             clean_color(&mut node.color);
+            clean_color(&mut node.background);
             clean_size(&mut node.width, MIN_NODE_WIDTH, MAX_NODE_WIDTH);
             clean_size(&mut node.height, MIN_NODE_HEIGHT, MAX_NODE_HEIGHT);
         }
@@ -280,6 +288,7 @@ impl Diagram {
             x,
             y,
             color: None,
+            background: None,
             icon: None,
             width: None,
             height: None,
@@ -704,6 +713,7 @@ mod tests {
                 x: index as f32 * 7.,
                 y: 3.,
                 color: None,
+                background: None,
                 icon: None,
                 width: None,
                 height: None,
@@ -818,6 +828,41 @@ mod tests {
             (Some(300.), Some(MIN_NODE_HEIGHT))
         );
         assert_eq!(nodes[3].width, None);
+    }
+
+    #[test]
+    fn a_node_background_round_trips_is_skipped_when_none_and_is_sanitized() {
+        let mut diagram = Diagram::new("Back");
+        diagram.add_node("a", 0., 0.);
+        diagram.add_node("b", 0., 0.);
+        let value = serde_json::to_value(&diagram).unwrap();
+        assert!(value["nodes"][0].get("background").is_none());
+        assert!(value.get("settings").is_none());
+
+        diagram.nodes[0].background = Some("#101820".into());
+        diagram.settings.node_background = Some("#202830".into());
+        let back: Diagram =
+            serde_json::from_str(&serde_json::to_string(&diagram).unwrap()).unwrap();
+        assert_eq!(back, diagram);
+        assert_eq!(back.nodes[0].background.as_deref(), Some("#101820"));
+        assert_eq!(back.settings.node_background.as_deref(), Some("#202830"));
+        let value = serde_json::to_value(&diagram).unwrap();
+        assert!(value["nodes"][1].get("background").is_none());
+
+        diagram.nodes[0].background = Some("blue".into());
+        diagram.nodes[1].background = Some("#ff0072".into());
+        diagram.settings.node_background = Some("#12345".into());
+        diagram.sanitize();
+        assert_eq!(diagram.nodes[0].background, None);
+        assert_eq!(diagram.nodes[1].background.as_deref(), Some("#ff0072"));
+        assert_eq!(diagram.settings.node_background, None);
+
+        let old: Diagram = serde_json::from_str(
+            r#"{"id":"d","title":"T","nodes":[{"id":"a"}],"settings":{"animation":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.nodes[0].background, None);
+        assert_eq!(old.settings.node_background, None);
     }
 
     #[test]
