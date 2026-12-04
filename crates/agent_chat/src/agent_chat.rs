@@ -29,8 +29,8 @@ pub use commit_message::{
     commit_message_agent_label, commit_message_menu, generate_commit_message,
 };
 pub use workflow_api::{
-    RunHandle, open_task_chat, run_diagram, run_for_diagram, run_loaded_workflow,
-    workflow_agent_ids,
+    RunHandle, open_chat_with_prompt, open_task_chat, run_diagram, run_for_diagram,
+    run_loaded_workflow, workflow_agent_ids,
 };
 
 use command_palette_hooks::CommandPaletteFilter;

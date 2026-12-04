@@ -5,6 +5,7 @@ pub mod geometry;
 mod inspector;
 mod interaction;
 pub mod layout;
+mod node_chat;
 mod panel;
 mod run;
 pub mod style;

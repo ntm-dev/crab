@@ -74,7 +74,7 @@ fn agent_for(task: &TaskSpec, cx: &App) -> Option<AgentKind> {
 }
 
 /// The agent a task names, in any case: `claude`, `codex` or `opencode`.
-fn agent_named(name: &str) -> Option<AgentKind> {
+pub(crate) fn agent_named(name: &str) -> Option<AgentKind> {
     match name.to_ascii_lowercase().as_str() {
         "claude" => Some(AgentKind::Claude),
         "codex" => Some(AgentKind::Codex),

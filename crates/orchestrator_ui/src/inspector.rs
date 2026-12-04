@@ -1,6 +1,6 @@
-//! The inspector on the right of a diagram: the selected node's name, agent and prompt, and a
-//! button that deletes it. Each edit goes through [`DiagramView::edit`], so it is saved like any
-//! other change.
+//! The inspector on the right of a diagram: the selected node's name, agent and prompt, the
+//! buttons that open a chat about it (see [`crate::node_chat`]), and a button that deletes it.
+//! Each edit goes through [`DiagramView::edit`], so it is saved like any other change.
 
 use crate::{
     style::{
@@ -150,6 +150,7 @@ impl DiagramView {
             })
             .collect();
 
+        let chat_buttons = self.render_node_chat_buttons(&id, cx);
         let delete = Button::new("diagram-inspector-delete", t!("Delete node"))
             .label_size(LabelSize::Small)
             .color(Color::Error)
@@ -187,6 +188,7 @@ impl DiagramView {
                         ),
                 )
                 .child(field(t!("Prompt"), &inspector.prompt, palette))
+                .child(chat_buttons)
                 .child(
                     div()
                         .debug_selector(|| "diagram-inspector-delete".into())

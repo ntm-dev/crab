@@ -531,6 +531,13 @@ impl ChatView {
         self.docked
     }
 
+    /// Puts `text` in the composer, replacing what was there, without sending it.
+    pub(crate) fn set_draft(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |editor, cx| editor.set_text(text, window, cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
+    }
+
     pub(crate) fn set_docked(
         &mut self,
         docked: bool,

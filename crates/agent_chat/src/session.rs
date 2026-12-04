@@ -3951,6 +3951,18 @@ pub(crate) mod tests {
         cx.new(|cx| AgentStore::new(directory.into(), languages, cx))
     }
 
+    /// A store in `directory` that [`AgentStore::global`] returns, so code that reaches the app's
+    /// store never touches the real data directory.
+    pub(crate) fn new_global_store(
+        directory: &Path,
+        cx: &mut TestAppContext,
+    ) -> Entity<AgentStore> {
+        let store = new_store(directory, cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        cx.update(|cx| cx.set_global(GlobalAgentStore(store.clone())));
+        store
+    }
+
     pub(crate) fn run_until(
         cx: &mut TestAppContext,
         mut done: impl FnMut(&mut TestAppContext) -> bool,

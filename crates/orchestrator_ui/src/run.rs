@@ -7,6 +7,7 @@
 //! chats.
 
 use crate::{
+    node_chat::{AgentChatOpener, ChatOpener},
     style::{NODE_PADDING, node_border},
     view::{DiagramView, NodeBadge, NodeStatus, node_status_color},
 };
@@ -83,6 +84,8 @@ impl RunStarter for AgentChatRuns {
 /// The run a [`DiagramView`] shows, and how it starts new ones.
 pub(crate) struct Running {
     starter: Rc<dyn RunStarter>,
+    /// Opens the chats of the inspector's "Assign to agent" and "Explain".
+    pub(crate) opener: Rc<dyn ChatOpener>,
     handle: Option<RunHandle>,
     _observation: Option<Subscription>,
     _settings: Option<Subscription>,
@@ -92,6 +95,7 @@ impl Default for Running {
     fn default() -> Self {
         Self {
             starter: Rc::new(AgentChatRuns),
+            opener: Rc::new(AgentChatOpener),
             handle: None,
             _observation: None,
             _settings: None,

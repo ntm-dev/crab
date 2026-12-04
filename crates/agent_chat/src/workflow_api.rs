@@ -5,8 +5,10 @@
 
 use crate::{
     AgentChatSettings,
-    agent_panel::{agent_chat_enabled, open_chat, store_for},
-    workflow_run::{StatusSource, agent_id, live_driver, runs_directory, show, start_new_run},
+    agent_panel::{agent_chat_enabled, chat_view_for, create_session, open_chat, store_for},
+    workflow_run::{
+        StatusSource, agent_id, agent_named, live_driver, runs_directory, show, start_new_run,
+    },
 };
 use gpui::{App, Context, SharedString, Subscription, TaskExt as _, Window};
 use i18n::t;
@@ -143,6 +145,53 @@ pub fn open_task_chat(
     true
 }
 
+/// Opens a new chat with `agent` (an id as [`workflow_agent_ids`] spells it; `None` for the first
+/// enabled agent) and puts `prompt` in its composer, verbatim and not sent: the user reads it and
+/// sends it. Returns whether the chat was opened. Refused, with a toast saying why, when agent
+/// chat is turned off or `agent` names no agent, like a workflow task naming one; a chat in a
+/// remote project is refused by the chat itself.
+pub fn open_chat_with_prompt(
+    workspace: &mut Workspace,
+    agent: Option<&str>,
+    prompt: String,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    if !agent_chat_enabled(cx) {
+        show(
+            workspace,
+            t!("Turn on Agent Chat to open a chat.").to_string(),
+            cx,
+        );
+        return false;
+    }
+    let kind = match agent {
+        Some(name) => agent_named(name),
+        None => AgentChatSettings::get_global(cx).agents().first().copied(),
+    };
+    let Some(kind) = kind else {
+        show(
+            workspace,
+            t!(
+                "The agent '{agent}' is not available.",
+                agent = agent.unwrap_or_default().to_string()
+            )
+            .to_string(),
+            cx,
+        );
+        return false;
+    };
+    let Some(session) = create_session(workspace, kind, cx) else {
+        return false;
+    };
+    open_chat(workspace, session.clone(), window, cx);
+    let Some(view) = chat_view_for(workspace, &session, cx) else {
+        return false;
+    };
+    view.update(cx, |view, cx| view.set_draft(prompt, window, cx));
+    true
+}
+
 /// The latest run of diagram `diagram_id`: the one being carried out, or else the latest saved.
 pub fn run_for_diagram(diagram_id: &str, cx: &App) -> Option<RunHandle> {
     run_for_diagram_in(&runs_directory(), diagram_id, cx)
@@ -252,6 +301,142 @@ mod tests {
             tasks: vec![task("a", &[]), task("b", &["a"])],
         };
         refused(fine, &workspace, cx);
+    }
+
+    fn turn_agent_chat_off(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.agent_chat.get_or_insert_default().enabled = Some(false);
+                })
+            })
+        });
+    }
+
+    fn chats(
+        workspace: &gpui::Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<gpui::Entity<ChatView>> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.items_of_type::<ChatView>(cx).collect()
+        })
+    }
+
+    /// The text in the focused composer, read the way the user would copy it.
+    fn focused_draft(cx: &mut VisualTestContext) -> String {
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.dispatch_action(editor::actions::Copy);
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    }
+
+    #[gpui::test]
+    async fn opening_a_chat_with_a_prompt_fills_the_composer_without_sending_it(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (workspace, cx) = workspace(cx).await;
+        let store = crate::session::tests::new_global_store(directory.path(), cx);
+        let prompt = "# Task `{node}`\n\n```text\nKeep {braces}, \"quotes\" and {{doubled}}.\n```\n\n- last line"
+            .to_string();
+
+        let opened = workspace.update_in(cx, |workspace, window, cx| {
+            open_chat_with_prompt(workspace, Some("CLAUDE"), prompt.clone(), window, cx)
+        });
+        cx.run_until_parked();
+
+        assert!(opened, "the chat is opened");
+        let chats = chats(&workspace, cx);
+        assert_eq!(chats.len(), 1, "one new chat");
+        let session = chats[0].read_with(cx, |chat, _| chat.session().clone());
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.kind(), crate::AgentKind::Claude);
+            assert!(session.entries().is_empty(), "nothing is sent");
+            assert!(!session.is_working());
+        });
+        assert_eq!(
+            store.read_with(cx, |store, _| store.sessions_metadata().count()),
+            1
+        );
+        assert_eq!(
+            focused_draft(cx),
+            prompt,
+            "the prompt waits in the composer, verbatim"
+        );
+        assert!(
+            session.read_with(cx, |session, _| session.entries().is_empty()),
+            "still nothing is sent"
+        );
+
+        // Without an agent, the chat uses the first enabled one.
+        let opened = workspace.update_in(cx, |workspace, window, cx| {
+            open_chat_with_prompt(workspace, None, "Explain it".into(), window, cx)
+        });
+        cx.run_until_parked();
+        assert!(opened);
+        let chats = self::chats(&workspace, cx);
+        assert_eq!(chats.len(), 2, "always a new chat");
+        assert_eq!(focused_draft(cx), "Explain it");
+    }
+
+    #[gpui::test]
+    async fn opening_a_chat_with_a_prompt_is_refused_when_agent_chat_is_off_or_the_agent_is_unknown(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (workspace, cx) = workspace(cx).await;
+        let store = crate::session::tests::new_global_store(directory.path(), cx);
+
+        let opened = workspace.update_in(cx, |workspace, window, cx| {
+            open_chat_with_prompt(workspace, Some("gpt"), "Do it".into(), window, cx)
+        });
+        cx.run_until_parked();
+        assert!(!opened, "an unknown agent is refused");
+        assert!(workspace.read_with(cx, |workspace, _| !workspace.notification_ids().is_empty()));
+
+        turn_agent_chat_off(cx);
+        let opened = workspace.update_in(cx, |workspace, window, cx| {
+            open_chat_with_prompt(workspace, None, "Do it".into(), window, cx)
+        });
+        cx.run_until_parked();
+        assert!(!opened, "agent chat is off");
+        assert!(chats(&workspace, cx).is_empty(), "no chat is opened");
+        assert_eq!(
+            store.read_with(cx, |store, _| store.sessions_metadata().count()),
+            0,
+            "no chat is made"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_task_chat_is_not_opened_before_the_task_has_one_or_with_agent_chat_off(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = workspace(cx).await;
+        let workflow = Workflow {
+            name: "Release".into(),
+            tasks: vec![task("plan", &[]), task("build", &["plan"])],
+        };
+        let mut run = Run::new(workflow).expect("a valid workflow");
+        run.start("plan").expect("started");
+        run.set_chat("plan", "chat-1").expect("chat set");
+        let handle = RunHandle::from_saved(run);
+        let open = |task: &str, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                open_task_chat(workspace, &handle, task, window, cx)
+            })
+        };
+
+        assert!(
+            !open("build", cx),
+            "build has not started, so it has no chat"
+        );
+        assert!(!open("missing", cx), "no such task");
+        turn_agent_chat_off(cx);
+        assert!(!open("plan", cx), "agent chat is off");
+        cx.run_until_parked();
+        assert!(chats(&workspace, cx).is_empty());
     }
 
     #[gpui::test]
