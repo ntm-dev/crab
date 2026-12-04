@@ -16,7 +16,7 @@ use crate::{
 use gpui::{Context, KeyDownEvent, SharedString, Task, Window};
 use i18n::t;
 use orchestrator::{Diagram, DiagramError, Edge, Node, Viewport};
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 /// How long a refused connection's message stays under the toolbar, unless the next press
 /// clears it sooner.
@@ -49,6 +49,9 @@ pub(crate) struct NodeMove {
     start: Point,
     zoom: f32,
     moved: bool,
+    /// Where the node is drawn while it is dragged, in world units. The diagram keeps the
+    /// node's old position until the drop, so a save made in between writes that one.
+    live: Option<Point>,
 }
 
 impl NodeMove {
@@ -367,6 +370,7 @@ impl DiagramView {
                 },
                 zoom: view.zoom,
                 moved: false,
+                live: None,
             }));
             self.select(Some(Selection::Node(id)), cx);
             return true;
@@ -390,12 +394,9 @@ impl DiagramView {
                 true
             }
             Some(Gesture::MoveNode(drag)) => {
-                // Shown while dragging; written once, on release, by `end_gesture`.
-                if let Some(moved) = drag.moved_to(position)
-                    && let Some(node) = self.diagram.nodes.iter_mut().find(|n| n.id == drag.id)
-                {
-                    node.x = moved.x;
-                    node.y = moved.y;
+                // Only drawn while dragging; written once, on release, by `end_gesture`.
+                if let Some(moved) = drag.moved_to(position) {
+                    drag.live = Some(moved);
                     cx.notify();
                 }
                 true
@@ -410,19 +411,8 @@ impl DiagramView {
         match self.editing.gesture.take() {
             None => {}
             Some(Gesture::MoveNode(drag)) => {
-                if !drag.moved {
-                    return;
-                }
-                let Some(dropped) = self
-                    .diagram
-                    .nodes
-                    .iter()
-                    .find(|node| node.id == drag.id)
-                    .map(|node| Point {
-                        x: node.x,
-                        y: node.y,
-                    })
-                else {
+                // A press that never moved only selected the node.
+                let Some(dropped) = drag.live else {
                     return;
                 };
                 self.edit(
@@ -451,6 +441,25 @@ impl DiagramView {
                 }
             }
         }
+    }
+
+    /// The diagram as it is drawn: during a node drag the dragged node stands where the pointer
+    /// put it, everywhere else this is the diagram itself.
+    pub(crate) fn shown_diagram(&self) -> Cow<'_, Diagram> {
+        let Some(Gesture::MoveNode(NodeMove {
+            id,
+            live: Some(live),
+            ..
+        })) = &self.editing.gesture
+        else {
+            return Cow::Borrowed(&self.diagram);
+        };
+        let mut shown = self.diagram.clone();
+        if let Some(node) = shown.nodes.iter_mut().find(|node| &node.id == id) {
+            node.x = live.x;
+            node.y = live.y;
+        }
+        Cow::Owned(shown)
     }
 
     /// The line from a connection's output handle to the pointer, in view coordinates.
@@ -495,7 +504,9 @@ mod tests {
         interaction::SAVE_DELAY,
         view::tests::{BACKGROUND, at, init, saved, two_nodes},
     };
-    use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px};
+    use gpui::{
+        AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px,
+    };
     use orchestrator::DiagramStore;
 
     fn pt(x: f32, y: f32) -> Point {
@@ -622,6 +633,84 @@ mod tests {
 
         wait_for_save(cx);
         assert_eq!(disk.load(&id).unwrap().nodes, shown.nodes);
+    }
+
+    #[gpui::test]
+    async fn a_node_being_dragged_is_drawn_moved_but_saved_where_it_was_until_dropped(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = two_nodes();
+        diagram.viewport = Viewport {
+            x: 0.,
+            y: 0.,
+            zoom: 2.,
+        };
+        let id = diagram.id.clone();
+        let (view, cx, disk, _directory) = open(diagram, cx);
+        let none = Modifiers::none();
+        let plan = |diagram: &Diagram| (diagram.nodes[0].x, diagram.nodes[0].y);
+
+        // A scroll just before the drag leaves a save pending; it fires while "plan" is held.
+        let (x, y) = BACKGROUND;
+        cx.simulate_event(crate::view::tests::scroll(at(x, y), 10., 0., none));
+        cx.executor().advance_clock(SAVE_DELAY / 5);
+        // "plan" now covers (10, 0) to (490, 176) on screen.
+        cx.simulate_mouse_down(at(110., 40.), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(140., 60.), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(170., 80.), MouseButton::Left, none);
+        cx.run_until_parked();
+
+        assert_eq!(plan(&diagram_of(&view, cx)), (0., 0.), "not written yet");
+        let card = cx.debug_bounds("diagram-node-plan").expect("plan is drawn");
+        // Moved by (60, 40) / 2 = (30, 20) world units, drawn at zoom 2 from x = 10.
+        assert_eq!((card.origin.x, card.origin.y), (px(70.), px(40.)));
+
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.saves()), 1);
+        let on_disk = disk.load(&id).unwrap();
+        assert_eq!(on_disk.viewport.x, 10., "the pending save ran mid-drag");
+        assert_eq!(
+            plan(&on_disk),
+            (0., 0.),
+            "it wrote where plan was before the drag"
+        );
+
+        cx.simulate_mouse_up(at(170., 80.), MouseButton::Left, none);
+        cx.run_until_parked();
+        assert_eq!(plan(&diagram_of(&view, cx)), (30., 20.));
+        wait_for_save(cx);
+        assert_eq!(plan(&disk.load(&id).unwrap()), (30., 20.));
+    }
+
+    #[gpui::test]
+    fn closing_the_view_mid_drag_writes_the_node_where_it_was(cx: &mut TestAppContext) {
+        init(cx);
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, store) = saved(&diagram);
+        let view = cx.new(|cx| DiagramView::new(diagram, store, cx));
+        view.update(cx, |view, cx| {
+            // A pan leaves a save pending, then "plan" is pressed and dragged.
+            view.set_viewport(
+                Viewport {
+                    x: 5.,
+                    y: 0.,
+                    zoom: 1.,
+                },
+                cx,
+            );
+            assert!(view.press_on_diagram(pt(100., 40.), cx));
+            assert!(view.drag_gesture(pt(160., 90.), cx));
+        });
+        drop(view);
+        cx.update(|_| {});
+        cx.run_until_parked();
+        let on_disk = DiagramStore::new(directory.path().to_path_buf())
+            .load(&id)
+            .unwrap();
+        assert_eq!(on_disk.viewport.x, 5.);
+        assert_eq!((on_disk.nodes[0].x, on_disk.nodes[0].y), (0., 0.));
     }
 
     #[gpui::test]
@@ -826,10 +915,7 @@ mod tests {
                 to: "b".into()
             }))
         );
-        assert_eq!(
-            view.read_with(cx, |view, _| view.selected().is_none()),
-            true
-        );
+        assert!(view.read_with(cx, |view, _| view.selected().is_none()));
         cx.simulate_keystrokes("delete");
         cx.run_until_parked();
 
@@ -884,6 +970,7 @@ mod tests {
             start: pt(10., 20.),
             zoom: 0.5,
             moved: false,
+            live: None,
         };
         assert_eq!(drag.moved_to(pt(101., 101.)), None, "within the click slop");
         assert_eq!(drag.moved_to(pt(110., 100.)), Some(pt(30., 20.)));

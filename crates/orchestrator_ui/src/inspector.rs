@@ -153,7 +153,12 @@ impl DiagramView {
         let delete = Button::new("diagram-inspector-delete", t!("Delete node"))
             .label_size(LabelSize::Small)
             .color(Color::Error)
-            .on_click(cx.listener(move |view, _, _, cx| view.delete_node(&id, cx)));
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.delete_node(&id, cx);
+                // The field that had focus goes with the inspector: give it back to the
+                // diagram, so Backspace and undo keep working.
+                window.focus(&view.focus_handle, cx);
+            }));
 
         Some(
             v_flex()
@@ -297,6 +302,15 @@ mod tests {
         assert_eq!(agent(cx), None);
         assert!(cx.debug_bounds("diagram-inspector-agent-3").is_none());
 
+        // The delete button is pressed while a field of the inspector has focus.
+        let name = view.read_with(cx, |view, _| {
+            view.editing
+                .inspector
+                .as_ref()
+                .map(|inspector| inspector.name.clone())
+                .expect("an inspector")
+        });
+        cx.update(|window, cx| window.focus(&name.focus_handle(cx), cx));
         let delete = cx
             .debug_bounds("diagram-inspector-delete")
             .expect("the delete button");
@@ -310,6 +324,11 @@ mod tests {
         assert!(
             cx.debug_bounds("diagram-inspector").is_none(),
             "gone with its node"
+        );
+        let focused = cx.update(|window, cx| view.read(cx).focus_handle.is_focused(window));
+        assert!(
+            focused,
+            "the diagram has focus again, so Backspace and undo work"
         );
     }
 }

@@ -247,8 +247,9 @@ impl DiagramView {
         self.diagram.viewport
     }
 
+    /// The cards as drawn, with a node being dragged where the pointer has it.
     pub(crate) fn node_cards(&self) -> Vec<NodeCard> {
-        node_cards(&self.diagram, &self.diagram.viewport)
+        node_cards(&self.shown_diagram(), &self.diagram.viewport)
     }
 
     /// Shows every node, zoomed in at most to 1. A diagram without nodes, or a view that has not
@@ -594,7 +595,7 @@ impl Render for DiagramView {
         }
 
         let view = self.diagram.viewport;
-        let edges = edge_shapes(&self.diagram, &view, self.selection());
+        let edges = edge_shapes(&self.shown_diagram(), &view, self.selection());
         let preview = self.connection_preview();
         let drawn_at = self.bounds.clone();
         let this = cx.entity().downgrade();
