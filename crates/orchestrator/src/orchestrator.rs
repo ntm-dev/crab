@@ -9,6 +9,12 @@ use std::{
     path::Path,
 };
 
+pub mod diagram;
+pub mod diagram_store;
+
+pub use diagram::{Diagram, DiagramError, Edge, Node, Viewport};
+pub use diagram_store::{DiagramStore, DiagramSummary, LoadError, diagrams_directory};
+
 /// One job for one agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSpec {

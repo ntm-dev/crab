@@ -1,0 +1,373 @@
+//! A diagram is a workflow the user draws: boxes for tasks, arrows for "runs before". It keeps
+//! where each box sits and how the canvas was scrolled, so it looks the same when reopened.
+//! Nothing here touches the UI or the disk.
+
+use crate::{TaskSpec, Workflow};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+// Same numbers as the workflow canvas uses for its first layout.
+const NODE_WIDTH: f32 = 180.;
+const NODE_HEIGHT: f32 = 44.;
+const COLUMN_GAP: f32 = 80.;
+const ROW_GAP: f32 = 24.;
+const MARGIN: f32 = 20.;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Diagram {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub edges: Vec<Edge>,
+    #[serde(default)]
+    pub viewport: Viewport,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+}
+
+/// `from` runs before `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            x: 0.,
+            y: 0.,
+            zoom: 1.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagramError {
+    UnknownNode,
+    SelfLoop,
+    Cycle,
+    Duplicate,
+}
+
+impl std::fmt::Display for DiagramError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnknownNode => "the task does not exist",
+            Self::SelfLoop => "a task cannot wait for itself",
+            Self::Cycle => "that arrow would make tasks wait for each other",
+            Self::Duplicate => "those tasks are already connected",
+        })
+    }
+}
+
+impl std::error::Error for DiagramError {}
+
+/// Eight hex characters from the clock mixed with a counter, so two calls in the same instant
+/// still differ.
+pub(crate) fn generate_id() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed =
+        (nanos as u32) ^ ((nanos >> 32) as u32).rotate_left(11) ^ count.wrapping_mul(0x9E37_79B9);
+    format!("{mixed:08x}")
+}
+
+impl Diagram {
+    pub fn new(title: &str) -> Diagram {
+        Diagram {
+            id: generate_id(),
+            title: title.to_string(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            viewport: Viewport::default(),
+        }
+    }
+
+    /// Adds a node and returns its id: the title as a slug, with a number when the slug is taken.
+    pub fn add_node(&mut self, title: &str, x: f32, y: f32) -> String {
+        let mut slug: String = title
+            .trim()
+            .chars()
+            .map(|character| {
+                if character.is_alphanumeric() {
+                    character.to_lowercase().next().unwrap_or(character)
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        slug = slug
+            .split('-')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        if slug.is_empty() {
+            slug = "task".to_string();
+        }
+        let mut id = slug.clone();
+        let mut suffix = 2;
+        while self.nodes.iter().any(|node| node.id == id) {
+            id = format!("{slug}-{suffix}");
+            suffix += 1;
+        }
+        self.nodes.push(Node {
+            id: id.clone(),
+            title: title.to_string(),
+            agent: None,
+            prompt: String::new(),
+            x,
+            y,
+        });
+        id
+    }
+
+    pub fn remove_node(&mut self, id: &str) {
+        self.nodes.retain(|node| node.id != id);
+        self.edges.retain(|edge| edge.from != id && edge.to != id);
+    }
+
+    pub fn connect(&mut self, from: &str, to: &str) -> Result<(), DiagramError> {
+        let known = |id: &str| self.nodes.iter().any(|node| node.id == id);
+        if !known(from) || !known(to) {
+            return Err(DiagramError::UnknownNode);
+        }
+        if from == to {
+            return Err(DiagramError::SelfLoop);
+        }
+        if self
+            .edges
+            .iter()
+            .any(|edge| edge.from == from && edge.to == to)
+        {
+            return Err(DiagramError::Duplicate);
+        }
+        if self.reaches(to, from) {
+            return Err(DiagramError::Cycle);
+        }
+        self.edges.push(Edge {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self, from: &str, to: &str) {
+        self.edges
+            .retain(|edge| !(edge.from == from && edge.to == to));
+    }
+
+    /// Whether following arrows from `start` leads to `target`.
+    fn reaches(&self, start: &str, target: &str) -> bool {
+        let mut seen = vec![start];
+        let mut index = 0;
+        while let Some(&current) = seen.get(index) {
+            index += 1;
+            if current == target {
+                return true;
+            }
+            for edge in &self.edges {
+                if edge.from == current && !seen.contains(&edge.to.as_str()) {
+                    seen.push(&edge.to);
+                }
+            }
+        }
+        false
+    }
+
+    /// The workflow without checking it, which is enough to find the layers.
+    fn unchecked_workflow(&self) -> Workflow {
+        Workflow {
+            name: self.title.clone(),
+            tasks: self
+                .nodes
+                .iter()
+                .map(|node| TaskSpec {
+                    id: node.id.clone(),
+                    agent: node.agent.clone(),
+                    prompt: node.prompt.clone(),
+                    depends_on: self
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.to == node.id)
+                        .map(|edge| edge.from.clone())
+                        .collect(),
+                    retries: 0,
+                    coordinator: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// Fails when the diagram is not yet a runnable workflow, for example when it is empty or a
+    /// box has no prompt.
+    pub fn to_workflow(&self) -> Result<Workflow> {
+        let workflow = self.unchecked_workflow();
+        workflow.validate()?;
+        Ok(workflow)
+    }
+
+    /// Puts every box in a column by how many boxes it waits for in a row. Boxes keep their order
+    /// inside a column. Works while prompts are still empty: only the arrows matter.
+    pub fn auto_layout(&mut self) {
+        let workflow = self.unchecked_workflow();
+        let mut positions = Vec::new();
+        for (column, layer) in workflow.layers().iter().enumerate() {
+            for (row, id) in layer.iter().enumerate() {
+                positions.push((
+                    id.to_string(),
+                    MARGIN + column as f32 * (NODE_WIDTH + COLUMN_GAP),
+                    MARGIN + row as f32 * (NODE_HEIGHT + ROW_GAP),
+                ));
+            }
+        }
+        for (id, x, y) in positions {
+            if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+                node.x = x;
+                node.y = y;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn diagram_with(titles: &[&str]) -> (Diagram, Vec<String>) {
+        let mut diagram = Diagram::new("Test");
+        let ids = titles
+            .iter()
+            .map(|title| diagram.add_node(title, 0., 0.))
+            .collect();
+        (diagram, ids)
+    }
+
+    #[test]
+    fn connecting_a_node_to_itself_is_refused() {
+        let (mut diagram, ids) = diagram_with(&["a"]);
+        assert_eq!(
+            diagram.connect(&ids[0], &ids[0]),
+            Err(DiagramError::SelfLoop)
+        );
+    }
+
+    #[test]
+    fn an_edge_that_closes_a_loop_is_refused_and_not_added() {
+        let (mut diagram, ids) = diagram_with(&["a", "b", "c"]);
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        diagram.connect(&ids[1], &ids[2]).unwrap();
+        assert_eq!(diagram.connect(&ids[2], &ids[0]), Err(DiagramError::Cycle));
+        assert_eq!(diagram.edges.len(), 2);
+    }
+
+    #[test]
+    fn the_same_edge_twice_is_refused() {
+        let (mut diagram, ids) = diagram_with(&["a", "b"]);
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        assert_eq!(
+            diagram.connect(&ids[0], &ids[1]),
+            Err(DiagramError::Duplicate)
+        );
+        assert_eq!(diagram.edges.len(), 1);
+    }
+
+    #[test]
+    fn connecting_an_unknown_node_is_refused() {
+        let (mut diagram, ids) = diagram_with(&["a"]);
+        assert_eq!(
+            diagram.connect(&ids[0], "missing"),
+            Err(DiagramError::UnknownNode)
+        );
+    }
+
+    #[test]
+    fn removing_a_node_removes_its_edges() {
+        let (mut diagram, ids) = diagram_with(&["a", "b", "c"]);
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        diagram.connect(&ids[1], &ids[2]).unwrap();
+        diagram.connect(&ids[0], &ids[2]).unwrap();
+        diagram.remove_node(&ids[1]);
+        assert_eq!(diagram.nodes.len(), 2);
+        assert_eq!(
+            diagram.edges,
+            vec![Edge {
+                from: ids[0].clone(),
+                to: ids[2].clone()
+            }]
+        );
+    }
+
+    #[test]
+    fn node_ids_are_unique_even_when_titles_repeat() {
+        let (diagram, ids) = diagram_with(&["Task", "Task", "Task"]);
+        assert_eq!(diagram.nodes.len(), 3);
+        let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), 3);
+    }
+
+    #[test]
+    fn a_diagram_becomes_a_workflow_with_the_same_dependencies() {
+        let (mut diagram, ids) = diagram_with(&["a", "b"]);
+        diagram.nodes[0].prompt = "do a".into();
+        diagram.nodes[1].prompt = "do b".into();
+        diagram.nodes[1].agent = Some("codex".into());
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        let workflow = diagram.to_workflow().unwrap();
+        assert_eq!(workflow.name, "Test");
+        assert_eq!(workflow.tasks.len(), 2);
+        assert_eq!(workflow.tasks[1].id, ids[1]);
+        assert_eq!(workflow.tasks[1].depends_on, vec![ids[0].clone()]);
+        assert_eq!(workflow.tasks[1].agent.as_deref(), Some("codex"));
+        assert_eq!(workflow.tasks[1].prompt, "do b");
+    }
+
+    #[test]
+    fn auto_layout_puts_each_layer_in_its_own_column() {
+        let (mut diagram, ids) = diagram_with(&["a", "b", "c"]);
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        diagram.connect(&ids[0], &ids[2]).unwrap();
+        diagram.auto_layout();
+        let x = |index: usize| diagram.nodes[index].x;
+        assert!(x(0) < x(1));
+        assert_eq!(x(1), x(2));
+        assert_ne!(diagram.nodes[1].y, diagram.nodes[2].y);
+    }
+
+    #[test]
+    fn an_empty_diagram_converts_and_lays_out_without_panicking() {
+        let mut diagram = Diagram::new("Empty");
+        assert!(diagram.to_workflow().is_err());
+        diagram.auto_layout();
+        assert!(diagram.nodes.is_empty());
+    }
+}
