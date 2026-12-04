@@ -3,8 +3,9 @@
 //! Each edit goes through [`DiagramView::edit`], so it is saved like any other change.
 
 use crate::{
+    appearance::{Face, NODE_ICONS, choice_row, swatch},
     style::{
-        CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
+        COLOR_PRESETS, CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
         INSPECTOR_PADDING, INSPECTOR_PROMPT_MAX_LINES, INSPECTOR_PROMPT_MIN_LINES, INSPECTOR_WIDTH,
         Palette,
     },
@@ -150,6 +151,42 @@ impl DiagramView {
             })
             .collect();
 
+        let color_choices = std::iter::once(None)
+            .chain(COLOR_PRESETS.iter().map(|hex| Some(hex.to_string())))
+            .enumerate()
+            .map(|(index, choice)| {
+                let node_id = id.clone();
+                swatch(
+                    format!("diagram-inspector-color-{index}"),
+                    Face::of_color(choice.as_deref()),
+                    node.color == choice,
+                    palette,
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.set_node_color(&node_id, choice.clone(), cx)
+                }))
+            })
+            .collect();
+        let icon_choices = std::iter::once(None)
+            .chain(NODE_ICONS.iter().map(|(key, icon)| Some((*key, *icon))))
+            .enumerate()
+            .map(|(index, choice)| {
+                let node_id = id.clone();
+                let key = choice.map(|(key, _)| key.to_string());
+                let chosen = node.icon == key;
+                let face = choice.map_or(Face::Nothing, |(_, icon)| Face::Icon(icon));
+                swatch(
+                    format!("diagram-inspector-icon-{index}"),
+                    face,
+                    chosen,
+                    palette,
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.set_node_icon(&node_id, key.clone(), cx)
+                }))
+            })
+            .collect();
+
         let chat_buttons = self.render_node_chat_buttons(&id, cx);
         let delete = Button::new("diagram-inspector-delete", t!("Delete node"))
             .label_size(LabelSize::Small)
@@ -187,6 +224,8 @@ impl DiagramView {
                                 .children(agent_buttons),
                         ),
                 )
+                .child(choice_row(t!("Color"), color_choices))
+                .child(choice_row(t!("Icon"), icon_choices))
                 .child(field(t!("Prompt"), &inspector.prompt, palette))
                 .child(chat_buttons)
                 .child(
@@ -271,6 +310,49 @@ mod tests {
             on_disk.title, "Interaction",
             "the diagram's own title is untouched"
         );
+    }
+
+    #[gpui::test]
+    async fn the_inspector_sets_the_color_and_icon_and_saves(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, store) = saved(&diagram);
+        let disk = DiagramStore::new(directory.path().to_path_buf());
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        cx.simulate_click(at(120., 30.), Modifiers::none());
+        cx.run_until_parked();
+        let node = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let node = &view.diagram.nodes[0];
+                (node.color.clone(), node.icon.clone())
+            })
+        };
+        assert_eq!(node(cx), (None, None));
+
+        // The first swatch is the default; the second is the first preset, pink.
+        let pink = cx.debug_bounds("diagram-inspector-color-1").expect("pink");
+        cx.simulate_click(pink.center(), Modifiers::none());
+        // The first icon is none; the second is "chat".
+        let chat = cx.debug_bounds("diagram-inspector-icon-1").expect("chat");
+        cx.simulate_click(chat.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(node(cx), (Some("#ff0072".into()), Some("chat".into())));
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let on_disk = disk.load(&id).unwrap();
+        assert_eq!(on_disk.nodes[0].color.as_deref(), Some("#ff0072"));
+        assert_eq!(on_disk.nodes[0].icon.as_deref(), Some("chat"));
+        assert_eq!(on_disk.nodes[1].color, None, "only the selected node");
+
+        // The first swatch of each row clears it again.
+        let default = cx.debug_bounds("diagram-inspector-color-0").unwrap();
+        cx.simulate_click(default.center(), Modifiers::none());
+        let none = cx.debug_bounds("diagram-inspector-icon-0").unwrap();
+        cx.simulate_click(none.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(node(cx), (None, None));
     }
 
     #[gpui::test]

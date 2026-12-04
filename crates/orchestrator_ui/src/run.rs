@@ -496,6 +496,31 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn animation_off_means_no_glow_and_no_animation_frames(cx: &mut TestAppContext) {
+        init(cx);
+        let (_directory, store) = saved(&runnable());
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(runnable(), store, cx));
+        view.update(cx, |view, cx| {
+            view.show_run(run_with_plan(Status::Running, 1, None), cx)
+        });
+        cx.run_until_parked();
+        let state = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                (view.glowing_cards(cx).len(), view.wants_animation_frames(cx))
+            })
+        };
+        assert_eq!(state(cx), (1, true), "animation is on by default");
+
+        view.update(cx, |view, cx| {
+            view.change_settings(|settings| settings.animation = false, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(state(cx), (0, false), "no glow, no frames requested");
+        let running = view.read_with(cx, |view, cx| view.running_ids(cx));
+        assert_eq!(running, ["plan"], "the task still runs");
+    }
+
+    #[gpui::test]
     async fn node_colors_follow_the_runs_task_status(cx: &mut TestAppContext) {
         init(cx);
         let (_directory, store) = saved(&runnable());

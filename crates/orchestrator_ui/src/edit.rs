@@ -132,6 +132,8 @@ pub(crate) struct Editing {
     pub(crate) hover: Option<(String, Position)>,
     /// The node whose resize grip the pointer is on.
     pub(crate) grip_hover: Option<String>,
+    /// Whether the settings popover under the toolbar is open.
+    pub(crate) settings_open: bool,
     /// Why the last connection was refused, shown under the toolbar.
     message: Option<SharedString>,
     message_timeout: Option<Task<()>>,
@@ -379,6 +381,31 @@ impl DiagramView {
         );
     }
 
+    /// Gives a node its own color (`#rrggbb`), or back the diagram's default with `None`.
+    pub(crate) fn set_node_color(
+        &mut self,
+        id: &str,
+        color: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_node(
+            id,
+            |node| node.color == color,
+            |node| node.color = color.clone(),
+            cx,
+        );
+    }
+
+    /// Gives a node an icon by its key (see [`crate::appearance::NODE_ICONS`]), or none.
+    pub(crate) fn set_node_icon(&mut self, id: &str, icon: Option<String>, cx: &mut Context<Self>) {
+        self.change_node(
+            id,
+            |node| node.icon == icon,
+            |node| node.icon = icon.clone(),
+            cx,
+        );
+    }
+
     /// A press of the left button at `position` (view coordinates). On an output handle it
     /// starts a connection, on a node's body it selects the node and starts moving it, and on
     /// an edge it selects the edge. Returns false for a press on the background.
@@ -584,6 +611,9 @@ impl DiagramView {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         match keystroke.key.as_str() {
+            "escape" if !modifiers.modified() && self.editing.settings_open => {
+                self.close_settings(cx)
+            }
             "backspace" | "delete" if !modifiers.modified() => self.delete_selection(cx),
             "z" if modifiers.secondary() && !modifiers.shift && !modifiers.alt => self.undo(cx),
             _ => return,

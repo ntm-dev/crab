@@ -1,3 +1,4 @@
+mod appearance;
 mod edge_paths;
 mod edit;
 mod events;

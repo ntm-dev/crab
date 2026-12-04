@@ -9,6 +9,7 @@
 
 use crate::{
     MAX_ZOOM, MIN_ZOOM,
+    appearance::{node_color, node_icon, palette_with},
     edge_paths::{self, EdgePath, EdgePathCache, EdgeShape, auto_place, edge_shapes},
     edit::{Editing, Gesture, Selection},
     events::{self, ChangeKind, DiagramEvents},
@@ -18,18 +19,19 @@ use crate::{
     style::{
         CONTROL_BUTTON_SIZE, CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, DOT_DIAMETER, DOT_GAP,
         EDGE_SELECTED_STROKE_WIDTH, EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH, HANDLE_DIAMETER,
-        MIN_DOT_SPACING, NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_PADDING, Palette,
+        MIN_DOT_SPACING, NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_ICON_SIZE, NODE_ICON_TILE,
+        NODE_ICON_TILE_ALPHA, NODE_PADDING, NODE_SUBTITLE_FONT_SIZE, Palette,
     },
 };
 use gpui::{
-    App, BorderStyle, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
+    App, BorderStyle, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
     MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Subscription, Task,
     WeakEntity, Window, canvas, fill, outline, point, size,
 };
 use i18n::t;
-use orchestrator::{Diagram, DiagramStore, Edge, Node, Viewport};
+use orchestrator::{Diagram, DiagramSettings, DiagramStore, Edge, Node, Viewport};
 use std::{cell::Cell, rc::Rc, sync::Arc};
-use ui::{Tooltip, prelude::*};
+use ui::{Tooltip, prelude::*, rems_from_px};
 use util::ResultExt as _;
 use workspace::{
     Toast, Workspace,
@@ -75,7 +77,24 @@ pub fn node_status_color(status: NodeStatus, cx: &App) -> Hsla {
 pub(crate) struct NodeCard {
     pub id: String,
     pub title: SharedString,
+    /// The first line of the prompt; empty when there is none.
+    pub subtitle: SharedString,
+    pub icon: Option<IconName>,
+    /// The node's own color, else the diagram's default; `None` is the theme's.
+    pub color: Option<Hsla>,
     pub bounds: Rect,
+}
+
+/// The first non-empty line of a prompt, trimmed.
+pub(crate) fn prompt_line(prompt: &str) -> SharedString {
+    SharedString::from(
+        prompt
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .to_string(),
+    )
 }
 
 /// The cards of every node, in drawing order (the last one on top).
@@ -88,6 +107,9 @@ pub(crate) fn node_cards(diagram: &Diagram, view: &Viewport) -> Vec<NodeCard> {
             NodeCard {
                 id: node.id.clone(),
                 title: display_title(&node.title),
+                subtitle: prompt_line(&node.prompt),
+                icon: node.icon.as_deref().and_then(node_icon),
+                color: node_color(node, &diagram.settings),
                 bounds: Rect {
                     origin: to_screen(view, world.origin),
                     size: Size {
@@ -153,6 +175,7 @@ struct Written {
     viewport: Viewport,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    settings: DiagramSettings,
 }
 
 impl Written {
@@ -161,6 +184,7 @@ impl Written {
             viewport: diagram.viewport,
             nodes: diagram.nodes.clone(),
             edges: diagram.edges.clone(),
+            settings: diagram.settings.clone(),
         }
     }
 }
@@ -172,11 +196,12 @@ impl Written {
 struct Unsaved {
     viewport: Option<Viewport>,
     nodes_and_edges: Option<(Vec<Node>, Vec<Edge>)>,
+    settings: Option<DiagramSettings>,
 }
 
 impl Unsaved {
     fn is_empty(&self) -> bool {
-        self.viewport.is_none() && self.nodes_and_edges.is_none()
+        self.viewport.is_none() && self.nodes_and_edges.is_none() && self.settings.is_none()
     }
 }
 
@@ -193,6 +218,9 @@ fn write_owned_fields(store: &DiagramStore, id: &str, unsaved: &Unsaved) -> anyh
         if let Some((nodes, edges)) = &unsaved.nodes_and_edges {
             on_disk.nodes = nodes.clone();
             on_disk.edges = edges.clone();
+        }
+        if let Some(settings) = &unsaved.settings {
+            on_disk.settings = settings.clone();
         }
     })?;
     Ok(updated.title)
@@ -280,7 +308,14 @@ impl DiagramView {
             nodes_and_edges: self
                 .has_unsaved_nodes()
                 .then(|| (diagram.nodes.clone(), diagram.edges.clone())),
+            settings: self
+                .has_unsaved_settings()
+                .then(|| diagram.settings.clone()),
         }
+    }
+
+    fn has_unsaved_settings(&self) -> bool {
+        self.diagram.settings != self.written.settings
     }
 
     fn has_unsaved_nodes(&self) -> bool {
@@ -294,6 +329,9 @@ impl DiagramView {
         if let Some((nodes, edges)) = written.nodes_and_edges {
             self.written.nodes = nodes;
             self.written.edges = edges;
+        }
+        if let Some(settings) = written.settings {
+            self.written.settings = settings;
         }
     }
 
@@ -336,9 +374,30 @@ impl DiagramView {
                 self.written = Written::of(&self.diagram);
                 cx.emit(ItemEvent::CloseItem);
             }
-            ChangeKind::Saved => self.take_saved_nodes(cx),
+            ChangeKind::Saved => {
+                self.take_saved_nodes(cx);
+                self.take_saved_settings(cx);
+            }
             ChangeKind::Created => {}
         }
+    }
+
+    /// Another view of this diagram saved it: a view with no settings change of its own waiting
+    /// takes the settings on disk, as [`Self::take_saved_nodes`] does for nodes and edges. A
+    /// view with one keeps its settings, and its save replaces the other view's.
+    fn take_saved_settings(&mut self, cx: &mut Context<Self>) {
+        if self.has_unsaved_settings() {
+            return;
+        }
+        let Some(on_disk) = self.store.load(&self.diagram.id).log_err() else {
+            return;
+        };
+        if on_disk.settings == self.diagram.settings {
+            return;
+        }
+        self.diagram.settings = on_disk.settings.clone();
+        self.written.settings = on_disk.settings;
+        cx.notify();
     }
 
     /// Another view of this diagram saved it. A view with no node or edge change of its own
@@ -396,6 +455,38 @@ impl DiagramView {
     /// The cards as drawn, with a node being dragged where the pointer has it.
     pub(crate) fn node_cards(&self) -> Vec<NodeCard> {
         node_cards(&self.shown_diagram(), &self.diagram.viewport)
+    }
+
+    /// The ids of the nodes whose task is running in the run shown.
+    pub(crate) fn running_ids(&self, cx: &App) -> Vec<String> {
+        self.diagram
+            .nodes
+            .iter()
+            .filter(|node| {
+                self.node_run(&node.id, cx)
+                    .is_some_and(|run| run.status == NodeStatus::Running)
+            })
+            .map(|node| node.id.clone())
+            .collect()
+    }
+
+    /// The cards that glow: the running ones, unless the diagram's animation is off.
+    pub(crate) fn glowing_cards(&self, cx: &App) -> Vec<Rect> {
+        if !self.diagram.settings.animation {
+            return Vec::new();
+        }
+        let running = self.running_ids(cx);
+        self.node_cards()
+            .iter()
+            .filter(|card| running.contains(&card.id))
+            .map(|card| card.bounds)
+            .collect()
+    }
+
+    /// Whether the next frame must be asked for: something glows or flows, and neither the
+    /// diagram nor the system turned animation off.
+    pub(crate) fn wants_animation_frames(&self, cx: &App) -> bool {
+        !self.glowing_cards(cx).is_empty() && !cx.reduce_motion()
     }
 
     /// Shows every node, zoomed in at most to 1. A diagram without nodes, or a view that has not
@@ -584,12 +675,16 @@ const PULSE_SPEED: f32 = 0.8;
 #[derive(Clone, Copy)]
 struct Motion {
     phase: f32,
+    /// Whether dots flow along the edges into running tasks. Off when the diagram's animation
+    /// setting is off.
+    flow: bool,
 }
 
 impl Motion {
-    fn now() -> Self {
+    fn now(flow: bool) -> Self {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         Self {
+            flow,
             phase: START
                 .get_or_init(std::time::Instant::now)
                 .elapsed()
@@ -644,7 +739,7 @@ fn paint_edges(
         if let Ok(path) = arrow.build() {
             window.paint_path(path, color);
         }
-        if edge.active {
+        if edge.active && motion.flow {
             // Dots flowing from the source to the target, like xyflow's animated edges.
             let pieces = edge.path.pieces();
             let radius = FLOW_DOT_DIAMETER * zoom / 2.;
@@ -751,8 +846,43 @@ fn render_card(
     palette: &Palette,
     cx: &App,
 ) -> Div {
-    let (border_color, border_width) = card_border(selected, run.map(|run| run.status), cx);
+    let status = run.map(|run| run.status);
+    let (mut border_color, border_width) = card_border(selected, status, cx);
+    // The node's color is the border of a card at rest; a selection or a run status wins.
+    if !selected
+        && matches!(status, None | Some(NodeStatus::Idle))
+        && let Some(color) = card.color
+    {
+        border_color = color;
+    }
     let border_width = border_width * zoom;
+    let tile = card.icon.map(|icon| {
+        let color = card.color.unwrap_or(palette.node_text);
+        div()
+            .debug_selector(|| format!("diagram-node-icon-{}", card.id))
+            .flex_none()
+            .size(px(NODE_ICON_TILE * zoom))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(NODE_CORNER_RADIUS * zoom))
+            .bg(color.opacity(NODE_ICON_TILE_ALPHA))
+            .child(
+                Icon::new(icon)
+                    .size(IconSize::Custom(rems_from_px(NODE_ICON_SIZE * zoom)))
+                    .color(Color::Custom(color)),
+            )
+    });
+    let subtitle = (!card.subtitle.is_empty()).then(|| {
+        div()
+            .debug_selector(|| format!("diagram-node-prompt-{}", card.id))
+            .w_full()
+            .truncate()
+            .font_buffer(cx)
+            .text_size(px(NODE_SUBTITLE_FONT_SIZE * zoom))
+            .text_color(palette.node_muted)
+            .child(card.subtitle.clone())
+    });
     div()
         .debug_selector(|| format!("diagram-node-{}", card.id))
         .absolute()
@@ -763,19 +893,28 @@ fn render_card(
         .p(px(NODE_PADDING * zoom))
         .flex()
         .items_center()
-        .justify_center()
+        .gap(px(NODE_PADDING * zoom))
         .rounded(px(NODE_CORNER_RADIUS * zoom))
         .border(px(border_width))
         .border_color(border_color)
         .bg(palette.node_background)
+        .children(tile)
         .child(
-            div()
-                .w_full()
-                .text_center()
-                .text_size(px(NODE_FONT_SIZE * zoom))
-                .text_color(palette.node_text)
-                .line_clamp(2)
-                .child(card.title.clone()),
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2. * zoom))
+                .child(
+                    div()
+                        .debug_selector(|| format!("diagram-node-title-{}", card.id))
+                        .w_full()
+                        .truncate()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(NODE_FONT_SIZE * zoom))
+                        .text_color(palette.node_text)
+                        .child(card.title.clone()),
+                )
+                .children(subtitle),
         )
         .children(run.map(|run| render_run_badges(&card.id, run, zoom, cx)))
 }
@@ -857,7 +996,7 @@ fn render_controls(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
 impl Render for DiagramView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_inspector(window, cx);
-        let palette = Palette::from_theme(cx);
+        let palette = palette_with(&self.diagram.settings, Palette::from_theme(cx));
         let root = div()
             .key_context("DiagramView")
             .track_focus(&self.focus_handle)
@@ -889,26 +1028,13 @@ impl Render for DiagramView {
         let mut cache = std::mem::take(&mut self.edge_paths);
         let paths = cache.paths(&self.shown_diagram());
         self.edge_paths = cache;
-        let running_ids: Vec<String> = self
-            .diagram
-            .nodes
-            .iter()
-            .filter(|node| {
-                self.node_run(&node.id, cx)
-                    .is_some_and(|run| run.status == NodeStatus::Running)
-            })
-            .map(|node| node.id.clone())
-            .collect();
+        let running_ids = self.running_ids(cx);
         let edges = edge_shapes(&paths, &view, self.selection(), &|edge| {
             running_ids.contains(&edge.to)
         });
-        let running_cards: Vec<Rect> = self
-            .node_cards()
-            .iter()
-            .filter(|card| running_ids.contains(&card.id))
-            .map(|card| card.bounds)
-            .collect();
-        let animating = !running_cards.is_empty() && !cx.reduce_motion();
+        let running_cards = self.glowing_cards(cx);
+        let animating = self.wants_animation_frames(cx);
+        let flow = self.diagram.settings.animation;
         let preview = self.connection_preview();
         let drawn_at = self.bounds.clone();
         let this = cx.entity().downgrade();
@@ -923,7 +1049,7 @@ impl Render for DiagramView {
                     preview,
                     view.zoom,
                     &palette,
-                    Motion::now(),
+                    Motion::now(flow),
                     window,
                 );
                 if animating {
@@ -1031,7 +1157,7 @@ impl Render for DiagramView {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
     use std::path::PathBuf;
 
     pub(crate) fn init(cx: &mut TestAppContext) {
@@ -1555,6 +1681,208 @@ pub(crate) mod tests {
             b_diagram.viewport, viewport,
             "each view keeps its own viewport"
         );
+    }
+
+    #[gpui::test]
+    fn a_settings_change_is_saved_and_a_viewport_save_leaves_settings_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, a, _b) = two_views(&diagram, cx);
+
+        a.update(cx, |view, cx| {
+            view.change_settings(|settings| settings.animation = false, cx)
+        });
+        settle(cx);
+        assert!(!on_disk(&directory, &id).settings.animation);
+        assert_eq!(on_disk(&directory, &id).nodes, diagram.nodes);
+
+        // Another window changes the settings on disk; this view only pans.
+        DiagramStore::new(directory.path().to_path_buf())
+            .update(&id, |on_disk| {
+                on_disk.settings.background = Some("#0f172a".into())
+            })
+            .unwrap();
+        a.update(cx, |view, cx| {
+            view.set_viewport(
+                Viewport {
+                    x: 1.,
+                    y: 2.,
+                    zoom: 1.,
+                },
+                cx,
+            )
+        });
+        settle(cx);
+        let disk = on_disk(&directory, &id);
+        assert_eq!(disk.viewport.x, 1.);
+        assert_eq!(disk.settings.background.as_deref(), Some("#0f172a"));
+    }
+
+    #[gpui::test]
+    fn a_view_with_no_settings_change_waiting_takes_the_settings_another_view_saved(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = two_nodes();
+        let (_directory, a, b) = two_views(&diagram, cx);
+        a.update(cx, |view, cx| {
+            view.change_settings(|settings| settings.node_color = Some("#ff0072".into()), cx)
+        });
+        settle(cx);
+        let taken = b.read_with(cx, |view, _| view.diagram.settings.clone());
+        assert_eq!(taken.node_color.as_deref(), Some("#ff0072"));
+
+        // A view with a change of its own waiting keeps it when the other view saves first.
+        b.update(cx, |view, cx| {
+            view.change_settings(|settings| settings.animation = false, cx)
+        });
+        a.update(cx, |view, cx| {
+            view.change_settings(|settings| settings.background = Some("#18181b".into()), cx)
+        });
+        cx.run_until_parked();
+        let kept = b.read_with(cx, |view, _| view.diagram.settings.clone());
+        assert!(!kept.animation, "not replaced while its save is waiting");
+        assert_eq!(kept.background, None);
+        // Settings are taken and written as a whole: the last view to save wins.
+        settle(cx);
+        let (a_settings, b_settings) = (
+            a.read_with(cx, |view, _| view.diagram.settings.clone()),
+            b.read_with(cx, |view, _| view.diagram.settings.clone()),
+        );
+        assert_eq!(a_settings, b_settings, "the views agree again");
+    }
+
+    #[gpui::test]
+    async fn a_card_shows_its_title_and_the_first_line_of_its_prompt(cx: &mut TestAppContext) {
+        let mut diagram = Diagram::new("Cards");
+        diagram.add_node("Plan", 0., 0.);
+        diagram.add_node("Build", 400., 0.);
+        diagram.add_node("Ship", 800., 0.);
+        diagram.nodes[0].prompt = "\n  Write the plan  \nsecond line".into();
+        diagram.nodes[0].icon = Some("chat".into());
+        diagram.nodes[0].color = Some("#ff0072".into());
+        diagram.nodes[1].icon = Some("no-such-icon".into());
+        diagram.settings.node_color = Some("#3b82f6".into());
+        let (view, cx) = open(diagram, cx);
+
+        let cards = view.read_with(cx, |view, _| view.node_cards());
+        assert_eq!(cards[0].title.as_ref(), "Plan");
+        assert_eq!(cards[0].subtitle.as_ref(), "Write the plan");
+        assert_eq!(cards[0].icon, Some(IconName::Chat));
+        assert_eq!(cards[0].color, crate::appearance::parse_color("#ff0072"));
+        assert_eq!(cards[1].subtitle.as_ref(), "", "no prompt, no line");
+        assert_eq!(cards[1].icon, None, "an unknown icon key shows none");
+        assert_eq!(
+            cards[1].color,
+            crate::appearance::parse_color("#3b82f6"),
+            "the diagram's default color"
+        );
+
+        assert!(cx.debug_bounds("diagram-node-title-plan").is_some());
+        let prompt = cx.debug_bounds("diagram-node-prompt-plan").expect("prompt");
+        let card = cx.debug_bounds("diagram-node-plan").unwrap();
+        assert!(prompt.right() <= card.right(), "truncated to the card");
+        assert!(cx.debug_bounds("diagram-node-icon-plan").is_some());
+        assert!(cx.debug_bounds("diagram-node-prompt-build").is_none());
+        assert!(cx.debug_bounds("diagram-node-icon-build").is_none());
+        assert!(cx.debug_bounds("diagram-node-title-ship").is_some());
+    }
+
+    #[gpui::test]
+    async fn the_gear_opens_the_settings_and_a_choice_saves(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-settings").is_none());
+
+        let gear = cx.debug_bounds("diagram-settings-button").expect("gear");
+        cx.simulate_click(gear.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-settings").is_some(), "opened");
+
+        // The second swatch is the first background preset; the fourth, the third node color.
+        let background = cx.debug_bounds("diagram-setting-background-1").unwrap();
+        cx.simulate_click(background.center(), Modifiers::none());
+        let color = cx.debug_bounds("diagram-setting-node-color-3").unwrap();
+        cx.simulate_click(color.center(), Modifiers::none());
+        cx.run_until_parked();
+        let settings = view.read_with(cx, |view, _| view.diagram.settings.clone());
+        assert_eq!(settings.background.as_deref(), Some("#f8fafc"));
+        assert_eq!(settings.node_color.as_deref(), Some("#2fb176"));
+        assert!(settings.animation);
+        settle_window(cx);
+        assert_eq!(on_disk(&directory, &id).settings, settings);
+
+        // The animation switch toggles the setting.
+        let switch = cx.debug_bounds("diagram-setting-animation").unwrap();
+        cx.simulate_click(
+            switch.origin + gpui::point(px(12.), switch.size.height / 2.),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.diagram.settings.animation));
+
+        // The default swatch puts the theme's back.
+        let default = cx.debug_bounds("diagram-setting-background-0").unwrap();
+        cx.simulate_click(default.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.diagram.settings.background.clone()),
+            None
+        );
+
+        // Escape closes it, and the gear opens and closes it too.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-settings").is_none(), "escape closes");
+        let gear = cx.debug_bounds("diagram-settings-button").unwrap();
+        cx.simulate_click(gear.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-settings").is_some());
+        cx.simulate_click(gear.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-settings").is_none(), "gear closes");
+    }
+
+    fn settle_window(cx: &mut VisualTestContext) {
+        cx.executor()
+            .advance_clock(crate::interaction::SAVE_DELAY * 2);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_diagram_background_and_its_dots_follow_the_setting(cx: &mut TestAppContext) {
+        init(cx);
+        cx.update(|cx| {
+            let theme = Palette::from_theme(cx);
+            let mut settings = DiagramSettings::default();
+            assert_eq!(palette_with(&settings, theme).background, theme.background);
+            assert_eq!(palette_with(&settings, theme).dot, theme.dot);
+            settings.background = Some("#f8fafc".into());
+            let light = palette_with(&settings, theme);
+            assert_eq!(light.background, crate::appearance::parse_color("#f8fafc").unwrap());
+            assert!(light.dot.l < light.background.l);
+            settings.background = Some("not a color".into());
+            assert_eq!(palette_with(&settings, theme).background, theme.background);
+        });
+    }
+
+    #[gpui::test]
+    fn a_node_color_is_the_border_of_a_card_at_rest(cx: &mut TestAppContext) {
+        let mut diagram = two_nodes();
+        diagram.nodes[0].color = Some("#ff0072".into());
+        let (view, cx) = open(diagram, cx);
+        let cards = view.read_with(cx, |view, _| view.node_cards());
+        assert_eq!(
+            cards[0].color,
+            Some(Hsla::from(gpui::rgb(0xff0072))),
+            "drawn with the node's color"
+        );
+        assert_eq!(cards[1].color, None, "the theme's otherwise");
     }
 
     #[gpui::test]

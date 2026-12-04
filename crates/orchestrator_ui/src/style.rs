@@ -66,6 +66,23 @@ pub const INSPECTOR_FIELD_CORNER_RADIUS: f32 = 4.0;
 pub const INSPECTOR_PROMPT_MIN_LINES: usize = 4;
 pub const INSPECTOR_PROMPT_MAX_LINES: usize = 12;
 
+/// The colors a node can be given, as `#rrggbb`: the first is the one xyflow's showcase uses.
+pub const COLOR_PRESETS: [&str; 8] = [
+    "#ff0072", "#ff5a1f", "#2fb176", "#3b82f6", "#8b5cf6", "#eab308", "#14b8a6", "#6b7280",
+];
+/// The canvas backgrounds on offer besides the theme's: two light tints, three dark ones.
+pub const BACKGROUND_PRESETS: [&str; 5] = ["#f8fafc", "#fef9ef", "#0f172a", "#18181b", "#1a1626"];
+
+/// Side of the colored tile that holds a node's icon, and of the icon in it, in world units.
+pub const NODE_ICON_TILE: f32 = 40.0;
+pub const NODE_ICON_SIZE: f32 = 20.0;
+/// Alpha of the tile's background, of the node's color.
+pub const NODE_ICON_TILE_ALPHA: f32 = 0.15;
+/// Text size of the line under a node's title, in world units.
+pub const NODE_SUBTITLE_FONT_SIZE: f32 = 10.0;
+/// Side of a color or icon choice in the settings and the inspector, in screen pixels.
+pub const SWATCH_SIZE: f32 = 22.0;
+
 /// The colors of a diagram, taken from the active theme.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -81,6 +98,8 @@ pub struct Palette {
     pub field_border: Hsla,
     pub node_background: Hsla,
     pub node_text: Hsla,
+    /// The line under a node's title.
+    pub node_muted: Hsla,
     pub handle_fill: Hsla,
     pub handle_border: Hsla,
     pub controls_background: Hsla,
@@ -101,6 +120,7 @@ impl Palette {
             field_border: colors.border,
             node_background: colors.elevated_surface_background,
             node_text: colors.text,
+            node_muted: colors.text_muted,
             handle_fill: colors.editor_background,
             handle_border: colors.text_muted,
             controls_background: colors.elevated_surface_background,
