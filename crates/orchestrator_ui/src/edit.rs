@@ -5,8 +5,9 @@
 //! [`DiagramView::edit`], the one place that redraws and saves it.
 
 use crate::{
+    edge_paths::edge_at,
     geometry::{
-        NODE_SIZE, Point, Size, connection_curve, edge_at, input_handle_at, node_at, node_rect,
+        NODE_SIZE, Point, Size, connection_curve, input_handle_at, node_at, node_rect,
         output_handle_at, to_screen, to_world,
     },
     inspector::Inspector,

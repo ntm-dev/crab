@@ -1,5 +1,6 @@
 //! A diagram opened as a tab in the editor area: a dot grid that follows the viewport, edges as
-//! bezier curves with an arrowhead, nodes as cards with an input handle on the left and an output
+//! bezier curves (routed around cards in the way, see [`crate::edge_paths`]) with an arrowhead,
+//! nodes as cards with an input handle on the left and an output
 //! handle on the right, the zoom controls in the bottom left corner and a toolbar with the
 //! inspector under it in the top right (see [`crate::toolbar`]). Scrolling and dragging the
 //! background pan, `Cmd`-scrolling and pinching zoom (see [`crate::interaction`]); nodes and
@@ -8,9 +9,10 @@
 
 use crate::{
     MAX_ZOOM, MIN_ZOOM,
-    edit::{Editing, Selection},
+    edge_paths::{EdgePath, EdgePathCache, EdgeShape, auto_place, edge_shapes},
+    edit::Editing,
     events::{self, ChangeKind, DiagramEvents},
-    geometry::{self, Rect, Size, arrow_head, edge_curve, fit, node_rect, to_screen},
+    geometry::{self, Rect, Size, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
     run::{NodeRun, Running, card_border, render_run_badges},
     style::{
@@ -98,50 +100,6 @@ pub(crate) fn node_cards(diagram: &Diagram, view: &Viewport) -> Vec<NodeCard> {
         .collect()
 }
 
-/// An edge in screen coordinates: a cubic bezier and the triangle of its arrowhead.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct EdgeShape {
-    curve: [geometry::Point; 4],
-    arrow: [geometry::Point; 3],
-    selected: bool,
-}
-
-/// The shape of every edge whose two nodes exist. Computed in world units and then mapped to
-/// the screen, so the arrowhead scales with the zoom like the rest of the diagram.
-fn edge_shapes(
-    diagram: &Diagram,
-    view: &Viewport,
-    selection: Option<&Selection>,
-) -> Vec<EdgeShape> {
-    let rect_of = |id: &str| {
-        diagram
-            .nodes
-            .iter()
-            .find(|node| node.id == id)
-            .map(node_rect)
-    };
-    diagram
-        .edges
-        .iter()
-        .filter_map(|edge| {
-            let curve = edge_curve(&rect_of(&edge.from)?, &rect_of(&edge.to)?);
-            let [_, _, control_b, end] = curve;
-            let arrow = arrow_head(
-                end,
-                geometry::Point {
-                    x: end.x - control_b.x,
-                    y: end.y - control_b.y,
-                },
-            );
-            Some(EdgeShape {
-                curve: curve.map(|world| to_screen(view, world)),
-                arrow: arrow.map(|world| to_screen(view, world)),
-                selected: selection == Some(&Selection::Edge(edge.clone())),
-            })
-        })
-        .collect()
-}
-
 /// A saved viewport that cannot be drawn (a zoom that is not a positive number, or a pan that
 /// is not finite) becomes the default; a zoom out of range is clamped.
 fn sanitize_viewport(view: Viewport) -> Viewport {
@@ -205,6 +163,8 @@ pub struct DiagramView {
     /// Where the diagram was last drawn, in window coordinates. Pointer events arrive in window
     /// coordinates; hit tests and zoom anchors need them inside the view.
     pub(crate) bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The edges' paths, routed again only when the drawn diagram changes.
+    edge_paths: EdgePathCache,
     /// The save waiting for the viewport to stay still for [`SAVE_DELAY`]. Each change replaces
     /// it, which drops (cancels) the one before. Set from a change until its write is done, so
     /// closing the view or quitting in between writes at once instead.
@@ -237,6 +197,7 @@ impl DiagramView {
             editing: Editing::default(),
             pan: None,
             bounds: Rc::default(),
+            edge_paths: EdgePathCache::default(),
             pending_save: None,
             _flush_on_quit: cx.on_app_quit(|view, _| {
                 view.flush_pending_save();
@@ -311,9 +272,10 @@ impl DiagramView {
         self.set_viewport(viewport, cx);
     }
 
-    /// Lays the nodes out in columns by dependency, shows them all and saves the new positions.
+    /// Lays the nodes out in columns by dependency with Archify's placement (see
+    /// [`crate::layout`]), shows them all and saves the new positions.
     pub(crate) fn auto_layout(&mut self, cx: &mut Context<Self>) {
-        self.edit(Diagram::auto_layout, cx);
+        self.edit(auto_place, cx);
         self.fit_to_window(cx);
     }
 
@@ -464,13 +426,23 @@ fn paint_edges(
     window: &mut Window,
 ) {
     let at = |point: geometry::Point| bounds.origin + pixels(point);
-    let stroke = |[start, control_a, control_b, end]: [geometry::Point; 4],
-                  width: f32,
-                  color: Hsla,
-                  window: &mut Window| {
+    let stroke = |path: &EdgePath, width: f32, color: Hsla, window: &mut Window| {
         let mut line = PathBuilder::stroke(px(width * zoom));
-        line.move_to(at(start));
-        line.cubic_bezier_to(at(end), at(control_a), at(control_b));
+        match path {
+            EdgePath::Bezier([start, control_a, control_b, end]) => {
+                line.move_to(at(*start));
+                line.cubic_bezier_to(at(*end), at(*control_a), at(*control_b));
+            }
+            EdgePath::Polyline(points) => {
+                let mut points = points.iter();
+                if let Some(start) = points.next() {
+                    line.move_to(at(*start));
+                }
+                for point in points {
+                    line.line_to(at(*point));
+                }
+            }
+        }
         if let Ok(path) = line.build() {
             window.paint_path(path, color);
         }
@@ -481,7 +453,7 @@ fn paint_edges(
         } else {
             (palette.edge, EDGE_STROKE_WIDTH)
         };
-        stroke(edge.curve, width, color, window);
+        stroke(&edge.path, width, color, window);
         let mut arrow = PathBuilder::fill();
         arrow.add_polygon(&edge.arrow.map(at), true);
         if let Ok(path) = arrow.build() {
@@ -490,7 +462,7 @@ fn paint_edges(
     }
     if let Some(curve) = preview {
         stroke(
-            curve,
+            &EdgePath::Bezier(curve),
             EDGE_SELECTED_STROKE_WIDTH,
             palette.edge_selected,
             window,
@@ -651,7 +623,10 @@ impl Render for DiagramView {
         }
 
         let view = self.diagram.viewport;
-        let edges = edge_shapes(&self.shown_diagram(), &view, self.selection());
+        let mut cache = std::mem::take(&mut self.edge_paths);
+        let paths = cache.paths(&self.shown_diagram());
+        self.edge_paths = cache;
+        let edges = edge_shapes(&paths, &view, self.selection());
         let preview = self.connection_preview();
         let drawn_at = self.bounds.clone();
         let this = cx.entity().downgrade();

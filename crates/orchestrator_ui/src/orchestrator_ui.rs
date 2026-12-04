@@ -1,8 +1,10 @@
+mod edge_paths;
 mod edit;
 mod events;
 pub mod geometry;
 mod inspector;
 mod interaction;
+pub mod layout;
 mod panel;
 mod run;
 pub mod style;

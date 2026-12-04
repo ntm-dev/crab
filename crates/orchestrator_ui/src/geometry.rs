@@ -266,10 +266,10 @@ pub fn input_handle_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Opt
 /// How far from an edge's curve, in screen pixels, a click still lands on the edge.
 pub const EDGE_HIT_TOLERANCE: f32 = 6.0;
 /// Straight pieces an edge's curve is cut into for [`edge_at`].
-const EDGE_HIT_SEGMENTS: usize = 32;
+pub(crate) const EDGE_HIT_SEGMENTS: usize = 32;
 
 /// The point at `t` (0 to 1) on a cubic bezier.
-fn cubic_point([start, control_a, control_b, end]: [Point; 4], t: f32) -> Point {
+pub(crate) fn cubic_point([start, control_a, control_b, end]: [Point; 4], t: f32) -> Point {
     let u = 1.0 - t;
     let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
     point(
@@ -279,7 +279,7 @@ fn cubic_point([start, control_a, control_b, end]: [Point; 4], t: f32) -> Point 
 }
 
 /// Distance from `p` to the segment from `a` to `b`.
-fn distance_to_segment(p: Point, a: Point, b: Point) -> f32 {
+pub(crate) fn distance_to_segment(p: Point, a: Point, b: Point) -> f32 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let length_squared = dx * dx + dy * dy;
     let t = if length_squared > 0.0 {

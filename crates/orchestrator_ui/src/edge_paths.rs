@@ -1,0 +1,376 @@
+//! Where the view puts nodes and edges with Archify's placement and routing (see
+//! [`crate::layout`]). An edge is drawn as xyflow's bezier from the output handle to the input
+//! handle (see [`crate::geometry`]); only when that curve runs through a third card does it take
+//! Archify's orthogonal route around the cards, if there is one. Drawing and the edge hit test
+//! both read [`edge_paths`], so a click lands on the line that is drawn.
+
+use crate::{
+    edit::Selection,
+    geometry::{
+        EDGE_HIT_SEGMENTS, EDGE_HIT_TOLERANCE, NODE_SIZE, Point, Rect, arrow_head, cubic_point,
+        distance_to_segment, edge_curve, node_rect, to_screen,
+    },
+    layout,
+};
+use orchestrator::{Diagram, Edge, Viewport};
+use std::rc::Rc;
+
+/// The line an edge is drawn along.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum EdgePath {
+    /// xyflow's cubic bezier: start, two control points, end.
+    Bezier([Point; 4]),
+    /// Archify's orthogonal route, from the output handle to the input handle.
+    Polyline(Vec<Point>),
+}
+
+impl EdgePath {
+    fn map(&self, f: impl Fn(Point) -> Point) -> EdgePath {
+        match self {
+            EdgePath::Bezier(curve) => EdgePath::Bezier(curve.map(f)),
+            EdgePath::Polyline(points) => {
+                EdgePath::Polyline(points.iter().copied().map(f).collect())
+            }
+        }
+    }
+
+    /// The path as straight pieces: the bezier cut into [`EDGE_HIT_SEGMENTS`], or the polyline.
+    fn pieces(&self) -> Vec<Point> {
+        match self {
+            EdgePath::Bezier(curve) => (0..=EDGE_HIT_SEGMENTS)
+                .map(|step| cubic_point(*curve, step as f32 / EDGE_HIT_SEGMENTS as f32))
+                .collect(),
+            EdgePath::Polyline(points) => points.clone(),
+        }
+    }
+
+    /// The end of the path and the direction it arrives in.
+    fn arrival(&self) -> Option<(Point, Point)> {
+        let (before, end) = match self {
+            EdgePath::Bezier([_, _, control_b, end]) => (*control_b, *end),
+            EdgePath::Polyline(points) => match points.as_slice() {
+                [.., before, end] => (*before, *end),
+                _ => return None,
+            },
+        };
+        Some((
+            end,
+            Point {
+                x: end.x - before.x,
+                y: end.y - before.y,
+            },
+        ))
+    }
+}
+
+/// Whether the segment from `a` to `b` runs through the inside of `rect` (touching its border
+/// does not count).
+fn segment_enters(a: Point, b: Point, rect: &Rect) -> bool {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (mut enter, mut leave) = (0_f32, 1_f32);
+    let sides = [
+        (-dx, a.x - rect.origin.x),
+        (dx, rect.origin.x + rect.size.width - a.x),
+        (-dy, a.y - rect.origin.y),
+        (dy, rect.origin.y + rect.size.height - a.y),
+    ];
+    for (direction, room) in sides {
+        if direction == 0. {
+            if room <= 0. {
+                return false;
+            }
+        } else if direction < 0. {
+            enter = enter.max(room / direction);
+        } else {
+            leave = leave.min(room / direction);
+        }
+    }
+    enter < leave
+}
+
+/// The path of every edge whose two nodes exist, in world units, in the order of the edges.
+pub(crate) fn edge_paths(diagram: &Diagram) -> Vec<(Edge, EdgePath)> {
+    let rects: Vec<(&str, Rect)> = diagram
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node_rect(node)))
+        .collect();
+    let rect_of = |id: &str| rects.iter().find(|(node, _)| *node == id).map(|(_, r)| *r);
+    diagram
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let (from, to) = (rect_of(&edge.from)?, rect_of(&edge.to)?);
+            let curve = edge_curve(&from, &to);
+            let others: Vec<Rect> = rects
+                .iter()
+                .filter(|(id, _)| *id != edge.from && *id != edge.to)
+                .map(|(_, rect)| *rect)
+                .collect();
+            let blocked = EdgePath::Bezier(curve)
+                .pieces()
+                .windows(2)
+                .any(|piece| others.iter().any(|r| segment_enters(piece[0], piece[1], r)));
+            let path = match blocked
+                .then(|| layout::route((&from, &to), &others))
+                .flatten()
+            {
+                Some(points) => EdgePath::Polyline(points),
+                None => EdgePath::Bezier(curve),
+            };
+            Some((edge.clone(), path))
+        })
+        .collect()
+}
+
+/// The topmost edge (the last one in the list) whose drawn path passes within
+/// [`EDGE_HIT_TOLERANCE`] screen pixels of `screen`.
+pub(crate) fn edge_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<Edge> {
+    edge_paths(diagram)
+        .into_iter()
+        .rev()
+        .find(|(_, path)| {
+            path.map(|world| to_screen(view, world))
+                .pieces()
+                .windows(2)
+                .any(|piece| distance_to_segment(screen, piece[0], piece[1]) <= EDGE_HIT_TOLERANCE)
+        })
+        .map(|(edge, _)| edge)
+}
+
+/// The paths of the last diagram drawn, worked out again only when a node moves or an edge
+/// changes: routing searches a grid, too much to repeat on every frame.
+#[derive(Default)]
+pub(crate) struct EdgePathCache {
+    nodes: Vec<(String, Point)>,
+    edges: Vec<Edge>,
+    paths: Rc<[(Edge, EdgePath)]>,
+}
+
+impl EdgePathCache {
+    pub(crate) fn paths(&mut self, diagram: &Diagram) -> Rc<[(Edge, EdgePath)]> {
+        let same_nodes = self.nodes.len() == diagram.nodes.len()
+            && self
+                .nodes
+                .iter()
+                .zip(&diagram.nodes)
+                .all(|((id, at), node)| *id == node.id && at.x == node.x && at.y == node.y);
+        if !same_nodes || self.edges != diagram.edges {
+            self.nodes = diagram
+                .nodes
+                .iter()
+                .map(|node| {
+                    (
+                        node.id.clone(),
+                        Point {
+                            x: node.x,
+                            y: node.y,
+                        },
+                    )
+                })
+                .collect();
+            self.edges = diagram.edges.clone();
+            self.paths = edge_paths(diagram).into();
+        }
+        self.paths.clone()
+    }
+}
+
+/// An edge in screen coordinates: its path and the triangle of its arrowhead.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EdgeShape {
+    pub path: EdgePath,
+    pub arrow: [Point; 3],
+    pub selected: bool,
+}
+
+/// The shapes of `paths`. Computed in world units and then mapped to the screen, so the
+/// arrowhead scales with the zoom like the rest of the diagram.
+pub(crate) fn edge_shapes(
+    paths: &[(Edge, EdgePath)],
+    view: &Viewport,
+    selection: Option<&Selection>,
+) -> Vec<EdgeShape> {
+    paths
+        .iter()
+        .filter_map(|(edge, path)| {
+            let (end, tangent) = path.arrival()?;
+            Some(EdgeShape {
+                path: path.map(|world| to_screen(view, world)),
+                arrow: arrow_head(end, tangent).map(|world| to_screen(view, world)),
+                selected: selection == Some(&Selection::Edge(edge.clone())),
+            })
+        })
+        .collect()
+}
+
+/// Archify's placement of every node, for "Auto layout": columns from left to right, loops
+/// included.
+pub(crate) fn auto_place(diagram: &mut Diagram) {
+    let nodes: Vec<(String, crate::geometry::Size)> = diagram
+        .nodes
+        .iter()
+        .map(|node| (node.id.clone(), NODE_SIZE))
+        .collect();
+    let edges: Vec<(String, String)> = diagram
+        .edges
+        .iter()
+        .map(|edge| (edge.from.clone(), edge.to.clone()))
+        .collect();
+    for (node, (_, at)) in diagram.nodes.iter_mut().zip(layout::place(&nodes, &edges)) {
+        node.x = at.x;
+        node.y = at.y;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orchestrator::Node;
+
+    fn node(id: &str, x: f32, y: f32) -> Node {
+        Node {
+            id: id.into(),
+            title: String::new(),
+            agent: None,
+            prompt: String::new(),
+            x,
+            y,
+        }
+    }
+
+    fn edge(from: &str, to: &str) -> Edge {
+        Edge {
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    fn diagram(nodes: Vec<Node>, edges: Vec<Edge>) -> Diagram {
+        Diagram {
+            id: "d".into(),
+            title: "d".into(),
+            nodes,
+            edges,
+            viewport: Viewport::default(),
+        }
+    }
+
+    /// `a` and `c` in a row with `b` between them, on the line from `a` to `c`.
+    fn blocked() -> Diagram {
+        diagram(
+            vec![node("a", 0., 0.), node("b", 400., 0.), node("c", 800., 0.)],
+            vec![edge("a", "c")],
+        )
+    }
+
+    #[test]
+    fn an_edge_clear_of_other_cards_keeps_its_bezier() {
+        let d = diagram(
+            vec![
+                node("a", 0., 0.),
+                node("b", 400., 300.),
+                node("c", 800., 0.),
+            ],
+            vec![edge("a", "c")],
+        );
+        let paths = edge_paths(&d);
+        let curve = edge_curve(&node_rect(&d.nodes[0]), &node_rect(&d.nodes[2]));
+        assert_eq!(paths, vec![(edge("a", "c"), EdgePath::Bezier(curve))]);
+    }
+
+    #[test]
+    fn an_edge_behind_a_third_card_is_routed_around_it() {
+        let d = blocked();
+        let paths = edge_paths(&d);
+        let [(_, EdgePath::Polyline(points))] = paths.as_slice() else {
+            panic!("not routed: {paths:?}");
+        };
+        let middle = node_rect(&d.nodes[1]);
+        assert!(points.len() > 2, "{points:?}");
+        assert!(
+            points
+                .windows(2)
+                .all(|piece| !segment_enters(piece[0], piece[1], &middle)),
+            "{points:?}"
+        );
+        assert_eq!(points.first(), Some(&Point { x: 240., y: 44. }));
+        assert_eq!(points.last(), Some(&Point { x: 800., y: 44. }));
+        // The arrow still arrives from the left, at the input handle.
+        let shapes = edge_shapes(&edge_paths(&d), &Viewport::default(), None);
+        assert_eq!(shapes[0].arrow[0], Point { x: 800., y: 44. });
+        assert!(shapes[0].arrow[1].x < 800.);
+    }
+
+    #[test]
+    fn a_click_on_a_routed_edge_hits_it_and_one_where_the_bezier_would_be_does_not() {
+        let d = blocked();
+        let view = Viewport {
+            x: 15.,
+            y: -20.,
+            zoom: 1.5,
+        };
+        let paths = edge_paths(&d);
+        let [(_, EdgePath::Polyline(points))] = paths.as_slice() else {
+            panic!("not routed: {paths:?}");
+        };
+        // The middle of the longest stretch of the route, which runs above or below `b`.
+        let (a, b) = points
+            .windows(2)
+            .map(|piece| (piece[0], piece[1]))
+            .max_by(|x, y| {
+                let length = |(a, b): &(Point, Point)| (b.x - a.x).abs() + (b.y - a.y).abs();
+                length(x).total_cmp(&length(y))
+            })
+            .expect("a segment");
+        let on_route = to_screen(
+            &view,
+            Point {
+                x: (a.x + b.x) / 2.,
+                y: (a.y + b.y) / 2.,
+            },
+        );
+        assert_eq!(edge_at(&d, &view, on_route), Some(edge("a", "c")));
+        // The straight bezier from `a` to `c` runs at y = 44 through `b`; it is not drawn.
+        let undrawn = to_screen(&view, Point { x: 520., y: 44. });
+        assert_eq!(edge_at(&d, &view, undrawn), None);
+        // A bezier that is drawn is still hit along its curve.
+        let clear = diagram(
+            vec![node("a", 0., 0.), node("c", 800., 0.)],
+            vec![edge("a", "c")],
+        );
+        assert_eq!(edge_at(&clear, &view, undrawn), Some(edge("a", "c")));
+    }
+
+    #[test]
+    fn the_cache_follows_a_moved_node() {
+        let mut d = blocked();
+        let mut cache = EdgePathCache::default();
+        assert!(matches!(cache.paths(&d)[0].1, EdgePath::Polyline(_)));
+        d.nodes[1].y = 400.;
+        assert!(matches!(cache.paths(&d)[0].1, EdgePath::Bezier(_)));
+    }
+
+    #[test]
+    fn auto_place_lays_out_a_loop_left_to_right_without_overlap() {
+        // Loaded from a file edited by hand: `connect` would refuse the closing edge.
+        let mut d = diagram(
+            vec![node("a", 9., 9.), node("b", 9., 9.), node("c", 9., 9.)],
+            vec![edge("a", "b"), edge("b", "c"), edge("c", "a")],
+        );
+        auto_place(&mut d);
+        let rects: Vec<Rect> = d.nodes.iter().map(node_rect).collect();
+        assert!(rects[0].origin.x < rects[1].origin.x && rects[1].origin.x < rects[2].origin.x);
+        for (index, a) in rects.iter().enumerate() {
+            for b in &rects[index + 1..] {
+                assert!(
+                    a.origin.x + a.size.width <= b.origin.x
+                        || b.origin.x + b.size.width <= a.origin.x
+                        || a.origin.y + a.size.height <= b.origin.y
+                        || b.origin.y + b.size.height <= a.origin.y,
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
+}
