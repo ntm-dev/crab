@@ -293,6 +293,10 @@ pub(crate) fn distance_to_segment(p: Point, a: Point, b: Point) -> f32 {
 /// The topmost edge (the last one in the list) whose curve passes within
 /// [`EDGE_HIT_TOLERANCE`] screen pixels of `screen`. An edge to a missing node is not drawn and
 /// cannot be hit.
+///
+/// This tests the bezier of [`edge_curve`] only. The diagram view draws an edge that a card
+/// blocks along a route instead, so it hit-tests with `edge_paths::edge_at`, which follows the
+/// drawn line; this function is not what the view uses.
 pub fn edge_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<Edge> {
     let rect_of = |id: &str| {
         diagram

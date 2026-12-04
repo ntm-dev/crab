@@ -1,6 +1,13 @@
 //! Archify's automatic placement and orthogonal edge routing (see `src/layout.rs` and the crate's
 //! `NOTICE`), checked against cases recorded from the JavaScript original and against the
 //! properties the diagram view relies on.
+//!
+//! `archify_layout_cases.jsonl` was recorded with `rust-anything record` running the Archify
+//! JavaScript at commit 3dccf81688933b5a019b2487c806ccf2c54e840b, through a small wrapper that
+//! calls `automaticComponentPositions` with `meta.viewBox = [1e6, 1e6]` and
+//! `shortestOrthogonalGridRoute` with the architecture router's values. Only the realistic
+//! inputs (graphs and cards like the view's) were kept. The wrapper and the recording tooling are
+//! not kept in the repository.
 
 use orchestrator_ui::{
     NODE_SIZE, Point, Rect, Size,
@@ -246,6 +253,90 @@ fn placing_one_node_and_zero_nodes_is_fine() {
     assert_eq!(one.len(), 1);
     assert_eq!(one[0].0, "only");
     assert!(one[0].1.x.is_finite() && one[0].1.y.is_finite());
+}
+
+#[test]
+fn placing_cards_of_any_size_does_not_panic_and_stays_finite() {
+    let odd = [
+        size(f32::NAN, 88.),
+        size(240., f32::NAN),
+        size(f32::NAN, f32::NAN),
+        size(f32::INFINITY, 88.),
+        size(240., f32::NEG_INFINITY),
+        size(0., 0.),
+        size(-50., -20.),
+        size(f32::MAX, f32::MAX),
+        // 1e308 does not fit an f32: it is infinite here, like any size from a corrupt file.
+        size(1e308_f64 as f32, 1e308_f64 as f32),
+    ];
+    // A fan-out and a fan-in with a loop, so several cards share a column and get sorted.
+    let ids: Vec<String> = (0..24).map(|index| format!("n{index}")).collect();
+    let mut links: Vec<(String, String)> = (1..23)
+        .map(|index| (ids[0].clone(), ids[index].clone()))
+        .chain((1..23).map(|index| (ids[index].clone(), ids[23].clone())))
+        .collect();
+    links.push((ids[23].clone(), ids[0].clone()));
+    for odd_size in odd {
+        for every in [1, 2, 3] {
+            let nodes: Vec<(String, Size)> = ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    let size = if index % every == 0 {
+                        odd_size
+                    } else {
+                        NODE_SIZE
+                    };
+                    (id.clone(), size)
+                })
+                .collect();
+            let placed = place(&nodes, &links);
+            assert_eq!(placed.len(), nodes.len());
+            for (_, at) in &placed {
+                assert!(
+                    at.x.is_finite() && at.y.is_finite(),
+                    "{odd_size:?}: {placed:?}"
+                );
+            }
+            assert_eq!(
+                place(&nodes, &links),
+                placed,
+                "deterministic for {odd_size:?}"
+            );
+        }
+    }
+
+    // A repeated id takes the last copy's size and place, and every copy reports it.
+    let repeated = vec![
+        ("a".to_string(), size(f32::NAN, 10.)),
+        ("b".to_string(), NODE_SIZE),
+        ("a".to_string(), NODE_SIZE),
+    ];
+    let placed = place(&repeated, &edges(&[("a", "b"), ("b", "a")]));
+    assert_eq!(placed.len(), 3);
+    assert_eq!(placed[0].1, placed[2].1);
+    assert!(
+        placed
+            .iter()
+            .all(|(_, at)| at.x.is_finite() && at.y.is_finite())
+    );
+    assert_eq!(place(&repeated, &edges(&[("a", "b"), ("b", "a")])), placed);
+}
+
+#[test]
+fn routing_around_cards_of_any_size_does_not_panic() {
+    let from = rect(0., 0., NODE_SIZE);
+    let to = rect(664., 0., NODE_SIZE);
+    for odd in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, 0.] {
+        let obstacles = [
+            rect(332., -10., size(odd, 120.)),
+            rect(odd, 0., NODE_SIZE),
+            rect(400., 300., size(240., odd)),
+        ];
+        let _ = route((&from, &to), &obstacles);
+        let _ = route((&rect(odd, 0., NODE_SIZE), &to), &obstacles);
+        let _ = route((&from, &rect(0., odd, NODE_SIZE)), &[]);
+    }
 }
 
 #[test]

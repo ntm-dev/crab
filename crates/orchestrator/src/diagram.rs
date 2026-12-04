@@ -291,6 +291,10 @@ impl Diagram {
 
     /// Puts every box in a column by how many boxes it waits for in a row. Boxes keep their order
     /// inside a column. Works while prompts are still empty: only the arrows matter.
+    ///
+    /// The diagram view's "Auto layout" does not call this: it uses Archify's placement,
+    /// `orchestrator_ui::layout::place`, which this crate cannot depend on. This is the
+    /// UI-free fallback, so the two can lay the same diagram out differently.
     pub fn auto_layout(&mut self) {
         // A file edited by hand can hold a loop or a dangling arrow, and `layers` would recurse
         // forever on a loop. Leave such a diagram as it is.

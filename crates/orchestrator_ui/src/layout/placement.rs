@@ -22,6 +22,27 @@ const VERTICAL_GAP: f64 = 96.;
 const ISLAND_GAP: f64 = 72.;
 /// Islands start a new row past this width, unless the largest island alone is wider.
 const ROW_LIMIT: f64 = 1000.;
+/// The largest width or height a card is laid out with. Bigger sizes, which only a corrupt file
+/// holds, are cut to it so sums of sizes and gaps stay finite.
+const MAX_CARD_EXTENT: f64 = 1_000_000.;
+
+/// A card's width or height as it is laid out: a size that is not a finite number, or is
+/// negative, counts as 0, and one past [`MAX_CARD_EXTENT`] as that. Archify would place such cards
+/// at NaN; this keeps every position finite and every comparison a total order. Real sizes pass
+/// through unchanged.
+fn extent(size: f64) -> f64 {
+    if size.is_nan() {
+        0.
+    } else {
+        size.clamp(0., MAX_CARD_EXTENT)
+    }
+}
+
+/// The order of two preferred positions as JavaScript's `a - b` gives it for finite numbers
+/// (`-0` and `0` tie), and a total order whatever the values.
+fn by_position(a: f64, b: f64) -> std::cmp::Ordering {
+    (a + 0.).total_cmp(&(b + 0.))
+}
 
 struct Card {
     /// The card's position in the input, which breaks ties.
@@ -56,15 +77,15 @@ struct IslandLayout {
 /// Where each card goes, as `[x, y]` in the order of `cards`. `cards` holds an id and a
 /// `[width, height]`; `links` holds pairs of ids. A link to an unknown id or from a card to itself
 /// is ignored. An id that repeats takes the size and position of its last copy, as a JavaScript
-/// `Map` keyed by id would.
+/// `Map` keyed by id would. Sizes go through [`extent`], so any input gives finite positions.
 pub fn component_positions(cards: &[(&str, [f64; 2])], links: &[(&str, &str)]) -> Vec<[f64; 2]> {
     let mut slots: Vec<Card> = Vec::new();
     let mut slot_of: HashMap<&str, usize> = HashMap::new();
     for (index, (id, [width, height])) in cards.iter().enumerate() {
         let card = Card {
             index,
-            width: *width,
-            height: *height,
+            width: extent(*width),
+            height: extent(*height),
             x: 0.,
             y: 0.,
         };
@@ -312,10 +333,7 @@ fn lay_out_island(
             preferred[item] = if spine[item] { 0. } else { desired_y };
         }
         column.sort_by(|&a, &b| {
-            preferred[a]
-                .partial_cmp(&preferred[b])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(cards[a].index.cmp(&cards[b].index))
+            by_position(preferred[a], preferred[b]).then(cards[a].index.cmp(&cards[b].index))
         });
 
         let anchor_index = column.iter().position(|&item| spine[item]).unwrap_or(0);

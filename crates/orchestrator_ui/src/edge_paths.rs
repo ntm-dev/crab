@@ -102,9 +102,15 @@ pub(crate) fn edge_paths(diagram: &Diagram) -> Vec<(Edge, EdgePath)> {
         .filter_map(|edge| {
             let (from, to) = (rect_of(&edge.from)?, rect_of(&edge.to)?);
             let curve = edge_curve(&from, &to);
+            let is_other = |id: &str| id != edge.from && id != edge.to;
+            // `route` gives up past its limit, so the bezier is all there can be.
+            let other_count = rects.iter().filter(|(id, _)| is_other(id)).count();
+            if other_count > layout::ROUTE_MAXIMUM_OTHER_CARDS {
+                return Some((edge.clone(), EdgePath::Bezier(curve)));
+            }
             let others: Vec<Rect> = rects
                 .iter()
-                .filter(|(id, _)| *id != edge.from && *id != edge.to)
+                .filter(|(id, _)| is_other(id))
                 .map(|(_, rect)| *rect)
                 .collect();
             let blocked = EdgePath::Bezier(curve)
@@ -340,6 +346,36 @@ mod tests {
             vec![edge("a", "c")],
         );
         assert_eq!(edge_at(&clear, &view, undrawn), Some(edge("a", "c")));
+    }
+
+    #[test]
+    fn past_the_route_limit_a_blocked_edge_stays_a_bezier_as_route_would_leave_it() {
+        // `b` blocks `a` to `c`; the rest sit far below, out of the way.
+        let with_others = |count: usize| {
+            let mut d = blocked();
+            for index in 1..count {
+                d.nodes
+                    .push(node(&format!("far{index}"), index as f32 * 300., 2000.));
+            }
+            d
+        };
+        let at_limit = with_others(layout::ROUTE_MAXIMUM_OTHER_CARDS);
+        assert!(matches!(edge_paths(&at_limit)[0].1, EdgePath::Polyline(_)));
+
+        let past = with_others(layout::ROUTE_MAXIMUM_OTHER_CARDS + 1);
+        let curve = edge_curve(&node_rect(&past.nodes[0]), &node_rect(&past.nodes[2]));
+        assert_eq!(edge_paths(&past)[0].1, EdgePath::Bezier(curve));
+        // The same answer the search itself gives with that many cards.
+        let others: Vec<Rect> = past
+            .nodes
+            .iter()
+            .skip(1)
+            .filter(|n| n.id != "c")
+            .map(node_rect)
+            .collect();
+        assert_eq!(others.len(), layout::ROUTE_MAXIMUM_OTHER_CARDS + 1);
+        let ends = (node_rect(&past.nodes[0]), node_rect(&past.nodes[2]));
+        assert_eq!(layout::route((&ends.0, &ends.1), &others), None);
     }
 
     #[test]

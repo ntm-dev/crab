@@ -25,6 +25,9 @@ pub use routing::{GridRequest, GridRoute, Side, grid_route};
 /// The obstacle grid search as Archify's architecture router runs it.
 const ROUTE_CLEARANCE: f64 = 2.;
 const ROUTE_MAXIMUM_OBSTACLES: f64 = 80.;
+/// The most cards besides its two ends that [`route`] searches around (the two ends count as
+/// obstacles too). With more, it returns `None`.
+pub const ROUTE_MAXIMUM_OTHER_CARDS: usize = 78;
 const ROUTE_ENDPOINT_STUB: f64 = 24.;
 const ROUTE_MAXIMUM_GRID_NODES: f64 = 4096.;
 const ROUTE_MINIMUM_SEGMENT: f64 = 16.;
@@ -33,7 +36,9 @@ const ROUTE_BEND_PENALTY: f64 = 48.;
 /// Where each card goes, in the order of `nodes`, with no two cards overlapping. An edge runs
 /// from the left column to the right one, except where it closes a loop. Edges between cards
 /// that are not in `nodes`, and an edge from a card to itself, are ignored. Ids should be
-/// unique; when one repeats, every copy gets the place of the last.
+/// unique; when one repeats, every copy gets the place of the last. A width or height that is not
+/// a finite number or is negative is laid out as 0, and one past a million as a million, so every
+/// position is finite.
 pub fn place(nodes: &[(String, Size)], edges: &[(String, String)]) -> Vec<(String, Point)> {
     let cards: Vec<(&str, [f64; 2])> = nodes
         .iter()
