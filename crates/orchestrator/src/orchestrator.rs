@@ -380,7 +380,7 @@ impl Run {
             .iter()
             .all(|dependency| self.status(dependency) == Some(Status::Done));
         self.states.insert(
-            task.id.clone(),
+            task.id,
             TaskState {
                 status: if ready { Status::Ready } else { Status::Blocked },
                 attempts: 0,
@@ -451,7 +451,7 @@ impl Run {
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
             .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
             .collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|b| std::cmp::Reverse(b.0));
         files
             .into_iter()
             .filter_map(|(_, path)| Some((path.clone(), Run::load(&path).ok()?)))
@@ -891,7 +891,7 @@ depends_on = ["api", "ui"]
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("source"), "{text}");
 
-        let mut tagged = old.clone();
+        let mut tagged = old;
         tagged.source = Some(crate::diagram::run_source("abc123"));
         tagged.save(&path).unwrap();
         assert_eq!(

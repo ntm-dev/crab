@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+// A test blocks on the binary on purpose; there is no async executor here to hand a smol command to.
+#[allow(clippy::disallowed_methods)]
 fn command(arguments: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_crab-workflow"))
         .args(arguments)
