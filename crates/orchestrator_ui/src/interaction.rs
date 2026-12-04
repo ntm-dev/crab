@@ -137,6 +137,8 @@ impl DiagramView {
         if event.pressed_button != Some(MouseButton::Left) {
             self.pan = None;
             self.end_gesture(None, cx);
+            let position = self.local(event.position);
+            self.hover_at(position, cx);
             return;
         }
         let position = self.local(event.position);

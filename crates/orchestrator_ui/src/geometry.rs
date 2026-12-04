@@ -263,6 +263,45 @@ pub fn input_handle_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Opt
         .map(|node| node.id.clone())
 }
 
+/// How far inside a node's left or right edge the pointer brings that edge's handle into view,
+/// in screen pixels. The handle sticks out by [`HANDLE_RADIUS`] on the outside, which counts too.
+pub const HANDLE_ZONE: f32 = 20.0;
+
+/// The node and side (`Left` or `Right`) whose edge the pointer is at, so that edge shows its
+/// handle: within [`HANDLE_ZONE`] inside the edge or [`HANDLE_RADIUS`] outside it, along the
+/// node's height. The topmost node wins.
+pub fn handle_zone_at(
+    diagram: &Diagram,
+    view: &Viewport,
+    screen: Point,
+) -> Option<(String, Position)> {
+    diagram.nodes.iter().rev().find_map(|node| {
+        let rect = node_rect(node);
+        let top_left = to_screen(view, rect.origin);
+        let bottom_right = to_screen(
+            view,
+            point(
+                rect.origin.x + rect.size.width,
+                rect.origin.y + rect.size.height,
+            ),
+        );
+        if screen.y < top_left.y || screen.y > bottom_right.y {
+            return None;
+        }
+        let side = if screen.x >= top_left.x - HANDLE_RADIUS && screen.x <= top_left.x + HANDLE_ZONE
+        {
+            Position::Left
+        } else if screen.x <= bottom_right.x + HANDLE_RADIUS
+            && screen.x >= bottom_right.x - HANDLE_ZONE
+        {
+            Position::Right
+        } else {
+            return None;
+        };
+        Some((node.id.clone(), side))
+    })
+}
+
 /// How far from an edge's curve, in screen pixels, a click still lands on the edge.
 pub const EDGE_HIT_TOLERANCE: f32 = 6.0;
 /// Straight pieces an edge's curve is cut into for the edge hit test (`edge_paths::edge_at`).
@@ -514,6 +553,28 @@ mod tests {
         let body = pt(20.0 + 100.0, 30.0 + 20.0);
         assert_eq!(node_at(&d, &v, body).as_deref(), Some("a"));
         assert_eq!(output_handle_at(&d, &v, body), None);
+    }
+
+    #[test]
+    fn the_pointer_at_an_edge_of_a_node_picks_that_side_and_only_that_side() {
+        let d = diagram(vec![node("a", 0.0, 0.0)]);
+        let v = Viewport::default();
+        let middle = NODE_SIZE.height / 2.0;
+        let zone = |x: f32, y: f32| handle_zone_at(&d, &v, pt(x, y));
+        assert_eq!(zone(5.0, middle), Some(("a".into(), Position::Left)));
+        assert_eq!(zone(-HANDLE_RADIUS, middle), Some(("a".into(), Position::Left)));
+        assert_eq!(
+            zone(NODE_SIZE.width - 5.0, middle),
+            Some(("a".into(), Position::Right))
+        );
+        assert_eq!(
+            zone(NODE_SIZE.width + HANDLE_RADIUS, 1.0),
+            Some(("a".into(), Position::Right))
+        );
+        // The middle of the body, far from both edges, and outside the node, show nothing.
+        assert_eq!(zone(NODE_SIZE.width / 2.0, middle), None);
+        assert_eq!(zone(-HANDLE_RADIUS - 1.0, middle), None);
+        assert_eq!(zone(5.0, NODE_SIZE.height + 1.0), None);
     }
 
     #[test]

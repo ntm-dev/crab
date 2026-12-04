@@ -7,8 +7,8 @@
 use crate::{
     edge_paths::edge_at,
     geometry::{
-        NODE_SIZE, Point, Size, connection_curve, input_handle_at, node_at, node_rect,
-        output_handle_at, to_screen, to_world,
+        NODE_SIZE, Point, Position, Size, connection_curve, handle_zone_at, input_handle_at,
+        node_at, node_rect, output_handle_at, to_screen, to_world,
     },
     inspector::Inspector,
     interaction::CLICK_SLOP,
@@ -99,6 +99,9 @@ struct Removed {
 pub(crate) struct Editing {
     pub(crate) selection: Option<Selection>,
     pub(crate) gesture: Option<Gesture>,
+    /// The node and side (`Left` or `Right`) whose edge the pointer is at: only that edge shows
+    /// its connection handle.
+    pub(crate) hover: Option<(String, Position)>,
     /// Why the last connection was refused, shown under the toolbar.
     message: Option<SharedString>,
     message_timeout: Option<Task<()>>,
@@ -385,6 +388,16 @@ impl DiagramView {
         }
         self.editing.gesture = None;
         false
+    }
+
+    /// Remembers which edge the pointer is at (`position` in view coordinates), redrawing only
+    /// when it changed.
+    pub(crate) fn hover_at(&mut self, position: Point, cx: &mut Context<Self>) {
+        let hover = handle_zone_at(&self.diagram, &self.diagram.viewport, position);
+        if hover != self.editing.hover {
+            self.editing.hover = hover;
+            cx.notify();
+        }
     }
 
     /// Follows the pointer during a gesture. Returns false when there is none.
@@ -799,6 +812,48 @@ mod tests {
         assert_eq!(shown.viewport, unconnected().viewport, "no pan");
         wait_for_save(cx);
         assert_eq!(disk.load(&id).unwrap().edges, shown.edges);
+    }
+
+    #[gpui::test]
+    async fn a_handle_shows_only_at_the_edge_the_pointer_is_at(cx: &mut TestAppContext) {
+        let diagram = unconnected();
+        let out = handle(&diagram, "plan", true);
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+        let none = Modifiers::none();
+        fn shown(cx: &mut VisualTestContext, name: &'static str) -> bool {
+            cx.debug_bounds(name).is_some()
+        }
+
+        cx.run_until_parked();
+        assert!(!shown(cx, "diagram-handle-plan-out"));
+        assert!(!shown(cx, "diagram-handle-plan-in"));
+
+        // The right edge shows the output handle, and only that one, centered on the edge.
+        cx.simulate_mouse_move(at(out.0 - 6., out.1), None, none);
+        cx.run_until_parked();
+        assert!(shown(cx, "diagram-handle-plan-out"));
+        assert!(!shown(cx, "diagram-handle-plan-in"));
+        assert!(!shown(cx, "diagram-handle-build-in"));
+        let bounds = cx.debug_bounds("diagram-handle-plan-out").unwrap();
+        let origin = view.read_with(cx, |view, _| view.bounds.get().origin);
+        assert_eq!(
+            bounds.center() - origin,
+            gpui::point(px(out.0), px(out.1))
+        );
+
+        // The middle of the body shows none.
+        cx.simulate_mouse_move(at(out.0 - 120., out.1), None, none);
+        cx.run_until_parked();
+        assert!(!shown(cx, "diagram-handle-plan-out"));
+
+        // While a connection is dragged, every node that can receive it shows its input.
+        cx.simulate_mouse_down(at(out.0, out.1), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(BACKGROUND.0, BACKGROUND.1), MouseButton::Left, none);
+        cx.run_until_parked();
+        assert!(shown(cx, "diagram-handle-plan-out"));
+        assert!(shown(cx, "diagram-handle-build-in"));
+        assert!(!shown(cx, "diagram-handle-plan-in"));
+        cx.simulate_mouse_up(at(BACKGROUND.0, BACKGROUND.1), MouseButton::Left, none);
     }
 
     #[gpui::test]

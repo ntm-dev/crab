@@ -10,9 +10,9 @@
 use crate::{
     MAX_ZOOM, MIN_ZOOM,
     edge_paths::{self, EdgePath, EdgePathCache, EdgeShape, auto_place, edge_shapes},
-    edit::{Editing, Selection},
+    edit::{Editing, Gesture, Selection},
     events::{self, ChangeKind, DiagramEvents},
-    geometry::{self, Rect, Size, fit, node_rect, to_screen},
+    geometry::{self, HANDLE_RADIUS, Position, Rect, Size, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
     run::{NodeRun, Running, card_border, render_run_badges},
     style::{
@@ -29,7 +29,7 @@ use gpui::{
 use i18n::t;
 use orchestrator::{Diagram, DiagramStore, Edge, Node, Viewport};
 use std::{cell::Cell, rc::Rc, sync::Arc};
-use ui::prelude::*;
+use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     Toast, Workspace,
@@ -691,31 +691,55 @@ fn paint_edges(
     }
 }
 
-/// A round connection handle centered on the left (input) or right (output) edge of a card.
+/// A round connection handle centered on the left (input) or right (output) edge of a card,
+/// drawn over the diagram (not inside the card) at the point the hit tests use. `active` is the
+/// handle the pointer is on or that a connection being dragged would land on. The hover tooltip
+/// says what it is for.
 fn render_handle(
     card: &NodeCard,
     zoom: f32,
-    card_border_width: f32,
     palette: &Palette,
-    left: bool,
-) -> Div {
-    let diameter = HANDLE_DIAMETER * zoom;
-    // Insets are measured from inside the card's border.
-    let inset = -(diameter / 2. + card_border_width);
-    let top = card.bounds.size.height / 2. - diameter / 2. - card_border_width;
-    let handle = div()
-        .absolute()
-        .top(px(top))
-        .size(px(diameter))
-        .rounded_full()
-        .bg(palette.handle_fill)
-        .border(px(HANDLE_BORDER_WIDTH * zoom))
-        .border_color(palette.handle_border);
-    if left {
-        handle.left(px(inset))
+    output: bool,
+    active: bool,
+) -> impl IntoElement {
+    let hit = HANDLE_RADIUS * 2.;
+    let diameter = HANDLE_DIAMETER * zoom * if active { 1.4 } else { 1. };
+    let center_x = card.bounds.origin.x + if output { card.bounds.size.width } else { 0. };
+    let center_y = card.bounds.origin.y + card.bounds.size.height / 2.;
+    let (fill, border) = if active {
+        (palette.flow_dot, palette.flow_dot)
     } else {
-        handle.right(px(inset))
-    }
+        (palette.handle_fill, palette.handle_border)
+    };
+    let tooltip: SharedString = if output {
+        t!("Drag to another task to make it run after this one")
+    } else {
+        t!("Drop here to make this task run after the one you dragged from")
+    };
+    let id = format!(
+        "diagram-handle-{}-{}",
+        card.id,
+        if output { "out" } else { "in" }
+    );
+    div()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(move || id.clone())
+        .absolute()
+        .left(px(center_x - hit / 2.))
+        .top(px(center_y - hit / 2.))
+        .size(px(hit))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(Tooltip::text(tooltip))
+        .child(
+            div()
+                .size(px(diameter))
+                .rounded_full()
+                .bg(fill)
+                .border(px(HANDLE_BORDER_WIDTH * zoom))
+                .border_color(border),
+        )
 }
 
 fn render_card(
@@ -753,8 +777,6 @@ fn render_card(
                 .child(card.title.clone()),
         )
         .children(run.map(|run| render_run_badges(&card.id, run, zoom, cx)))
-        .child(render_handle(card, zoom, border_width, palette, true))
-        .child(render_handle(card, zoom, border_width, palette, false))
 }
 
 /// Zoom in, zoom out and fit, as in xyflow's `Controls`. The panel occludes the diagram, so a
@@ -914,6 +936,42 @@ impl Render for DiagramView {
                 render_card(card, view.zoom, selected, run.as_ref(), &palette, cx)
             })
             .collect();
+        // Handles show only where they can be used: at the edge the pointer is at, or, while a
+        // connection is dragged, on the node it comes from and on every node it could land on.
+        let connecting_from = match &self.editing.gesture {
+            Some(Gesture::Connect { from, .. }) => Some(from.as_str()),
+            _ => None,
+        };
+        let hover = match &self.editing.gesture {
+            Some(Gesture::MoveNode(_)) => None,
+            _ => self.editing.hover.clone(),
+        };
+        let all_cards = self.node_cards();
+        let handles: Vec<_> = all_cards
+            .iter()
+            .filter_map(|card| {
+                let hovered = |side| hover == Some((card.id.clone(), side));
+                match connecting_from {
+                    Some(from) if card.id == from => {
+                        Some(render_handle(card, view.zoom, &palette, true, true))
+                    }
+                    Some(_) => Some(render_handle(
+                        card,
+                        view.zoom,
+                        &palette,
+                        false,
+                        hovered(Position::Left),
+                    )),
+                    None if hovered(Position::Left) => {
+                        Some(render_handle(card, view.zoom, &palette, false, false))
+                    }
+                    None if hovered(Position::Right) => {
+                        Some(render_handle(card, view.zoom, &palette, true, false))
+                    }
+                    None => None,
+                }
+            })
+            .collect();
 
         root.on_mouse_down(MouseButton::Left, cx.listener(Self::press))
             .on_scroll_wheel(cx.listener(Self::scroll))
@@ -926,6 +984,7 @@ impl Render for DiagramView {
                     .child(background),
             )
             .children(cards)
+            .children(handles)
             .child(render_controls(&palette, cx))
             .child(self.render_side(&palette, cx))
     }
