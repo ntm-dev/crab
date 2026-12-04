@@ -1,0 +1,87 @@
+//! The look of a diagram, after xyflow's default theme (`@xyflow/system` `styles/style.css`,
+//! `styles/xy-theme.css` and the `Background` and `Controls` components). Every size is here;
+//! every color comes from the active theme.
+//!
+//! Sizes inside the diagram (cards, handles, edges, dots) are world units: they are multiplied
+//! by the viewport zoom, as xyflow scales its whole node layer. Sizes of the controls are
+//! screen pixels.
+
+use gpui::{App, Hsla};
+use ui::ActiveTheme as _;
+
+/// Corner radius of a node card (`--xy-node-border-radius-default` in xy-theme.css).
+pub const NODE_CORNER_RADIUS: f32 = 8.0;
+/// Border of a node card (`--xy-node-border-default`).
+pub const NODE_BORDER_WIDTH: f32 = 1.0;
+/// Border of a selected node card. xyflow adds a 0.5 px ring to the 1 px border.
+pub const NODE_SELECTED_BORDER_WIDTH: f32 = 2.0;
+/// Inner space of a node card (`.xy-flow__node { padding: 10px }`).
+pub const NODE_PADDING: f32 = 10.0;
+/// Text size of a node title (`.xy-flow__node { font-size: 12px }`).
+pub const NODE_FONT_SIZE: f32 = 12.0;
+
+/// Diameter of a connection handle including its border (`.xy-flow__handle`: 6 px plus a
+/// 1 px border on each side). The area that reacts to the pointer is
+/// [`crate::HANDLE_RADIUS`] screen pixels around the handle center.
+pub const HANDLE_DIAMETER: f32 = 8.0;
+/// Border of a connection handle.
+pub const HANDLE_BORDER_WIDTH: f32 = 1.0;
+
+/// Stroke of an edge (`--xy-edge-stroke-width-default`).
+pub const EDGE_STROKE_WIDTH: f32 = 1.0;
+
+/// Distance between two background dots (`<Background gap={20} />`).
+pub const DOT_GAP: f32 = 20.0;
+/// Diameter of a background dot (`<Background size={1} />` for dots).
+pub const DOT_DIAMETER: f32 = 1.0;
+/// Below this distance between dots, in screen pixels, the grid is not drawn: the dots would
+/// blur into a gray area and cost tens of thousands of quads per frame.
+pub const MIN_DOT_SPACING: f32 = 8.0;
+
+/// Distance of the controls from the corner of the view (`.xy-flow__panel { margin: 15px }`).
+pub const CONTROLS_MARGIN: f32 = 15.0;
+/// Side of a control button (`.xy-flow__controls-button`).
+pub const CONTROL_BUTTON_SIZE: f32 = 26.0;
+/// Border between two control buttons.
+pub const CONTROL_SEPARATOR_WIDTH: f32 = 1.0;
+
+/// The colors of a diagram, taken from the active theme.
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub background: Hsla,
+    pub dot: Hsla,
+    pub edge: Hsla,
+    pub node_background: Hsla,
+    pub node_text: Hsla,
+    pub handle_fill: Hsla,
+    pub handle_border: Hsla,
+    pub controls_background: Hsla,
+    pub controls_separator: Hsla,
+}
+
+impl Palette {
+    pub fn from_theme(cx: &App) -> Self {
+        let colors = cx.theme().colors();
+        Self {
+            background: colors.editor_background,
+            dot: colors.border,
+            edge: colors.text_muted,
+            node_background: colors.elevated_surface_background,
+            node_text: colors.text,
+            handle_fill: colors.editor_background,
+            handle_border: colors.text_muted,
+            controls_background: colors.elevated_surface_background,
+            controls_separator: colors.border_variant,
+        }
+    }
+}
+
+/// Border color and width of a node card: an accent, thicker border when it is selected.
+pub fn node_border(selected: bool, cx: &App) -> (Hsla, f32) {
+    let colors = cx.theme().colors();
+    if selected {
+        (colors.border_focused, NODE_SELECTED_BORDER_WIDTH)
+    } else {
+        (colors.border, NODE_BORDER_WIDTH)
+    }
+}

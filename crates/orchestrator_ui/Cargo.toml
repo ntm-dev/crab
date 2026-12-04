@@ -13,7 +13,15 @@ path = "src/orchestrator_ui.rs"
 doctest = false
 
 [dependencies]
+gpui.workspace = true
+i18n.workspace = true
 orchestrator.workspace = true
+ui.workspace = true
+workspace.workspace = true
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
+settings = { workspace = true, features = ["test-support"] }
+theme.workspace = true
+theme_settings.workspace = true

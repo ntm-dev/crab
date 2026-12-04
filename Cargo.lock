@@ -8314,8 +8314,15 @@ dependencies = [
 name = "orchestrator_ui"
 version = "0.1.0"
 dependencies = [
+ "gpui",
+ "i18n",
  "orchestrator",
  "serde_json",
+ "settings",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
 ]
 
 [[package]]

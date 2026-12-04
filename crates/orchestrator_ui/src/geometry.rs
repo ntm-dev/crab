@@ -52,8 +52,8 @@ pub struct BezierPath {
     pub label: Point,
 }
 
-const MIN_ZOOM: f32 = 0.2;
-const MAX_ZOOM: f32 = 3.0;
+pub const MIN_ZOOM: f32 = 0.2;
+pub const MAX_ZOOM: f32 = 3.0;
 const FIT_MAX_ZOOM: f32 = 1.0;
 const FIT_PADDING: f32 = 48.0;
 const EDGE_CURVATURE: f32 = 0.25;
