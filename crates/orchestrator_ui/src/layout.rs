@@ -18,7 +18,7 @@
 mod placement;
 mod routing;
 
-use crate::geometry::{Point, Rect, Size};
+use crate::geometry::{Point, Position, Rect, Size};
 
 pub use routing::{GridRequest, GridRoute, Side, grid_route};
 
@@ -67,6 +67,25 @@ pub fn place(nodes: &[(String, Size)], edges: &[(String, String)]) -> Vec<(Strin
 /// middle of `edge.1` (its input handle) that keeps clear of both cards and every obstacle.
 /// `None` when there is no such path, or more than 78 obstacles to search around.
 pub fn route(edge: (&Rect, &Rect), obstacles: &[Rect]) -> Option<Vec<Point>> {
+    route_sided(edge, (Position::Right, Position::Left), obstacles)
+}
+
+fn routing_side(position: Position) -> Side {
+    match position {
+        Position::Left => Side::Left,
+        Position::Right => Side::Right,
+        Position::Top => Side::Top,
+        Position::Bottom => Side::Bottom,
+    }
+}
+
+/// [`route`] between the handles on the sides `sides.0` of `edge.0` and `sides.1` of `edge.1`:
+/// the polyline starts and ends at those handle points.
+pub fn route_sided(
+    edge: (&Rect, &Rect),
+    sides: (Position, Position),
+    obstacles: &[Rect],
+) -> Option<Vec<Point>> {
     let (from, to) = edge;
     let bounds = |rect: &Rect| {
         [
@@ -77,10 +96,18 @@ pub fn route(edge: (&Rect, &Rect), obstacles: &[Rect]) -> Option<Vec<Point>> {
         ]
         .map(f64::from)
     };
-    let [from_x, from_y, from_width, from_height] = bounds(from);
-    let [to_x, to_y, _, to_height] = bounds(to);
-    let start = [from_x + from_width, from_y + from_height / 2.];
-    let end = [to_x, to_y + to_height / 2.];
+    // The middle of a side, worked out in `f64` as Archify does.
+    let handle = |rect: &Rect, side: Position| {
+        let [x, y, width, height] = bounds(rect);
+        match side {
+            Position::Left => [x, y + height / 2.],
+            Position::Right => [x + width, y + height / 2.],
+            Position::Top => [x + width / 2., y],
+            Position::Bottom => [x + width / 2., y + height],
+        }
+    };
+    let start = handle(from, sides.0);
+    let end = handle(to, sides.1);
     let request = GridRequest {
         start,
         end,
@@ -89,8 +116,8 @@ pub fn route(edge: (&Rect, &Rect), obstacles: &[Rect]) -> Option<Vec<Point>> {
             .into_iter()
             .chain(obstacles.iter().map(bounds))
             .collect(),
-        from_side: Side::Right,
-        to_side: Side::Left,
+        from_side: routing_side(sides.0),
+        to_side: routing_side(sides.1),
         clearance: ROUTE_CLEARANCE,
         maximum_obstacle_count: ROUTE_MAXIMUM_OBSTACLES,
         endpoint_stub: ROUTE_ENDPOINT_STUB,

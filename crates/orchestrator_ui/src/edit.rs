@@ -1,6 +1,7 @@
 //! Changing a diagram from its view: adding a node at the middle of the view, dragging a node,
 //! resizing it by the grip in its bottom right corner (drawn live, written once on release),
-//! dragging from an output handle to an input handle to connect two nodes, selecting a node or
+//! dragging from a handle on any side of a node to a handle (or the body) of another to connect
+//! them, the sides being kept in the edge, selecting a node or
 //! an edge, deleting the selection with `Delete` or `Backspace`, and undoing the last deleted
 //! node with `Cmd-Z` (`Ctrl-Z` off macOS). Every change to the diagram goes through
 //! [`DiagramView::edit`], the one place that redraws and saves it.
@@ -9,8 +10,8 @@ use crate::{
     appearance::OpenPicker,
     edge_paths::edge_at,
     geometry::{
-        NODE_SIZE, Point, Position, Size, clamp_node_size, connection_curve, handle_zone_at,
-        input_handle_at, node_at, node_rect, node_size, output_handle_at, resize_grip_at,
+        NODE_SIZE, Point, Position, Size, clamp_node_size, drop_target_at, handle_at,
+        handle_zone_at, node_at, node_rect, node_size, resize_grip_at, sided_connection_curve,
         to_screen, to_world,
     },
     inspector::Inspector,
@@ -40,9 +41,13 @@ pub enum Selection {
 pub(crate) enum Gesture {
     /// A press on a node's body: the node follows the pointer.
     MoveNode(NodeMove),
-    /// A press on a node's output handle: a line follows the pointer (`cursor`, in view
-    /// coordinates) until it is dropped on an input handle.
-    Connect { from: String, cursor: Point },
+    /// A press on a handle, on side `side` of node `from`: a line follows the pointer
+    /// (`cursor`, in view coordinates) until it is dropped on a handle or on a node.
+    Connect {
+        from: String,
+        side: Position,
+        cursor: Point,
+    },
     /// A press on a node's resize grip: the node's size follows the pointer.
     ResizeNode(NodeResize),
 }
@@ -128,8 +133,8 @@ struct Removed {
 pub(crate) struct Editing {
     pub(crate) selection: Option<Selection>,
     pub(crate) gesture: Option<Gesture>,
-    /// The node and side (`Left` or `Right`) whose edge the pointer is at: only that edge shows
-    /// its connection handle.
+    /// The node and side whose edge the pointer is at: only that edge shows its connection
+    /// handle.
     pub(crate) hover: Option<(String, Position)>,
     /// The node whose resize grip the pointer is on.
     pub(crate) grip_hover: Option<String>,
@@ -321,7 +326,9 @@ impl DiagramView {
                 diagram.nodes.insert(index, node);
                 for edge in edges {
                     // Refused edges stay out; see above.
-                    diagram.connect(&edge.from, &edge.to).ok();
+                    diagram
+                        .connect_sided(&edge.from, edge.from_side, &edge.to, edge.to_side)
+                        .ok();
                 }
             },
             cx,
@@ -414,9 +421,10 @@ impl DiagramView {
     /// an edge it selects the edge. Returns false for a press on the background.
     pub(crate) fn press_on_diagram(&mut self, position: Point, cx: &mut Context<Self>) -> bool {
         let view = self.diagram.viewport;
-        if let Some(from) = output_handle_at(&self.diagram, &view, position) {
+        if let Some((from, side)) = handle_at(&self.diagram, &view, position) {
             self.editing.gesture = Some(Gesture::Connect {
                 from,
+                side,
                 cursor: position,
             });
             cx.notify();
@@ -537,15 +545,26 @@ impl DiagramView {
                     cx,
                 );
             }
-            Some(Gesture::Connect { from, .. }) => {
+            Some(Gesture::Connect { from, side, .. }) => {
                 let target = position.and_then(|position| {
-                    input_handle_at(&self.diagram, &self.diagram.viewport, position)
+                    drop_target_at(&self.diagram, &self.diagram.viewport, position)
                 });
                 match target {
                     // Refused: nothing changed, so nothing is drawn again or saved.
-                    Some(to) => match self.diagram.check_connection(&from, &to) {
+                    Some((to, to_side)) => match self.diagram.check_connection(&from, &to) {
                         Ok(()) => {
-                            self.edit(|diagram| diagram.connect(&from, &to), cx).ok();
+                            self.edit(
+                                |diagram| {
+                                    diagram.connect_sided(
+                                        &from,
+                                        Some(side.into()),
+                                        &to,
+                                        Some(to_side.into()),
+                                    )
+                                },
+                                cx,
+                            )
+                            .ok();
                         }
                         Err(error) => self.show_message(connect_error_message(error), cx),
                     },
@@ -588,14 +607,23 @@ impl DiagramView {
         }
     }
 
-    /// The line from a connection's output handle to the pointer, in view coordinates.
+    /// The line from the handle a connection is dragged from to the pointer, in view
+    /// coordinates. It arrives at the side the drop would land on, else across from where it
+    /// left.
     pub(crate) fn connection_preview(&self) -> Option<[Point; 4]> {
-        let Some(Gesture::Connect { from, cursor }) = &self.editing.gesture else {
+        let Some(Gesture::Connect { from, side, cursor }) = &self.editing.gesture else {
             return None;
         };
         let view = self.diagram.viewport;
         let node = self.diagram.nodes.iter().find(|node| &node.id == from)?;
-        let curve = connection_curve(&node_rect(node), to_world(&view, *cursor));
+        let end_side = drop_target_at(&self.diagram, &view, *cursor)
+            .map_or(side.opposite(), |(_, side)| side);
+        let curve = sided_connection_curve(
+            &node_rect(node),
+            *side,
+            to_world(&view, *cursor),
+            end_side,
+        );
         Some(curve.map(|world| to_screen(&view, world)))
     }
 
@@ -641,7 +669,7 @@ mod tests {
         AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px,
     };
     use orchestrator::{
-        DiagramStore, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT, MIN_NODE_WIDTH,
+        DiagramStore, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, Side,
     };
 
     fn pt(x: f32, y: f32) -> Point {
@@ -1047,7 +1075,9 @@ mod tests {
             shown.edges,
             vec![Edge {
                 from: "plan".into(),
-                to: "build".into()
+                to: "build".into(),
+                from_side: None,
+                to_side: None,
             }]
         );
         assert_eq!(
@@ -1099,6 +1129,311 @@ mod tests {
         assert!(shown(cx, "diagram-handle-build-in"));
         assert!(!shown(cx, "diagram-handle-plan-in"));
         cx.simulate_mouse_up(at(BACKGROUND.0, BACKGROUND.1), MouseButton::Left, none);
+    }
+
+    /// Two nodes one above the other, shifted by (50, 50) like [`unconnected`].
+    fn stacked() -> Diagram {
+        let mut diagram = Diagram::new("Stacked");
+        diagram.add_node("Plan", 100., 0.);
+        diagram.add_node("Build", 100., 300.);
+        diagram.viewport = Viewport {
+            x: 50.,
+            y: 50.,
+            zoom: 1.,
+        };
+        diagram
+    }
+
+    /// The screen point of the handle on `side` of a node, for a diagram shifted by (50, 50) at
+    /// zoom 1.
+    fn side_handle(diagram: &Diagram, id: &str, side: Position) -> (f32, f32) {
+        let node = diagram.nodes.iter().find(|node| node.id == id).unwrap();
+        let at = crate::geometry::handle_point(&node_rect(node), side);
+        (at.x + 50., at.y + 50.)
+    }
+
+    fn sided(from: &str, from_side: Option<Side>, to: &str, to_side: Option<Side>) -> Edge {
+        Edge {
+            from: from.into(),
+            to: to.into(),
+            from_side,
+            to_side,
+        }
+    }
+
+    #[gpui::test]
+    async fn connecting_a_bottom_handle_to_a_top_handle_stores_the_sides_and_draws_a_vertical_curve(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = stacked();
+        let id = diagram.id.clone();
+        let from = side_handle(&diagram, "plan", Position::Bottom);
+        let to = side_handle(&diagram, "build", Position::Top);
+        let (view, cx, disk, _directory) = open(diagram, cx);
+
+        drag(from, &[(from.0 + 40., from.1 + 80.), to], cx);
+
+        let shown = diagram_of(&view, cx);
+        assert_eq!(
+            shown.edges,
+            vec![sided("plan", Some(Side::Bottom), "build", Some(Side::Top))]
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.connection_preview()),
+            None
+        );
+        let paths = crate::edge_paths::edge_paths(&shown);
+        let [(_, crate::edge_paths::EdgePath::Bezier([start, control_a, control_b, end]))] =
+            paths.as_slice()
+        else {
+            panic!("not a bezier: {paths:?}");
+        };
+        assert_eq!((start.x, end.x), (220., 220.), "straight down the middle");
+        assert_eq!((start.y, end.y), (88., 300.));
+        assert!(control_a.x == 220. && control_b.x == 220.);
+        // The drawn line is hit where it runs, between the two cards.
+        cx.simulate_click(at(220. + 50., 194. + 50.), Modifiers::none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selection().cloned()),
+            Some(Selection::Edge(shown.edges[0].clone()))
+        );
+        wait_for_save(cx);
+        assert_eq!(disk.load(&id).unwrap().edges, shown.edges);
+    }
+
+    #[gpui::test]
+    async fn any_handle_can_start_a_connection_and_any_handle_can_receive_it(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = stacked();
+        let from = side_handle(&diagram, "plan", Position::Left);
+        let to = side_handle(&diagram, "build", Position::Right);
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+
+        drag(from, &[(from.0 - 60., from.1 + 100.), to], cx);
+
+        assert_eq!(
+            diagram_of(&view, cx).edges,
+            vec![sided("plan", Some(Side::Left), "build", Some(Side::Right))]
+        );
+    }
+
+    #[gpui::test]
+    async fn the_usual_sides_are_stored_as_none(cx: &mut TestAppContext) {
+        let diagram = unconnected();
+        let from = handle(&diagram, "plan", true);
+        let to = handle(&diagram, "build", false);
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+
+        drag(from, &[(300., 150.), to], cx);
+
+        assert_eq!(
+            diagram_of(&view, cx).edges,
+            vec![sided("plan", None, "build", None)],
+            "right to left saves no sides"
+        );
+    }
+
+    #[gpui::test]
+    async fn dropping_on_the_body_of_a_node_snaps_to_its_nearest_side(cx: &mut TestAppContext) {
+        let diagram = stacked();
+        let from = side_handle(&diagram, "plan", Position::Bottom);
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+        // Build stands at (100, 300), 240 x 88, shifted by (50, 50): a point near its top edge.
+        let near_top = (150. + 120. + 30., 350. + 12.);
+
+        drag(from, &[(from.0 + 20., from.1 + 60.), near_top], cx);
+
+        assert_eq!(
+            diagram_of(&view, cx).edges,
+            vec![sided("plan", Some(Side::Bottom), "build", Some(Side::Top))]
+        );
+    }
+
+    #[gpui::test]
+    async fn the_preview_arrives_at_the_side_it_would_land_on(cx: &mut TestAppContext) {
+        let diagram = stacked();
+        let from = side_handle(&diagram, "plan", Position::Bottom);
+        let top = side_handle(&diagram, "build", Position::Top);
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+        let none = Modifiers::none();
+
+        cx.simulate_mouse_down(at(from.0, from.1), MouseButton::Left, none);
+        // Over empty space the curve arrives across from where it left: from above.
+        cx.simulate_mouse_move(at(700., 250.), MouseButton::Left, none);
+        let [start, _, control_b, end] = view
+            .read_with(cx, |view, _| view.connection_preview())
+            .expect("a preview");
+        assert_eq!(start, pt(from.0, from.1));
+        assert!(control_b.y < end.y, "arrives from above");
+        // Over the top handle of another node: the same.
+        cx.simulate_mouse_move(at(top.0, top.1), MouseButton::Left, none);
+        let [_, control_a, control_b, end] = view
+            .read_with(cx, |view, _| view.connection_preview())
+            .unwrap();
+        assert_eq!(end, pt(top.0, top.1));
+        assert!(control_a.y > from.1 && control_b.y < end.y);
+        cx.simulate_mouse_up(at(top.0, top.1), MouseButton::Left, none);
+    }
+
+    #[gpui::test]
+    async fn two_edges_between_the_same_pair_are_refused_whatever_the_sides(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = stacked();
+        diagram
+            .connect_sided("plan", Some(Side::Bottom), "build", Some(Side::Top))
+            .unwrap();
+        let from = side_handle(&diagram, "plan", Position::Left);
+        let to = side_handle(&diagram, "build", Position::Left);
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+
+        drag(from, &[(from.0 - 60., from.1 + 100.), to], cx);
+
+        assert_eq!(diagram_of(&view, cx).edges.len(), 1, "no second edge");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.message().cloned())
+                .as_deref(),
+            Some("Those tasks are already connected.")
+        );
+    }
+
+    #[gpui::test]
+    async fn a_handle_shows_at_each_side_the_pointer_is_at(cx: &mut TestAppContext) {
+        let diagram = stacked();
+        let (view, cx, _disk, _directory) = open(diagram.clone(), cx);
+        let none = Modifiers::none();
+        let origin = view.read_with(cx, |view, _| view.bounds.get().origin);
+        let names = [
+            (Position::Top, "diagram-handle-plan-top", (0., 6.)),
+            (Position::Bottom, "diagram-handle-plan-bottom", (0., -6.)),
+            (Position::Left, "diagram-handle-plan-in", (6., 0.)),
+            (Position::Right, "diagram-handle-plan-out", (-6., 0.)),
+        ];
+        for (side, name, inward) in names {
+            let center = side_handle(&diagram, "plan", side);
+            cx.simulate_mouse_move(at(center.0 + inward.0, center.1 + inward.1), None, none);
+            cx.run_until_parked();
+            for (_, other, _) in names {
+                assert_eq!(
+                    cx.debug_bounds(other).is_some(),
+                    other == name,
+                    "{name}: {other}"
+                );
+            }
+            let bounds = cx.debug_bounds(name).unwrap();
+            assert_eq!(
+                bounds.center() - origin,
+                gpui::point(px(center.0), px(center.1)),
+                "{name} is centered on its side"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn while_connecting_every_other_node_shows_all_four_handles(cx: &mut TestAppContext) {
+        let diagram = stacked();
+        let from = side_handle(&diagram, "plan", Position::Bottom);
+        let (_view, cx, _disk, _directory) = open(diagram, cx);
+        let none = Modifiers::none();
+        let shown = |cx: &mut VisualTestContext, name: &str| cx.debug_bounds(name.to_string().leak()).is_some();
+
+        cx.simulate_mouse_down(at(from.0, from.1), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(700., 250.), MouseButton::Left, none);
+        cx.run_until_parked();
+        // The node it comes from shows the handle it left by, the other node all four.
+        assert!(shown(cx, "diagram-handle-plan-bottom"));
+        for other in ["top", "in", "out"] {
+            assert!(!shown(cx, &format!("diagram-handle-plan-{other}")), "{other}");
+        }
+        for side in ["top", "bottom", "in", "out"] {
+            assert!(shown(cx, &format!("diagram-handle-build-{side}")), "{side}");
+        }
+        cx.simulate_mouse_up(at(700., 250.), MouseButton::Left, none);
+        cx.run_until_parked();
+        assert!(!shown(cx, "diagram-handle-build-top"));
+    }
+
+    #[gpui::test]
+    async fn handles_follow_a_resized_and_a_moved_node(cx: &mut TestAppContext) {
+        let diagram = stacked();
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+        let none = Modifiers::none();
+        view.update(cx, |view, cx| {
+            view.edit(
+                |diagram| {
+                    let node = &mut diagram.nodes[0];
+                    node.width = Some(400.);
+                    node.height = Some(160.);
+                    node.x = 20.;
+                    node.y = 30.;
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let origin = view.read_with(cx, |view, _| view.bounds.get().origin);
+        let moved = view.read_with(cx, |view, _| view.diagram.clone());
+        for (side, name, inward) in [
+            (Position::Bottom, "diagram-handle-plan-bottom", (0., -6.)),
+            (Position::Right, "diagram-handle-plan-out", (-6., 0.)),
+            (Position::Top, "diagram-handle-plan-top", (0., 6.)),
+        ] {
+            let center = side_handle(&moved, "plan", side);
+            cx.simulate_mouse_move(at(center.0 + inward.0, center.1 + inward.1), None, none);
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(name).expect(name);
+            assert_eq!(
+                bounds.center() - origin,
+                gpui::point(px(center.0), px(center.1)),
+                "{name}"
+            );
+        }
+        // The bottom handle of the 400 x 160 node sits at (20 + 200, 30 + 160).
+        assert_eq!(
+            side_handle(&moved, "plan", Position::Bottom),
+            (220. + 50., 190. + 50.)
+        );
+    }
+
+    #[gpui::test]
+    async fn a_selected_edge_with_sides_is_deleted_and_a_deleted_node_comes_back_with_its_sides(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = stacked();
+        diagram
+            .connect_sided("plan", Some(Side::Bottom), "build", Some(Side::Top))
+            .unwrap();
+        let edge = diagram.edges[0].clone();
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+
+        cx.simulate_click(at(220. + 50., 194. + 50.), Modifiers::none());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selection().cloned()),
+            Some(Selection::Edge(edge.clone()))
+        );
+        cx.simulate_keystrokes("delete");
+        cx.run_until_parked();
+        assert!(diagram_of(&view, cx).edges.is_empty());
+
+        // Delete the other end's node, and undo: the edge that had sides comes back with them.
+        view.update(cx, |view, cx| {
+            view.edit(
+                |diagram| {
+                    diagram
+                        .connect_sided("plan", Some(Side::Bottom), "build", Some(Side::Top))
+                        .unwrap()
+                },
+                cx,
+            )
+        });
+        cx.simulate_click(at(150. + 120., 350. + 44.), Modifiers::none());
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert!(diagram_of(&view, cx).edges.is_empty());
+        cx.simulate_keystrokes(undo_keystroke());
+        cx.run_until_parked();
+        assert_eq!(diagram_of(&view, cx).edges, vec![edge]);
     }
 
     #[gpui::test]
@@ -1215,7 +1550,9 @@ mod tests {
             view.read_with(cx, |view, _| view.selection().cloned()),
             Some(Selection::Edge(Edge {
                 from: "a".into(),
-                to: "b".into()
+                to: "b".into(),
+                from_side: None,
+                to_side: None,
             }))
         );
         assert!(view.read_with(cx, |view, _| view.selected().is_none()));
@@ -1228,7 +1565,9 @@ mod tests {
             shown.edges,
             vec![Edge {
                 from: "b".into(),
-                to: "c".into()
+                to: "c".into(),
+                from_side: None,
+                to_side: None,
             }]
         );
     }

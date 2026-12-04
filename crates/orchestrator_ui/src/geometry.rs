@@ -7,7 +7,8 @@
 //! `screen = world * zoom + (x, y)`.
 
 use orchestrator::{
-    Diagram, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, Node, Viewport,
+    Diagram, Edge, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, Node, Side,
+    Viewport,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -260,15 +261,72 @@ pub fn resize_grip_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Opti
     (screen.x >= grip.origin.x && screen.y >= grip.origin.y).then_some(id)
 }
 
-/// Screen position of a node's input handle (left edge middle) or output handle (right).
-fn handle_center(view: &Viewport, node: &Node, position: Position) -> Point {
-    let rect = node_rect(node);
-    let x = match position {
-        Position::Left => rect.origin.x,
-        _ => rect.origin.x + rect.size.width,
-    };
-    to_screen(view, point(x, rect.origin.y + rect.size.height / 2.0))
+impl From<Side> for Position {
+    fn from(side: Side) -> Self {
+        match side {
+            Side::Left => Position::Left,
+            Side::Right => Position::Right,
+            Side::Top => Position::Top,
+            Side::Bottom => Position::Bottom,
+        }
+    }
 }
+
+impl From<Position> for Side {
+    fn from(position: Position) -> Self {
+        match position {
+            Position::Left => Side::Left,
+            Position::Right => Side::Right,
+            Position::Top => Side::Top,
+            Position::Bottom => Side::Bottom,
+        }
+    }
+}
+
+impl Position {
+    /// The side across the card.
+    pub fn opposite(self) -> Position {
+        match self {
+            Position::Left => Position::Right,
+            Position::Right => Position::Left,
+            Position::Top => Position::Bottom,
+            Position::Bottom => Position::Top,
+        }
+    }
+}
+
+/// The sides an edge leaves and arrives by: its own, else the usual right to left.
+pub fn edge_positions(edge: &Edge) -> (Position, Position) {
+    (edge.leaves_by().into(), edge.arrives_at().into())
+}
+
+/// The middle of the side `position` of `rect`: where that side's connection handle sits.
+pub fn handle_point(rect: &Rect, position: Position) -> Point {
+    let (x, y, width, height) = (
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    );
+    match position {
+        Position::Left => point(x, y + height / 2.0),
+        Position::Right => point(x + width, y + height / 2.0),
+        Position::Top => point(x + width / 2.0, y),
+        Position::Bottom => point(x + width / 2.0, y + height),
+    }
+}
+
+/// Screen position of the connection handle on a node's side.
+fn handle_center(view: &Viewport, node: &Node, position: Position) -> Point {
+    to_screen(view, handle_point(&node_rect(node), position))
+}
+
+const POSITIONS: [Position; 4] = [
+    Position::Right,
+    Position::Left,
+    Position::Top,
+    Position::Bottom,
+];
 
 fn within_handle(view: &Viewport, node: &Node, position: Position, screen: Point) -> bool {
     let center = handle_center(view, node, position);
@@ -277,7 +335,7 @@ fn within_handle(view: &Viewport, node: &Node, position: Position, screen: Point
 }
 
 /// The topmost node (the last one in the list) whose body is under `screen`.
-/// A point on either connection handle is not on the body.
+/// A point on a connection handle is not on the body.
 pub fn node_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<String> {
     let world = to_world(view, screen);
     diagram
@@ -290,10 +348,60 @@ pub fn node_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<Stri
                 && world.x < rect.origin.x + rect.size.width
                 && world.y >= rect.origin.y
                 && world.y < rect.origin.y + rect.size.height
-                && !within_handle(view, node, Position::Left, screen)
-                && !within_handle(view, node, Position::Right, screen)
+                && POSITIONS
+                    .iter()
+                    .all(|position| !within_handle(view, node, *position, screen))
         })
         .map(|node| node.id.clone())
+}
+
+/// The node and side whose connection handle is under `screen`: any of the four handles of a
+/// node can start a connection and receive one. The topmost node wins.
+pub fn handle_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<(String, Position)> {
+    diagram.nodes.iter().rev().find_map(|node| {
+        POSITIONS
+            .iter()
+            .find(|position| within_handle(view, node, **position, screen))
+            .map(|position| (node.id.clone(), *position))
+    })
+}
+
+/// The side of `node` (a screen rectangle `origin` / `size`) that `screen` is nearest to. A tie
+/// goes to the left, then right, top, bottom.
+fn nearest_side(origin: Point, size: Size, screen: Point) -> Position {
+    [
+        (Position::Left, (screen.x - origin.x).abs()),
+        (Position::Right, (origin.x + size.width - screen.x).abs()),
+        (Position::Top, (screen.y - origin.y).abs()),
+        (Position::Bottom, (origin.y + size.height - screen.y).abs()),
+    ]
+    .into_iter()
+    .min_by(|a, b| a.1.total_cmp(&b.1))
+    .map_or(Position::Left, |(position, _)| position)
+}
+
+/// Where a connection dropped at `screen` lands: on a handle, that one; on a node's body, the
+/// side of that node nearest to the pointer; anywhere else nowhere.
+pub fn drop_target_at(
+    diagram: &Diagram,
+    view: &Viewport,
+    screen: Point,
+) -> Option<(String, Position)> {
+    if let Some(found) = handle_at(diagram, view, screen) {
+        return Some(found);
+    }
+    let id = node_at(diagram, view, screen)?;
+    let node = diagram.nodes.iter().find(|node| node.id == id)?;
+    let rect = node_rect(node);
+    let side = nearest_side(
+        to_screen(view, rect.origin),
+        Size {
+            width: rect.size.width * view.zoom,
+            height: rect.size.height * view.zoom,
+        },
+        screen,
+    );
+    Some((id, side))
 }
 
 pub fn output_handle_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<String> {
@@ -314,13 +422,15 @@ pub fn input_handle_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Opt
         .map(|node| node.id.clone())
 }
 
-/// How far inside a node's left or right edge the pointer brings that edge's handle into view,
-/// in screen pixels. The handle sticks out by [`HANDLE_RADIUS`] on the outside, which counts too.
+/// How far inside a node's edge the pointer brings that edge's handle into view, in screen
+/// pixels. The handle sticks out by [`HANDLE_RADIUS`] on the outside, which counts too.
 pub const HANDLE_ZONE: f32 = 20.0;
 
-/// The node and side (`Left` or `Right`) whose edge the pointer is at, so that edge shows its
-/// handle: within [`HANDLE_ZONE`] inside the edge or [`HANDLE_RADIUS`] outside it, along the
-/// node's height. The topmost node wins.
+/// The node and side whose edge the pointer is at, so that edge shows its handle: within
+/// [`HANDLE_ZONE`] inside the edge or [`HANDLE_RADIUS`] outside it, along the length of the
+/// edge. Near a corner it is the side whose edge is nearer (a tie goes to left, right, top,
+/// bottom). The resize grip in the bottom right corner keeps its priority: inside it, no handle
+/// shows. The topmost node wins.
 pub fn handle_zone_at(
     diagram: &Diagram,
     view: &Viewport,
@@ -328,28 +438,55 @@ pub fn handle_zone_at(
 ) -> Option<(String, Position)> {
     diagram.nodes.iter().rev().find_map(|node| {
         let rect = node_rect(node);
-        let top_left = to_screen(view, rect.origin);
-        let bottom_right = to_screen(
-            view,
-            point(
-                rect.origin.x + rect.size.width,
-                rect.origin.y + rect.size.height,
-            ),
-        );
-        if screen.y < top_left.y || screen.y > bottom_right.y {
+        let origin = to_screen(view, rect.origin);
+        let size = Size {
+            width: rect.size.width * view.zoom,
+            height: rect.size.height * view.zoom,
+        };
+        let (right, bottom) = (origin.x + size.width, origin.y + size.height);
+        let grip = resize_grip_bounds(origin, size);
+        if screen.x >= grip.origin.x && screen.y >= grip.origin.y && screen.x <= right && screen.y <= bottom
+        {
             return None;
         }
-        let side = if screen.x >= top_left.x - HANDLE_RADIUS && screen.x <= top_left.x + HANDLE_ZONE
-        {
-            Position::Left
-        } else if screen.x <= bottom_right.x + HANDLE_RADIUS
-            && screen.x >= bottom_right.x - HANDLE_ZONE
-        {
-            Position::Right
-        } else {
-            return None;
-        };
-        Some((node.id.clone(), side))
+        let along_height = screen.y >= origin.y && screen.y <= bottom;
+        let along_width = screen.x >= origin.x && screen.x <= right;
+        // Each side: whether the pointer is in its zone, and how far it is from that edge.
+        let candidates = [
+            (
+                Position::Left,
+                along_height
+                    && screen.x >= origin.x - HANDLE_RADIUS
+                    && screen.x <= origin.x + HANDLE_ZONE,
+                (screen.x - origin.x).abs(),
+            ),
+            (
+                Position::Right,
+                along_height
+                    && screen.x <= right + HANDLE_RADIUS
+                    && screen.x >= right - HANDLE_ZONE,
+                (screen.x - right).abs(),
+            ),
+            (
+                Position::Top,
+                along_width
+                    && screen.y >= origin.y - HANDLE_RADIUS
+                    && screen.y <= origin.y + HANDLE_ZONE,
+                (screen.y - origin.y).abs(),
+            ),
+            (
+                Position::Bottom,
+                along_width
+                    && screen.y <= bottom + HANDLE_RADIUS
+                    && screen.y >= bottom - HANDLE_ZONE,
+                (screen.y - bottom).abs(),
+            ),
+        ];
+        candidates
+            .into_iter()
+            .filter(|(_, in_zone, _)| *in_zone)
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(side, _, _)| (node.id.clone(), side))
     })
 }
 
@@ -424,20 +561,39 @@ pub fn bezier_path(
 /// Cubic bezier control points from the right edge middle of `from` to the
 /// left edge middle of `to`.
 pub fn edge_curve(from: &Rect, to: &Rect) -> [Point; 4] {
-    connection_curve(from, point(to.origin.x, to.origin.y + to.size.height / 2.0))
+    sided_edge_curve(from, Position::Right, to, Position::Left)
+}
+
+/// Cubic bezier control points from the handle on side `from_side` of `from` to the handle on
+/// side `to_side` of `to`.
+pub fn sided_edge_curve(
+    from: &Rect,
+    from_side: Position,
+    to: &Rect,
+    to_side: Position,
+) -> [Point; 4] {
+    sided_connection_curve(from, from_side, handle_point(to, to_side), to_side)
 }
 
 /// Cubic bezier control points from the right edge middle of `from` to `end`, entering it from
 /// the left: an edge, or the line that follows the pointer while a connection is dragged.
 pub fn connection_curve(from: &Rect, end: Point) -> [Point; 4] {
+    sided_connection_curve(from, Position::Right, end, Position::Left)
+}
+
+/// Cubic bezier control points from the handle on side `from_side` of `from` to `end`, which
+/// is entered from side `end_side`.
+pub fn sided_connection_curve(
+    from: &Rect,
+    from_side: Position,
+    end: Point,
+    end_side: Position,
+) -> [Point; 4] {
     let path = bezier_path(
-        point(
-            from.origin.x + from.size.width,
-            from.origin.y + from.size.height / 2.0,
-        ),
-        Position::Right,
+        handle_point(from, from_side),
+        from_side,
         end,
-        Position::Left,
+        end_side,
         EDGE_CURVATURE,
     );
     [path.start, path.control_a, path.control_b, path.end]
@@ -713,7 +869,192 @@ mod tests {
         // The middle of the body, far from both edges, and outside the node, show nothing.
         assert_eq!(zone(NODE_SIZE.width / 2.0, middle), None);
         assert_eq!(zone(-HANDLE_RADIUS - 1.0, middle), None);
-        assert_eq!(zone(5.0, NODE_SIZE.height + 1.0), None);
+        // Below the bottom edge by more than a handle's radius.
+        assert_eq!(zone(5.0, NODE_SIZE.height + HANDLE_RADIUS + 1.0), None);
+    }
+
+    #[test]
+    fn the_pointer_at_the_top_or_bottom_edge_picks_that_side() {
+        let d = diagram(vec![node("a", 0.0, 0.0)]);
+        let v = Viewport::default();
+        let (width, height) = (NODE_SIZE.width, NODE_SIZE.height);
+        let zone = |x: f32, y: f32| handle_zone_at(&d, &v, pt(x, y));
+        assert_eq!(zone(width / 2.0, 5.0), Some(("a".into(), Position::Top)));
+        assert_eq!(zone(width / 2.0, HANDLE_ZONE), Some(("a".into(), Position::Top)));
+        assert_eq!(
+            zone(width / 2.0, -HANDLE_RADIUS),
+            Some(("a".into(), Position::Top))
+        );
+        assert_eq!(zone(width / 2.0, -HANDLE_RADIUS - 1.0), None);
+        assert_eq!(
+            zone(width / 2.0, height - 5.0),
+            Some(("a".into(), Position::Bottom))
+        );
+        assert_eq!(
+            zone(width / 2.0, height + HANDLE_RADIUS),
+            Some(("a".into(), Position::Bottom))
+        );
+        assert_eq!(zone(width / 2.0, height + HANDLE_RADIUS + 1.0), None);
+        // Just past the left or right end of the top edge there is no top zone.
+        assert_eq!(zone(-HANDLE_RADIUS - 1.0, 5.0), None);
+        assert_eq!(zone(width + HANDLE_RADIUS + 1.0, 5.0), None);
+        // The middle of the body shows nothing.
+        assert_eq!(zone(width / 2.0, height / 2.0), None);
+    }
+
+    #[test]
+    fn at_a_corner_the_nearer_edge_wins_and_the_resize_grip_keeps_its_corner() {
+        let d = diagram(vec![node("a", 0.0, 0.0)]);
+        let v = Viewport::default();
+        let (width, height) = (NODE_SIZE.width, NODE_SIZE.height);
+        let zone = |x: f32, y: f32| handle_zone_at(&d, &v, pt(x, y)).map(|(_, side)| side);
+        // Top left: nearer the left edge, nearer the top edge, and equally near.
+        assert_eq!(zone(3.0, 10.0), Some(Position::Left));
+        assert_eq!(zone(10.0, 3.0), Some(Position::Top));
+        assert_eq!(zone(5.0, 5.0), Some(Position::Left));
+        // Top right and bottom left.
+        assert_eq!(zone(width - 3.0, 10.0), Some(Position::Right));
+        assert_eq!(zone(width - 10.0, 3.0), Some(Position::Top));
+        assert_eq!(zone(3.0, height - 10.0), Some(Position::Left));
+        assert_eq!(zone(10.0, height - 3.0), Some(Position::Bottom));
+        // Bottom right: the grip is the corner, the handles start beside it.
+        assert_eq!(zone(width - 3.0, height - 3.0), None);
+        assert_eq!(zone(width - 3.0, height - RESIZE_GRIP - 1.0), Some(Position::Right));
+        assert_eq!(zone(width - RESIZE_GRIP - 1.0, height - 3.0), Some(Position::Bottom));
+    }
+
+    #[test]
+    fn every_handle_of_a_node_is_hit_and_none_is_the_body() {
+        let d = diagram(vec![node("a", 0.0, 0.0), node("b", 600.0, 400.0)]);
+        let v = view(30.0, 40.0, 1.5);
+        let rect = node_rect(&d.nodes[0]);
+        for side in [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ] {
+            let center = to_screen(&v, handle_point(&rect, side));
+            assert_eq!(handle_at(&d, &v, center), Some(("a".into(), side)), "{side:?}");
+            assert_eq!(node_at(&d, &v, center), None, "{side:?}");
+            let almost = pt(center.x + HANDLE_RADIUS - 0.5, center.y);
+            assert_eq!(handle_at(&d, &v, almost), Some(("a".into(), side)));
+            let past = pt(center.x + HANDLE_RADIUS + 1.0, center.y);
+            assert_ne!(handle_at(&d, &v, past).map(|(_, s)| s), Some(side));
+        }
+        // The body is neither.
+        let body = to_screen(&v, pt(120.0, 44.0));
+        assert_eq!(handle_at(&d, &v, body), None);
+        assert_eq!(node_at(&d, &v, body).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_drop_on_a_body_snaps_to_the_nearest_side_and_a_drop_on_a_handle_keeps_it() {
+        let d = diagram(vec![node("a", 0.0, 0.0)]);
+        let v = view(100.0, 50.0, 2.0);
+        let drop = |x: f32, y: f32| drop_target_at(&d, &v, to_screen(&v, pt(x, y)));
+        let side = |x: f32, y: f32| drop(x, y).map(|(_, side)| side);
+        let (width, height) = (NODE_SIZE.width, NODE_SIZE.height);
+        assert_eq!(side(30.0, 44.0), Some(Position::Left));
+        assert_eq!(side(width - 30.0, 44.0), Some(Position::Right));
+        assert_eq!(side(width / 2.0 + 30.0, 20.0), Some(Position::Top));
+        assert_eq!(side(width / 2.0 - 30.0, height - 15.0), Some(Position::Bottom));
+        // On a handle: that handle, whatever the nearest side of the body is.
+        let top = handle_point(&node_rect(&d.nodes[0]), Position::Top);
+        assert_eq!(side(top.x, top.y), Some(Position::Top));
+        assert_eq!(drop(top.x, top.y).map(|(id, _)| id).as_deref(), Some("a"));
+        // Outside every node.
+        assert_eq!(drop(width + 100.0, 500.0), None);
+    }
+
+    #[test]
+    fn handle_points_are_the_middles_of_the_four_sides() {
+        let rect = Rect {
+            origin: pt(10.0, 20.0),
+            size: Size {
+                width: 200.0,
+                height: 80.0,
+            },
+        };
+        assert_eq!(handle_point(&rect, Position::Left), pt(10.0, 60.0));
+        assert_eq!(handle_point(&rect, Position::Right), pt(210.0, 60.0));
+        assert_eq!(handle_point(&rect, Position::Top), pt(110.0, 20.0));
+        assert_eq!(handle_point(&rect, Position::Bottom), pt(110.0, 100.0));
+    }
+
+    #[test]
+    fn every_pair_of_sides_gives_a_curve_between_those_handles_leaving_and_arriving_outward() {
+        let from = rect_at(0.0, 0.0);
+        let to = rect_at(500.0, 300.0);
+        let outward = |side: Position| match side {
+            Position::Left => (-1.0, 0.0),
+            Position::Right => (1.0, 0.0),
+            Position::Top => (0.0, -1.0),
+            Position::Bottom => (0.0, 1.0),
+        };
+        let sides = [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ];
+        let mut pairs = 0;
+        for from_side in sides {
+            for to_side in sides {
+                let [start, control_a, control_b, end] =
+                    sided_edge_curve(&from, from_side, &to, to_side);
+                assert_eq!(start, handle_point(&from, from_side), "{from_side:?}");
+                assert_eq!(end, handle_point(&to, to_side), "{to_side:?}");
+                // The curve leaves the source along its outward direction, and the last stretch
+                // runs into the target against its outward direction.
+                let (ox, oy) = outward(from_side);
+                let (dx, dy) = (control_a.x - start.x, control_a.y - start.y);
+                assert!(dx * ox + dy * oy > 0.0, "{from_side:?}->{to_side:?} leaves wrongly");
+                assert!(dx * oy == 0.0 && dy * ox == 0.0, "sideways: {dx} {dy}");
+                let (ox, oy) = outward(to_side);
+                let (dx, dy) = (control_b.x - end.x, control_b.y - end.y);
+                assert!(dx * ox + dy * oy > 0.0, "{from_side:?}->{to_side:?} arrives wrongly");
+                assert!(dx * oy == 0.0 && dy * ox == 0.0, "sideways: {dx} {dy}");
+                pairs += 1;
+            }
+        }
+        assert_eq!(pairs, 16);
+    }
+
+    #[test]
+    fn a_bottom_to_top_edge_is_a_vertical_s_curve() {
+        let from = rect_at(100.0, 0.0);
+        let to = rect_at(100.0, 300.0);
+        let [start, control_a, control_b, end] =
+            sided_edge_curve(&from, Position::Bottom, &to, Position::Top);
+        assert_eq!(start, pt(220.0, 88.0));
+        assert_eq!(end, pt(220.0, 300.0));
+        assert_eq!((control_a.x, control_b.x), (220.0, 220.0));
+        // Both controls are half way: the curve leaves downward and arrives downward.
+        assert!(start.y < control_a.y && control_a.y <= control_b.y && control_b.y < end.y);
+    }
+
+    #[test]
+    fn an_edge_without_sides_leaves_by_the_right_and_arrives_at_the_left() {
+        let mut edge = Edge {
+            from: "a".into(),
+            to: "b".into(),
+            from_side: None,
+            to_side: None,
+        };
+        assert_eq!(edge_positions(&edge), (Position::Right, Position::Left));
+        edge.from_side = Some(Side::Bottom);
+        edge.to_side = Some(Side::Top);
+        assert_eq!(edge_positions(&edge), (Position::Bottom, Position::Top));
+        for position in [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ] {
+            assert_eq!(Position::from(Side::from(position)), position);
+            assert_eq!(position.opposite().opposite(), position);
+        }
     }
 
     #[test]
@@ -736,6 +1077,8 @@ mod tests {
         d.edges.push(orchestrator::Edge {
             from: "a".into(),
             to: "b".into(),
+            from_side: None,
+            to_side: None,
         });
         let edge = Some(d.edges[0].clone());
         let v = view(10.0, 20.0, 2.0);

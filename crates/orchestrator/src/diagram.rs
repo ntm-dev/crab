@@ -134,11 +134,39 @@ fn clean_size(size: &mut Option<f32>, min: f32, max: f32) {
     }
 }
 
-/// `from` runs before `to`.
+/// A side of a node card, where an edge leaves or arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// `from` runs before `to`. The sides say where the arrow leaves `from` and arrives at `to`;
+/// `None` is the usual route, out of the right side of `from` into the left side of `to`. Only
+/// the drawing uses them: what runs after what is the pair `from`, `to`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edge {
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_side: Option<Side>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_side: Option<Side>,
+}
+
+impl Edge {
+    /// The side the arrow leaves `from` by, the default when unset.
+    pub fn leaves_by(&self) -> Side {
+        self.from_side.unwrap_or(Side::Right)
+    }
+
+    /// The side the arrow arrives at `to` by, the default when unset.
+    pub fn arrives_at(&self) -> Side {
+        self.to_side.unwrap_or(Side::Left)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -265,10 +293,26 @@ impl Diagram {
     }
 
     pub fn connect(&mut self, from: &str, to: &str) -> Result<(), DiagramError> {
+        self.connect_sided(from, None, to, None)
+    }
+
+    /// [`Self::connect`] with the sides the arrow leaves and arrives by. A side that is the
+    /// usual one (right out of `from`, left into `to`) is stored as `None`, so such an edge is
+    /// the same as one made by [`Self::connect`] and saves no more than `from` and `to`. Two
+    /// edges between the same pair are a duplicate whatever their sides.
+    pub fn connect_sided(
+        &mut self,
+        from: &str,
+        from_side: Option<Side>,
+        to: &str,
+        to_side: Option<Side>,
+    ) -> Result<(), DiagramError> {
         self.check_connection(from, to)?;
         self.edges.push(Edge {
             from: from.to_string(),
             to: to.to_string(),
+            from_side: from_side.filter(|side| *side != Side::Right),
+            to_side: to_side.filter(|side| *side != Side::Left),
         });
         Ok(())
     }
@@ -526,7 +570,9 @@ mod tests {
             diagram.edges,
             vec![Edge {
                 from: ids[0].clone(),
-                to: ids[2].clone()
+                to: ids[2].clone(),
+                from_side: None,
+                to_side: None,
             }]
         );
     }
@@ -624,6 +670,8 @@ mod tests {
         let edge = |from: &str, to: &str| Edge {
             from: from.into(),
             to: to.into(),
+            from_side: None,
+            to_side: None,
         };
         for (index, node) in diagram.nodes.iter_mut().enumerate() {
             node.x = index as f32 * 7.;
@@ -666,6 +714,8 @@ mod tests {
             .map(|(from, to)| Edge {
                 from: from.to_string(),
                 to: to.to_string(),
+                from_side: None,
+                to_side: None,
             })
             .collect();
         diagram
@@ -768,6 +818,73 @@ mod tests {
             (Some(300.), Some(MIN_NODE_HEIGHT))
         );
         assert_eq!(nodes[3].width, None);
+    }
+
+    #[test]
+    fn an_old_edge_has_no_sides_and_writes_none() {
+        let old: Diagram = serde_json::from_str(
+            r#"{"id":"d","title":"T","nodes":[{"id":"a"},{"id":"b"}],"edges":[{"from":"a","to":"b"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.edges[0].from_side, None);
+        assert_eq!(old.edges[0].to_side, None);
+        let written = serde_json::to_value(&old).unwrap();
+        assert_eq!(written["edges"][0], serde_json::json!({"from": "a", "to": "b"}));
+    }
+
+    #[test]
+    fn sides_are_saved_in_lowercase_and_read_back() {
+        let mut diagram = Diagram::new("Sides");
+        let a = diagram.add_node("a", 0., 0.);
+        let b = diagram.add_node("b", 0., 200.);
+        diagram
+            .connect_sided(&a, Some(Side::Bottom), &b, Some(Side::Top))
+            .unwrap();
+        let written = serde_json::to_value(&diagram).unwrap();
+        assert_eq!(
+            written["edges"][0],
+            serde_json::json!({"from": a, "to": b, "from_side": "bottom", "to_side": "top"})
+        );
+        let back: Diagram = serde_json::from_value(written).unwrap();
+        assert_eq!(back, diagram);
+        // One side alone is fine too.
+        let half: Edge =
+            serde_json::from_str(r#"{"from":"a","to":"b","to_side":"right"}"#).unwrap();
+        assert_eq!((half.from_side, half.to_side), (None, Some(Side::Right)));
+    }
+
+    #[test]
+    fn two_edges_between_the_same_pair_are_a_duplicate_whatever_their_sides() {
+        let (mut diagram, ids) = diagram_with(&["a", "b"]);
+        diagram
+            .connect_sided(&ids[0], Some(Side::Bottom), &ids[1], Some(Side::Top))
+            .unwrap();
+        assert_eq!(diagram.connect(&ids[0], &ids[1]), Err(DiagramError::Duplicate));
+        assert_eq!(
+            diagram.connect_sided(&ids[0], Some(Side::Left), &ids[1], Some(Side::Right)),
+            Err(DiagramError::Duplicate)
+        );
+        assert_eq!(diagram.edges.len(), 1);
+        // The other direction would close a loop, as before.
+        assert_eq!(
+            diagram.connect_sided(&ids[1], Some(Side::Top), &ids[0], Some(Side::Bottom)),
+            Err(DiagramError::Cycle)
+        );
+        // Disconnecting goes by the pair.
+        diagram.disconnect(&ids[0], &ids[1]);
+        assert!(diagram.edges.is_empty());
+    }
+
+    #[test]
+    fn sides_do_not_change_the_workflow() {
+        let (mut diagram, ids) = diagram_with(&["a", "b"]);
+        diagram.nodes[0].prompt = "do a".into();
+        diagram.nodes[1].prompt = "do b".into();
+        diagram
+            .connect_sided(&ids[0], Some(Side::Top), &ids[1], Some(Side::Bottom))
+            .unwrap();
+        let workflow = diagram.to_workflow().unwrap();
+        assert_eq!(workflow.tasks[1].depends_on, vec![ids[0].clone()]);
     }
 
     #[test]

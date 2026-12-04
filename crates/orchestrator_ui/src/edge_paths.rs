@@ -8,7 +8,7 @@ use crate::{
     edit::Selection,
     geometry::{
         ARROW_LENGTH, EDGE_HIT_SEGMENTS, EDGE_HIT_TOLERANCE, Point, Rect, arrow_head, cubic_point,
-        distance_to_segment, edge_curve, node_rect, node_size, to_screen,
+        distance_to_segment, edge_positions, node_rect, node_size, sided_edge_curve, to_screen,
     },
     layout,
 };
@@ -112,7 +112,8 @@ pub(crate) fn edge_paths(diagram: &Diagram) -> Vec<(Edge, EdgePath)> {
         .iter()
         .filter_map(|edge| {
             let (from, to) = (rect_of(&edge.from)?, rect_of(&edge.to)?);
-            let curve = edge_curve(&from, &to);
+            let sides = edge_positions(edge);
+            let curve = sided_edge_curve(&from, sides.0, &to, sides.1);
             let is_other = |id: &str| id != edge.from && id != edge.to;
             // `route` gives up past its limit, so the bezier is all there can be.
             let other_count = rects.iter().filter(|(id, _)| is_other(id)).count();
@@ -129,7 +130,7 @@ pub(crate) fn edge_paths(diagram: &Diagram) -> Vec<(Edge, EdgePath)> {
                 .windows(2)
                 .any(|piece| others.iter().any(|r| segment_enters(piece[0], piece[1], r)));
             let path = match blocked
-                .then(|| layout::route((&from, &to), &others))
+                .then(|| layout::route_sided((&from, &to), sides, &others))
                 .flatten()
             {
                 Some(points) => EdgePath::Polyline(points),
@@ -161,7 +162,7 @@ pub(crate) fn edge_at(paths: &[(Edge, EdgePath)], view: &Viewport, screen: Point
 /// changes: routing searches a grid, too much to repeat on every frame.
 #[derive(Default)]
 pub(crate) struct EdgePathCache {
-    nodes: Vec<(String, Point)>,
+    nodes: Vec<(String, Rect)>,
     edges: Vec<Edge>,
     paths: Rc<[(Edge, EdgePath)]>,
 }
@@ -173,20 +174,12 @@ impl EdgePathCache {
                 .nodes
                 .iter()
                 .zip(&diagram.nodes)
-                .all(|((id, at), node)| *id == node.id && at.x == node.x && at.y == node.y);
+                .all(|((id, rect), node)| *id == node.id && *rect == node_rect(node));
         if !same_nodes || self.edges != diagram.edges {
             self.nodes = diagram
                 .nodes
                 .iter()
-                .map(|node| {
-                    (
-                        node.id.clone(),
-                        Point {
-                            x: node.x,
-                            y: node.y,
-                        },
-                    )
-                })
+                .map(|node| (node.id.clone(), node_rect(node)))
                 .collect();
             self.edges = diagram.edges.clone();
             self.paths = edge_paths(diagram).into();
@@ -271,7 +264,8 @@ pub(crate) fn auto_place(diagram: &mut Diagram) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orchestrator::Node;
+    use crate::geometry::edge_curve;
+    use orchestrator::{Node, Side};
 
     fn node(id: &str, x: f32, y: f32) -> Node {
         Node {
@@ -292,6 +286,16 @@ mod tests {
         Edge {
             from: from.into(),
             to: to.into(),
+            from_side: None,
+            to_side: None,
+        }
+    }
+
+    fn sided_edge(from: &str, from_side: Side, to: &str, to_side: Side) -> Edge {
+        Edge {
+            from_side: Some(from_side),
+            to_side: Some(to_side),
+            ..edge(from, to)
         }
     }
 
@@ -462,6 +466,101 @@ mod tests {
         assert!(matches!(cache.paths(&d)[0].1, EdgePath::Polyline(_)));
         d.nodes[1].y = 400.;
         assert!(matches!(cache.paths(&d)[0].1, EdgePath::Bezier(_)));
+    }
+
+    #[test]
+    fn a_bottom_to_top_edge_is_a_vertical_s_curve_and_its_arrow_points_down() {
+        let d = diagram(
+            vec![node("a", 100., 0.), node("b", 100., 300.)],
+            vec![sided_edge("a", Side::Bottom, "b", Side::Top)],
+        );
+        let paths = edge_paths(&d);
+        let [(_, EdgePath::Bezier([start, control_a, control_b, end]))] = paths.as_slice() else {
+            panic!("not a bezier: {paths:?}");
+        };
+        assert_eq!((*start, *end), (Point { x: 220., y: 88. }, Point { x: 220., y: 300. }));
+        assert_eq!((control_a.x, control_b.x), (220., 220.));
+        assert!(control_a.y > start.y && control_b.y < end.y);
+        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false);
+        assert_eq!(shapes[0].arrow[0], Point { x: 220., y: 300. });
+        assert!(shapes[0].arrow[1].y < 300. && shapes[0].arrow[2].y < 300.);
+        // A click on the middle of the line selects it.
+        let middle = Point { x: 220., y: 194. };
+        assert_eq!(edge_at(&paths, &Viewport::default(), middle), Some(d.edges[0].clone()));
+    }
+
+    #[test]
+    fn the_arrow_points_into_the_side_the_edge_arrives_at() {
+        let arrow_for = |to_side: Side| {
+            let d = diagram(
+                vec![node("a", 0., 0.), node("b", 600., 300.)],
+                vec![sided_edge("a", Side::Right, "b", to_side)],
+            );
+            let shape = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false);
+            shape[0].arrow
+        };
+        let [tip, base_a, base_b] = arrow_for(Side::Left);
+        assert!(base_a.x < tip.x && base_b.x < tip.x, "from the left");
+        let [tip, base_a, base_b] = arrow_for(Side::Right);
+        assert!(base_a.x > tip.x && base_b.x > tip.x, "from the right");
+        let [tip, base_a, base_b] = arrow_for(Side::Top);
+        assert!(base_a.y < tip.y && base_b.y < tip.y, "from above");
+        let [tip, base_a, base_b] = arrow_for(Side::Bottom);
+        assert!(base_a.y > tip.y && base_b.y > tip.y, "from below");
+    }
+
+    #[test]
+    fn a_routed_edge_starts_and_ends_at_the_chosen_handles() {
+        // `b` stands on the straight line from the bottom of `a` to the top of `c`.
+        let d = diagram(
+            vec![node("a", 0., 0.), node("b", 0., 300.), node("c", 0., 600.)],
+            vec![sided_edge("a", Side::Bottom, "c", Side::Top)],
+        );
+        let paths = edge_paths(&d);
+        let [(_, EdgePath::Polyline(points))] = paths.as_slice() else {
+            panic!("not routed: {paths:?}");
+        };
+        assert_eq!(points.first(), Some(&Point { x: 120., y: 88. }));
+        assert_eq!(points.last(), Some(&Point { x: 120., y: 600. }));
+        let middle = node_rect(&d.nodes[1]);
+        assert!(
+            points
+                .windows(2)
+                .all(|piece| !segment_enters(piece[0], piece[1], &middle)),
+            "{points:?}"
+        );
+        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false);
+        assert_eq!(shapes[0].arrow[0], Point { x: 120., y: 600. });
+        assert!(shapes[0].arrow[1].y < 600., "arrives from above");
+    }
+
+    #[test]
+    fn an_edge_without_sides_is_drawn_as_before_and_one_with_the_usual_sides_the_same() {
+        let nodes = vec![node("a", 0., 0.), node("b", 400., 100.)];
+        let plain = edge_paths(&diagram(nodes.clone(), vec![edge("a", "b")]));
+        let explicit = edge_paths(&diagram(
+            nodes.clone(),
+            vec![sided_edge("a", Side::Right, "b", Side::Left)],
+        ));
+        assert_eq!(plain[0].1, explicit[0].1);
+        let curve = edge_curve(&node_rect(&nodes[0]), &node_rect(&nodes[1]));
+        assert_eq!(plain[0].1, EdgePath::Bezier(curve));
+    }
+
+    #[test]
+    fn the_cache_follows_a_resized_node_and_a_changed_side() {
+        let mut d = diagram(
+            vec![node("a", 0., 0.), node("b", 400., 100.)],
+            vec![edge("a", "b")],
+        );
+        let mut cache = EdgePathCache::default();
+        let before = cache.paths(&d)[0].1.clone();
+        d.nodes[0].width = Some(300.);
+        let after = cache.paths(&d)[0].1.clone();
+        assert_ne!(before, after, "the edge leaves the wider card's right side");
+        d.edges[0].from_side = Some(Side::Bottom);
+        let sided = cache.paths(&d)[0].1.clone();
+        assert_ne!(after, sided);
     }
 
     #[test]

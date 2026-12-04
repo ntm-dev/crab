@@ -787,35 +787,42 @@ fn paint_edges(
     }
 }
 
-/// A round connection handle centered on the left (input) or right (output) edge of a card,
-/// drawn over the diagram (not inside the card) at the point the hit tests use. `active` is the
-/// handle the pointer is on or that a connection being dragged would land on. The hover tooltip
-/// says what it is for.
+/// A round connection handle centered on one side of a card, drawn over the diagram (not inside
+/// the card) at the point the hit tests use. Any handle starts a connection and receives one.
+/// `active` is the handle the pointer is on or that a connection being dragged would land on.
+/// The hover tooltip says what it is for.
 fn render_handle(
     card: &NodeCard,
     zoom: f32,
     palette: &Palette,
-    output: bool,
+    position: Position,
     active: bool,
 ) -> impl IntoElement {
     let hit = HANDLE_RADIUS * 2.;
     let diameter = HANDLE_DIAMETER * zoom * if active { 1.4 } else { 1. };
-    let center_x = card.bounds.origin.x + if output { card.bounds.size.width } else { 0. };
-    let center_y = card.bounds.origin.y + card.bounds.size.height / 2.;
+    let center = geometry::handle_point(
+        &Rect {
+            origin: card.bounds.origin,
+            size: card.bounds.size,
+        },
+        position,
+    );
+    let (center_x, center_y) = (center.x, center.y);
     let (fill, border) = if active {
         (palette.flow_dot, palette.flow_dot)
     } else {
         (palette.handle_fill, palette.handle_border)
     };
-    let tooltip: SharedString = if output {
-        t!("Drag to another task to make it run after this one")
-    } else {
-        t!("Drop here to make this task run after the one you dragged from")
-    };
+    let tooltip: SharedString = t!("Drag to connect: the task you drop on runs after this one");
     let id = format!(
         "diagram-handle-{}-{}",
         card.id,
-        if output { "out" } else { "in" }
+        match position {
+            Position::Right => "out",
+            Position::Left => "in",
+            Position::Top => "top",
+            Position::Bottom => "bottom",
+        }
     );
     div()
         .id(SharedString::from(id.clone()))
@@ -1085,7 +1092,14 @@ impl Render for DiagramView {
         // Handles show only where they can be used: at the edge the pointer is at, or, while a
         // connection is dragged, on the node it comes from and on every node it could land on.
         let connecting_from = match &self.editing.gesture {
-            Some(Gesture::Connect { from, .. }) => Some(from.as_str()),
+            Some(Gesture::Connect { from, side, .. }) => Some((from.as_str(), *side)),
+            _ => None,
+        };
+        // The handle a connection being dragged would land on: the one under the pointer.
+        let landing = match &self.editing.gesture {
+            Some(Gesture::Connect { cursor, .. }) => {
+                geometry::handle_at(&self.diagram, &view, *cursor)
+            }
             _ => None,
         };
         let hover = match &self.editing.gesture {
@@ -1112,27 +1126,29 @@ impl Render for DiagramView {
         let all_cards = self.node_cards();
         let handles: Vec<_> = all_cards
             .iter()
-            .filter_map(|card| {
-                let hovered = |side| hover == Some((card.id.clone(), side));
-                match connecting_from {
-                    Some(from) if card.id == from => {
-                        Some(render_handle(card, view.zoom, &palette, true, true))
-                    }
-                    Some(_) => Some(render_handle(
-                        card,
-                        view.zoom,
-                        &palette,
-                        false,
-                        hovered(Position::Left),
-                    )),
-                    None if hovered(Position::Left) => {
-                        Some(render_handle(card, view.zoom, &palette, false, false))
-                    }
-                    None if hovered(Position::Right) => {
-                        Some(render_handle(card, view.zoom, &palette, true, false))
-                    }
-                    None => None,
-                }
+            .flat_map(|card| {
+                // Which sides of this card show a handle, and which of them is highlighted.
+                let shown: Vec<(Position, bool)> = match connecting_from {
+                    Some((from, side)) if card.id == from => vec![(side, true)],
+                    Some(_) => [
+                        Position::Left,
+                        Position::Right,
+                        Position::Top,
+                        Position::Bottom,
+                    ]
+                    .into_iter()
+                    .map(|side| (side, landing == Some((card.id.clone(), side))))
+                    .collect(),
+                    None => hover
+                        .iter()
+                        .filter(|(id, _)| *id == card.id)
+                        .map(|(_, side)| (*side, false))
+                        .collect(),
+                };
+                shown
+                    .into_iter()
+                    .map(|(side, active)| render_handle(card, view.zoom, &palette, side, active))
+                    .collect::<Vec<_>>()
             })
             .collect();
 

@@ -457,6 +457,8 @@ mod tests {
         diagram.edges.push(orchestrator::Edge {
             from: "build".into(),
             to: "plan".into(),
+            from_side: None,
+            to_side: None,
         });
         let starter = Rc::new(FakeStarter::default());
         let (view, _directory, cx) = open_in_workspace(diagram, starter.clone(), cx).await;

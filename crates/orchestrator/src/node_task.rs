@@ -451,6 +451,8 @@ mod tests {
             diagram.edges.push(crate::Edge {
                 from: from.into(),
                 to: to.into(),
+                from_side: None,
+                to_side: None,
             });
         }
         let brief = brief_for_node(&diagram, "web").unwrap();
