@@ -7,7 +7,7 @@
 use crate::{
     edit::Selection,
     geometry::{
-        EDGE_HIT_SEGMENTS, EDGE_HIT_TOLERANCE, NODE_SIZE, Point, Rect, arrow_head, cubic_point,
+        ARROW_LENGTH, EDGE_HIT_SEGMENTS, EDGE_HIT_TOLERANCE, NODE_SIZE, Point, Rect, arrow_head, cubic_point,
         distance_to_segment, edge_curve, node_rect, to_screen,
     },
     layout,
@@ -35,7 +35,7 @@ impl EdgePath {
     }
 
     /// The path as straight pieces: the bezier cut into [`EDGE_HIT_SEGMENTS`], or the polyline.
-    fn pieces(&self) -> Vec<Point> {
+    pub(crate) fn pieces(&self) -> Vec<Point> {
         match self {
             EdgePath::Bezier(curve) => (0..=EDGE_HIT_SEGMENTS)
                 .map(|step| cubic_point(*curve, step as f32 / EDGE_HIT_SEGMENTS as f32))
@@ -44,10 +44,21 @@ impl EdgePath {
         }
     }
 
-    /// The end of the path and the direction it arrives in.
+    /// The end of the path and the direction it arrives in. For a bezier that is the direction of
+    /// the last stretch as long as the arrowhead, not the tangent at the very end: a curve that
+    /// bends sharply into a handle would otherwise get an arrowhead that points away from the
+    /// line drawn under it.
     fn arrival(&self) -> Option<(Point, Point)> {
         let (before, end) = match self {
-            EdgePath::Bezier([_, _, control_b, end]) => (*control_b, *end),
+            EdgePath::Bezier(curve) => {
+                let end = curve[3];
+                let steps = EDGE_HIT_SEGMENTS * 4;
+                let before = (1..=steps)
+                    .map(|step| cubic_point(*curve, 1. - step as f32 / steps as f32))
+                    .find(|p| (end.x - p.x).hypot(end.y - p.y) >= ARROW_LENGTH)
+                    .unwrap_or(curve[2]);
+                (before, end)
+            }
             EdgePath::Polyline(points) => match points.as_slice() {
                 [.., before, end] => (*before, *end),
                 _ => return None,
@@ -190,6 +201,30 @@ pub(crate) struct EdgeShape {
     pub path: EdgePath,
     pub arrow: [Point; 3],
     pub selected: bool,
+    /// Whether the task the edge leads to is running: dots travel along it.
+    pub active: bool,
+}
+
+/// The point `fraction` (0 to 1) of the way along the polyline `points`, measured by length.
+pub(crate) fn point_along(points: &[Point], fraction: f32) -> Option<Point> {
+    let length = |a: Point, b: Point| (b.x - a.x).hypot(b.y - a.y);
+    let total: f32 = points.windows(2).map(|p| length(p[0], p[1])).sum();
+    if !(total > 0.) {
+        return points.first().copied();
+    }
+    let mut left = fraction.clamp(0., 1.) * total;
+    for piece in points.windows(2) {
+        let piece_length = length(piece[0], piece[1]);
+        if left <= piece_length && piece_length > 0. {
+            let t = left / piece_length;
+            return Some(Point {
+                x: piece[0].x + (piece[1].x - piece[0].x) * t,
+                y: piece[0].y + (piece[1].y - piece[0].y) * t,
+            });
+        }
+        left -= piece_length;
+    }
+    points.last().copied()
 }
 
 /// The shapes of `paths`. Computed in world units and then mapped to the screen, so the
@@ -198,6 +233,7 @@ pub(crate) fn edge_shapes(
     paths: &[(Edge, EdgePath)],
     view: &Viewport,
     selection: Option<&Selection>,
+    is_active: &dyn Fn(&Edge) -> bool,
 ) -> Vec<EdgeShape> {
     paths
         .iter()
@@ -207,6 +243,7 @@ pub(crate) fn edge_shapes(
                 path: path.map(|world| to_screen(view, world)),
                 arrow: arrow_head(end, tangent).map(|world| to_screen(view, world)),
                 selected: selection == Some(&Selection::Edge(edge.clone())),
+                active: is_active(edge),
             })
         })
         .collect()
@@ -305,9 +342,39 @@ mod tests {
         assert_eq!(points.first(), Some(&Point { x: 240., y: 44. }));
         assert_eq!(points.last(), Some(&Point { x: 800., y: 44. }));
         // The arrow still arrives from the left, at the input handle.
-        let shapes = edge_shapes(&edge_paths(&d), &Viewport::default(), None);
+        let shapes = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false);
         assert_eq!(shapes[0].arrow[0], Point { x: 800., y: 44. });
         assert!(shapes[0].arrow[1].x < 800.);
+    }
+
+    #[test]
+    fn the_arrowhead_of_a_steep_bezier_points_along_the_line_drawn_into_the_handle() {
+        // Steep: 90 across, 184 up, as in a master with two sub tasks above and below.
+        let curve = [
+            Point { x: 0., y: 184. },
+            Point { x: 45., y: 184. },
+            Point { x: 45., y: 0. },
+            Point { x: 90., y: 0. },
+        ];
+        let (end, tangent) = EdgePath::Bezier(curve).arrival().unwrap();
+        assert_eq!(end, curve[3]);
+        // The last stretch rises: the end tangent alone would be exactly horizontal.
+        assert!(tangent.y < -1., "{tangent:?}");
+        assert!(tangent.x > 0., "{tangent:?}");
+    }
+
+    #[test]
+    fn point_along_measures_by_length() {
+        let line = [
+            Point { x: 0., y: 0. },
+            Point { x: 10., y: 0. },
+            Point { x: 10., y: 30. },
+        ];
+        assert_eq!(point_along(&line, 0.), Some(Point { x: 0., y: 0. }));
+        assert_eq!(point_along(&line, 0.25), Some(Point { x: 10., y: 0. }));
+        assert_eq!(point_along(&line, 0.5), Some(Point { x: 10., y: 10. }));
+        assert_eq!(point_along(&line, 1.), Some(Point { x: 10., y: 30. }));
+        assert_eq!(point_along(&[], 0.5), None);
     }
 
     #[test]

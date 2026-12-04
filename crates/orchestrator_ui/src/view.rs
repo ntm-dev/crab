@@ -9,7 +9,7 @@
 
 use crate::{
     MAX_ZOOM, MIN_ZOOM,
-    edge_paths::{EdgePath, EdgePathCache, EdgeShape, auto_place, edge_shapes},
+    edge_paths::{self, EdgePath, EdgePathCache, EdgeShape, auto_place, edge_shapes},
     edit::{Editing, Selection},
     events::{self, ChangeKind, DiagramEvents},
     geometry::{self, Rect, Size, fit, node_rect, to_screen},
@@ -22,9 +22,9 @@ use crate::{
     },
 };
 use gpui::{
-    App, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
+    App, BorderStyle, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Subscription, Task,
-    WeakEntity, Window, canvas, fill, point, size,
+    WeakEntity, Window, canvas, fill, outline, point, size,
 };
 use i18n::t;
 use orchestrator::{Diagram, DiagramStore, Edge, Node, Viewport};
@@ -571,14 +571,42 @@ fn paint_dots(bounds: Bounds<Pixels>, view: &Viewport, color: Hsla, window: &mut
     }
 }
 
-/// The edges, the selected one in the accent color, and the line of a connection being dragged
-/// (`preview`, in view coordinates).
+/// Dots travelling along an edge into a running task, and how many of them.
+const FLOW_DOTS: usize = 3;
+const FLOW_DOT_DIAMETER: f32 = 6.;
+/// Laps of the whole edge per second.
+const FLOW_SPEED: f32 = 0.6;
+/// Swells of the glow around a running card per second.
+const PULSE_SPEED: f32 = 0.8;
+
+/// The clock of the animations, in seconds since the first frame drawn.
+#[derive(Clone, Copy)]
+struct Motion {
+    phase: f32,
+}
+
+impl Motion {
+    fn now() -> Self {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        Self {
+            phase: START
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs_f32(),
+        }
+    }
+}
+
+/// The edges, the selected one in the accent color, the glow of the cards that are running, and
+/// the line of a connection being dragged (`preview`, in view coordinates).
 fn paint_edges(
     bounds: Bounds<Pixels>,
     edges: &[EdgeShape],
+    running_cards: &[Rect],
     preview: Option<[geometry::Point; 4]>,
     zoom: f32,
     palette: &Palette,
+    motion: Motion,
     window: &mut Window,
 ) {
     let at = |point: geometry::Point| bounds.origin + pixels(point);
@@ -604,7 +632,7 @@ fn paint_edges(
         }
     };
     for edge in edges {
-        let (color, width) = if edge.selected {
+        let (color, width) = if edge.selected || edge.active {
             (palette.edge_selected, EDGE_SELECTED_STROKE_WIDTH)
         } else {
             (palette.edge, EDGE_STROKE_WIDTH)
@@ -615,6 +643,43 @@ fn paint_edges(
         if let Ok(path) = arrow.build() {
             window.paint_path(path, color);
         }
+        if edge.active {
+            // Dots flowing from the source to the target, like xyflow's animated edges.
+            let pieces = edge.path.pieces();
+            let radius = FLOW_DOT_DIAMETER * zoom / 2.;
+            for dot in 0..FLOW_DOTS {
+                let fraction = (motion.phase * FLOW_SPEED + dot as f32 / FLOW_DOTS as f32).fract();
+                if let Some(center) = edge_paths::point_along(&pieces, fraction) {
+                    let origin = at(center) - gpui::point(px(radius), px(radius));
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(origin, size(px(radius * 2.), px(radius * 2.))),
+                            palette.flow_dot,
+                        )
+                        .corner_radii(px(radius)),
+                    );
+                }
+            }
+        }
+    }
+    for card in running_cards {
+        // A glow around the card that swells and fades.
+        let swell = (motion.phase * PULSE_SPEED * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+        let grow = (2. + 4. * swell) * zoom;
+        let outer = Bounds::new(
+            at(card.origin) - gpui::point(px(grow), px(grow)),
+            size(
+                px(card.size.width + grow * 2.),
+                px(card.size.height + grow * 2.),
+            ),
+        );
+        let mut glow = palette.flow_dot;
+        glow.a = 0.55 * (1. - swell) + 0.1;
+        window.paint_quad(
+            outline(outer, glow, BorderStyle::Solid)
+                .corner_radii(px((NODE_CORNER_RADIUS * zoom) + grow))
+                .border_widths(px(2. * zoom)),
+        );
     }
     if let Some(curve) = preview {
         stroke(
@@ -782,7 +847,26 @@ impl Render for DiagramView {
         let mut cache = std::mem::take(&mut self.edge_paths);
         let paths = cache.paths(&self.shown_diagram());
         self.edge_paths = cache;
-        let edges = edge_shapes(&paths, &view, self.selection());
+        let running_ids: Vec<String> = self
+            .diagram
+            .nodes
+            .iter()
+            .filter(|node| {
+                self.node_run(&node.id, cx)
+                    .is_some_and(|run| run.status == NodeStatus::Running)
+            })
+            .map(|node| node.id.clone())
+            .collect();
+        let edges = edge_shapes(&paths, &view, self.selection(), &|edge| {
+            running_ids.contains(&edge.to)
+        });
+        let running_cards: Vec<Rect> = self
+            .node_cards()
+            .iter()
+            .filter(|card| running_ids.contains(&card.id))
+            .map(|card| card.bounds)
+            .collect();
+        let animating = !running_cards.is_empty() && !cx.reduce_motion();
         let preview = self.connection_preview();
         let drawn_at = self.bounds.clone();
         let this = cx.entity().downgrade();
@@ -790,7 +874,19 @@ impl Render for DiagramView {
             move |bounds, _, _| drawn_at.set(bounds),
             move |bounds, _, window, _| {
                 paint_dots(bounds, &view, palette.dot, window);
-                paint_edges(bounds, &edges, preview, view.zoom, &palette, window);
+                paint_edges(
+                    bounds,
+                    &edges,
+                    &running_cards,
+                    preview,
+                    view.zoom,
+                    &palette,
+                    Motion::now(),
+                    window,
+                );
+                if animating {
+                    window.request_animation_frame();
+                }
                 // A pan follows the pointer and ends on release even outside the view.
                 let moving = this.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {

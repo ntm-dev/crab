@@ -74,6 +74,9 @@ pub struct Palette {
     pub edge: Hsla,
     /// The selected edge and the line of a connection being dragged.
     pub edge_selected: Hsla,
+    /// The dots flowing into a running task and the glow around its card: the color of the
+    /// "Running" status.
+    pub flow_dot: Hsla,
     pub field_background: Hsla,
     pub field_border: Hsla,
     pub node_background: Hsla,
@@ -93,6 +96,7 @@ impl Palette {
             dot: colors.border,
             edge: colors.text_muted,
             edge_selected: colors.border_focused,
+            flow_dot: cx.theme().status().info,
             field_background: colors.editor_background,
             field_border: colors.border,
             node_background: colors.elevated_surface_background,

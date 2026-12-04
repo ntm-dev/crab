@@ -57,7 +57,7 @@ pub const MAX_ZOOM: f32 = 3.0;
 const FIT_MAX_ZOOM: f32 = 1.0;
 const FIT_PADDING: f32 = 48.0;
 const EDGE_CURVATURE: f32 = 0.25;
-const ARROW_LENGTH: f32 = 10.0;
+pub(crate) const ARROW_LENGTH: f32 = 10.0;
 const ARROW_HALF_WIDTH: f32 = 5.0;
 
 fn point(x: f32, y: f32) -> Point {
