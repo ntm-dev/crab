@@ -1,4 +1,5 @@
 mod appearance;
+mod color_picker;
 mod edge_paths;
 mod edit;
 mod events;

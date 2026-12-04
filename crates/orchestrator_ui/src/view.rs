@@ -1804,11 +1804,42 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("diagram-settings").is_some(), "opened");
 
-        // The second swatch is the first background preset; the fourth, the third node color.
-        let background = cx.debug_bounds("diagram-setting-background-1").unwrap();
+        // The swatches open a color picker, one at a time. Its first preset is the first
+        // background preset; the third preset of the node colors is green.
+        assert!(cx.debug_bounds("color-picker").is_none());
+        let background = cx.debug_bounds("diagram-setting-background").unwrap();
         cx.simulate_click(background.center(), Modifiers::none());
-        let color = cx.debug_bounds("diagram-setting-node-color-3").unwrap();
-        cx.simulate_click(color.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_some(), "opened");
+        let preset = cx.debug_bounds("color-picker-preset-0").unwrap();
+        cx.simulate_click(preset.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.diagram.settings.background.clone())
+                .as_deref(),
+            Some("#f8fafc")
+        );
+        // Opening the other one closes this one (the open picker covers the other swatch, so
+        // the view is asked directly, as the swatch's click does).
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_picker(
+                crate::appearance::PickerTarget::DefaultNodeColor,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .editing
+                .picker
+                .as_ref()
+                .map(|open| open.target.clone())),
+            Some(crate::appearance::PickerTarget::DefaultNodeColor),
+            "only the second picker is open"
+        );
+        let preset = cx.debug_bounds("color-picker-preset-2").unwrap();
+        cx.simulate_click(preset.center(), Modifiers::none());
         cx.run_until_parked();
         let settings = view.read_with(cx, |view, _| view.diagram.settings.clone());
         assert_eq!(settings.background.as_deref(), Some("#f8fafc"));
@@ -1826,14 +1857,45 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(!view.read_with(cx, |view, _| view.diagram.settings.animation));
 
-        // The default swatch puts the theme's back.
-        let default = cx.debug_bounds("diagram-setting-background-0").unwrap();
+        // The picker's Default button puts the theme's back, and closes the picker.
+        let background = cx.debug_bounds("diagram-setting-background").unwrap();
+        cx.simulate_click(background.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("color-picker").map(|_| ()),
+            Some(()),
+            "one picker"
+        );
+        let default = cx.debug_bounds("color-picker-default").unwrap();
         cx.simulate_click(default.center(), Modifiers::none());
         cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |view, _| view.diagram.settings.background.clone()),
             None
         );
+        assert!(cx.debug_bounds("color-picker").is_none());
+
+        // Escape closes an open picker first, and then the settings.
+        let background = cx.debug_bounds("diagram-setting-background").unwrap();
+        cx.simulate_click(background.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_none(), "escape closes the picker");
+        assert!(cx.debug_bounds("diagram-settings").is_some(), "but not the settings");
+        // A click outside the picker closes it as well; the swatch itself toggles it.
+        cx.simulate_click(background.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_some());
+        cx.simulate_click(background.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_none(), "the swatch closes it");
+        cx.simulate_click(background.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(at(BACKGROUND.0, BACKGROUND.1), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_none(), "outside closes it");
 
         // Escape closes it, and the gear opens and closes it too.
         cx.simulate_keystrokes("escape");
@@ -1846,6 +1908,52 @@ pub(crate) mod tests {
         cx.simulate_click(gear.center(), Modifiers::none());
         cx.run_until_parked();
         assert!(cx.debug_bounds("diagram-settings").is_none(), "gear closes");
+    }
+
+    #[gpui::test]
+    async fn a_drag_across_the_color_square_is_drawn_live_and_saved_once(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let gear = cx.debug_bounds("diagram-settings-button").unwrap();
+        cx.simulate_click(gear.center(), Modifiers::none());
+        let button = cx.debug_bounds("diagram-setting-node-color").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        let square = cx.debug_bounds("color-picker-square").expect("the picker");
+        let none = Modifiers::none();
+        // The picker stands right under its swatch.
+        let picker = cx.debug_bounds("color-picker").unwrap();
+        assert!(picker.top() >= button.bottom());
+        assert!(picker.top() - button.bottom() < px(12.), "{picker:?} {button:?}");
+        assert!(picker.left() >= button.left() - px(1.));
+
+        let color =|cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.diagram.settings.node_color.clone())
+        };
+        assert_eq!(color(cx), None);
+        cx.simulate_mouse_down(square.origin + gpui::point(px(10.), px(10.)), gpui::MouseButton::Left, none);
+        let mut seen = vec![color(cx)];
+        for step in 1..=10 {
+            let offset = gpui::point(px(10. + step as f32 * 15.), px(10. + step as f32 * 8.));
+            cx.simulate_mouse_move(square.origin + offset, gpui::MouseButton::Left, none);
+            seen.push(color(cx));
+        }
+        cx.simulate_mouse_up(square.origin + gpui::point(px(160.), px(90.)), gpui::MouseButton::Left, none);
+        seen.dedup();
+        assert!(seen.len() > 3, "the diagram follows the pointer: {seen:?}");
+        assert!(seen.iter().all(Option::is_some));
+        assert_eq!(view.read_with(cx, |view, _| view.saves()), 0, "nothing written yet");
+
+        cx.executor().advance_clock(crate::interaction::SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.saves()), 1, "one write for the drag");
+        assert_eq!(on_disk(&directory, &id).settings.node_color, color(cx));
     }
 
     fn settle_window(cx: &mut VisualTestContext) {

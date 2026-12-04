@@ -6,6 +6,7 @@
 //! [`DiagramView::edit`], the one place that redraws and saves it.
 
 use crate::{
+    appearance::OpenPicker,
     edge_paths::edge_at,
     geometry::{
         NODE_SIZE, Point, Position, Size, clamp_node_size, connection_curve, handle_zone_at,
@@ -134,6 +135,8 @@ pub(crate) struct Editing {
     pub(crate) grip_hover: Option<String>,
     /// Whether the settings popover under the toolbar is open.
     pub(crate) settings_open: bool,
+    /// The color picker that is open under a swatch of the settings or the inspector.
+    pub(crate) picker: Option<OpenPicker>,
     /// Why the last connection was refused, shown under the toolbar.
     message: Option<SharedString>,
     message_timeout: Option<Task<()>>,
@@ -611,6 +614,10 @@ impl DiagramView {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         match keystroke.key.as_str() {
+            // The picker closes first; the settings it was opened from stay until the next one.
+            "escape" if !modifiers.modified() && self.editing.picker.is_some() => {
+                self.close_picker(cx)
+            }
             "escape" if !modifiers.modified() && self.editing.settings_open => {
                 self.close_settings(cx)
             }

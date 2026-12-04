@@ -1,19 +1,25 @@
 //! How a diagram and its nodes look beyond the theme: the colors and icons a node can be given,
 //! the diagram's background, default node color and animation switch, and the settings popover
-//! under the toolbar that changes them. Colors are `#rrggbb` strings picked from presets (see
-//! [`crate::style`]); every change goes through [`DiagramView::edit`], so it is saved like any
-//! other.
+//! under the toolbar that changes them. Colors are `#rrggbb` (`#rrggbbaa` with an alpha) strings
+//! chosen in a color picker (see [`crate::color_picker`]) that opens in a popover under a
+//! swatch, one at a time; every change goes through [`DiagramView::edit`], so it is saved like
+//! any other, after the usual short delay (a drag in the picker is one save).
 
 use crate::{
+    color_picker::{ColorPicker, ColorPickerEvent, NEUTRAL_PRESETS, color_face, hex_of},
     style::{
         BACKGROUND_PRESETS, COLOR_PRESETS, CONTROL_SEPARATOR_WIDTH, INSPECTOR_PADDING,
         INSPECTOR_WIDTH, Palette, SWATCH_SIZE,
     },
     view::DiagramView,
 };
-use gpui::{Context, Hsla, Stateful};
+use gpui::{
+    Bounds, Context, Entity, Hsla, MouseDownEvent, Pixels, Rgba, Stateful, Subscription, Window,
+    anchored, canvas, deferred,
+};
 use i18n::t;
 use orchestrator::{DiagramSettings, Node, is_valid_color};
+use std::{cell::Cell, rc::Rc};
 use ui::{Switch, SwitchLabelPosition, ToggleState, prelude::*};
 
 /// The icons a node can have: the key saved in the diagram and the icon it shows.
@@ -41,13 +47,37 @@ pub(crate) fn node_icon(key: &str) -> Option<IconName> {
         .map(|(_, icon)| *icon)
 }
 
-/// A `#rrggbb` string as a color. `None` for anything else.
+/// A `#rrggbb` or `#rrggbbaa` string as a color. `None` for anything else.
 pub(crate) fn parse_color(text: &str) -> Option<Hsla> {
     if !is_valid_color(text) {
         return None;
     }
     let value = u32::from_str_radix(&text[1..], 16).ok()?;
-    Some(gpui::rgb(value).into())
+    Some(if text.len() == 7 {
+        gpui::rgb(value)
+    } else {
+        gpui::rgba(value)
+    }
+    .into())
+}
+
+/// What a color picker changes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PickerTarget {
+    Background,
+    DefaultNodeColor,
+    /// The color of the node with this id.
+    NodeColor(String),
+}
+
+/// The one color picker that is open, under the swatch of what it changes.
+pub(crate) struct OpenPicker {
+    pub(crate) target: PickerTarget,
+    pub(crate) picker: Entity<ColorPicker>,
+    /// Where the swatch is, as last drawn: a press on it is not "outside" the picker, it is the
+    /// button that closes it.
+    anchor: Rc<Cell<Bounds<Pixels>>>,
+    _subscription: Subscription,
 }
 
 /// The color of a node: its own, else the diagram's default, else `None` (the theme's).
@@ -84,19 +114,9 @@ pub(crate) fn palette_with(settings: &DiagramSettings, mut palette: Palette) -> 
 
 /// What a [`swatch`] shows.
 pub(crate) enum Face {
-    Color(Hsla),
-    /// A dash: the default, or no icon.
+    /// A dash: no icon.
     Nothing,
     Icon(IconName),
-}
-
-impl Face {
-    /// A color swatch for a saved color; a missing or invalid one is the dash.
-    pub(crate) fn of_color(color: Option<&str>) -> Self {
-        color
-            .and_then(parse_color)
-            .map_or(Face::Nothing, Face::Color)
-    }
 }
 
 /// A small square to choose from, marked when chosen.
@@ -118,7 +138,6 @@ pub(crate) fn swatch(id: String, face: Face, chosen: bool, palette: &Palette) ->
             palette.controls_separator
         })
         .map(|swatch| match face {
-            Face::Color(color) => swatch.bg(color),
             Face::Nothing => swatch
                 .bg(palette.field_background)
                 .child(Icon::new(IconName::Dash).size(IconSize::XSmall)),
@@ -129,7 +148,10 @@ pub(crate) fn swatch(id: String, face: Face, chosen: bool, palette: &Palette) ->
 }
 
 /// A labeled row of choices.
-pub(crate) fn choice_row(label: SharedString, choices: Vec<Stateful<Div>>) -> Div {
+pub(crate) fn choice_row(
+    label: SharedString,
+    choices: impl IntoIterator<Item = impl IntoElement>,
+) -> Div {
     v_flex()
         .gap(px(INSPECTOR_PADDING / 2.))
         .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
@@ -158,14 +180,187 @@ impl DiagramView {
 
     pub(crate) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.editing.settings_open = !self.editing.settings_open;
+        if !self.editing.settings_open {
+            self.close_settings_picker();
+        }
         cx.notify();
     }
 
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
         if self.editing.settings_open {
             self.editing.settings_open = false;
+            self.close_settings_picker();
             cx.notify();
         }
+    }
+
+    /// Closes the picker of a setting: its swatch goes with the settings popover.
+    fn close_settings_picker(&mut self) {
+        if self.editing.picker.as_ref().is_some_and(|open| {
+            matches!(
+                open.target,
+                PickerTarget::Background | PickerTarget::DefaultNodeColor
+            )
+        }) {
+            self.editing.picker = None;
+        }
+    }
+
+    pub(crate) fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if self.editing.picker.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The saved color of what `target` changes.
+    fn color_of(&self, target: &PickerTarget) -> Option<&str> {
+        match target {
+            PickerTarget::Background => self.diagram.settings.background.as_deref(),
+            PickerTarget::DefaultNodeColor => self.diagram.settings.node_color.as_deref(),
+            PickerTarget::NodeColor(id) => self
+                .diagram
+                .nodes
+                .iter()
+                .find(|node| &node.id == id)
+                .and_then(|node| node.color.as_deref()),
+        }
+    }
+
+    /// Opens the picker for `target` under its swatch, or closes it if it is the one open.
+    /// Any other picker closes: there is only one.
+    pub(crate) fn toggle_picker(
+        &mut self,
+        target: PickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Focus the diagram, so `Escape` reaches it, and a field that had focus lets go.
+        window.focus(&self.focus_handle, cx);
+        if self
+            .editing
+            .picker
+            .as_ref()
+            .is_some_and(|open| open.target == target)
+        {
+            self.editing.picker = None;
+            cx.notify();
+            return;
+        }
+        let initial = self
+            .color_of(&target)
+            .and_then(parse_color)
+            .map(Hsla::to_rgb);
+        let presets: Vec<Rgba> = match target {
+            PickerTarget::Background => BACKGROUND_PRESETS.iter(),
+            _ => COLOR_PRESETS.iter(),
+        }
+        .chain(NEUTRAL_PRESETS.iter())
+        .filter_map(|hex| parse_color(hex).map(Hsla::to_rgb))
+        .collect();
+        let picker = cx.new(|cx| ColorPicker::new(initial, presets, window, cx));
+        let owner = target.clone();
+        let subscription = cx.subscribe(&picker, move |view, _, event: &ColorPickerEvent, cx| {
+            match event {
+                ColorPickerEvent::Changed(color) => view.apply_color(&owner, Some(hex_of(*color)), cx),
+                ColorPickerEvent::Reset => {
+                    view.apply_color(&owner, None, cx);
+                    view.close_picker(cx);
+                }
+                ColorPickerEvent::Close => view.close_picker(cx),
+            }
+        });
+        self.editing.picker = Some(OpenPicker {
+            target,
+            picker,
+            anchor: Rc::default(),
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Puts `color` where `target` says, through [`DiagramView::edit`]: drawn at once, saved
+    /// once the picking has paused.
+    fn apply_color(&mut self, target: &PickerTarget, color: Option<String>, cx: &mut Context<Self>) {
+        match target {
+            PickerTarget::Background => {
+                self.change_settings(|settings| settings.background = color, cx)
+            }
+            PickerTarget::DefaultNodeColor => {
+                self.change_settings(|settings| settings.node_color = color, cx)
+            }
+            PickerTarget::NodeColor(id) => self.set_node_color(id, color, cx),
+        }
+    }
+
+    /// A swatch showing the current color of `target` (a checkerboard for the default) that
+    /// opens the color picker in a popover under it.
+    pub(crate) fn color_button(
+        &self,
+        id: &'static str,
+        target: PickerTarget,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let current = self
+            .color_of(&target)
+            .and_then(parse_color)
+            .map(Hsla::to_rgb);
+        let open = self
+            .editing
+            .picker
+            .as_ref()
+            .filter(|open| open.target == target);
+        let toggled = target.clone();
+        let button = div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .size(px(SWATCH_SIZE))
+            .rounded_sm()
+            .cursor_pointer()
+            .border(px(if open.is_some() { 2. } else { CONTROL_SEPARATOR_WIDTH }))
+            .border_color(if open.is_some() {
+                palette.edge_selected
+            } else {
+                palette.controls_separator
+            })
+            .child(color_face(current, 2.))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.toggle_picker(toggled.clone(), window, cx)
+            }));
+        let wrapper = div().relative().size(px(SWATCH_SIZE)).child(button);
+        let Some(open) = open else {
+            return wrapper;
+        };
+        let measured = open.anchor.clone();
+        let anchor = open.anchor.clone();
+        wrapper
+            .child(
+                canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+            .child(
+                // An absolute element with no offset would sit after the swatch, in the flow.
+                div().absolute().top(px(SWATCH_SIZE + 4.)).left_0().child(
+                    deferred(
+                        anchored().snap_to_window_with_margin(px(8.)).child(
+                            div()
+                                .occlude()
+                                .on_mouse_down_out(cx.listener(
+                                    move |view, event: &MouseDownEvent, _, cx| {
+                                        if !anchor.get().contains(&event.position) {
+                                            view.close_picker(cx);
+                                        }
+                                    },
+                                ))
+                                .child(open.picker.clone()),
+                        ),
+                    )
+                    .with_priority(1),
+                ),
+            )
     }
 
     /// The popover under the toolbar, while it is open.
@@ -178,40 +373,18 @@ impl DiagramView {
             return None;
         }
         let settings = &self.diagram.settings;
-        let chosen = |choice: &Option<String>, current: &Option<String>| choice == current;
-
-        let background_choices = std::iter::once(None)
-            .chain(BACKGROUND_PRESETS.iter().map(|hex| Some(hex.to_string())))
-            .enumerate()
-            .map(|(index, choice)| {
-                swatch(
-                    format!("diagram-setting-background-{index}"),
-                    Face::of_color(choice.as_deref()),
-                    chosen(&choice, &settings.background),
-                    palette,
-                )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    let choice = choice.clone();
-                    view.change_settings(|settings| settings.background = choice, cx)
-                }))
-            })
-            .collect();
-        let node_color_choices = std::iter::once(None)
-            .chain(COLOR_PRESETS.iter().map(|hex| Some(hex.to_string())))
-            .enumerate()
-            .map(|(index, choice)| {
-                swatch(
-                    format!("diagram-setting-node-color-{index}"),
-                    Face::of_color(choice.as_deref()),
-                    chosen(&choice, &settings.node_color),
-                    palette,
-                )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    let choice = choice.clone();
-                    view.change_settings(|settings| settings.node_color = choice, cx)
-                }))
-            })
-            .collect();
+        let background = self.color_button(
+            "diagram-setting-background",
+            PickerTarget::Background,
+            palette,
+            cx,
+        );
+        let node_color = self.color_button(
+            "diagram-setting-node-color",
+            PickerTarget::DefaultNodeColor,
+            palette,
+            cx,
+        );
 
         let this = cx.entity().downgrade();
         let animation = Switch::new(
@@ -242,13 +415,13 @@ impl DiagramView {
                 .bg(palette.controls_background)
                 .border(px(CONTROL_SEPARATOR_WIDTH))
                 .border_color(palette.controls_separator)
-                .child(choice_row(t!("Background"), background_choices))
+                .child(choice_row(t!("Background"), [background]))
                 .child(
                     div()
                         .debug_selector(|| "diagram-setting-animation".into())
                         .child(animation),
                 )
-                .child(choice_row(t!("Default node color"), node_color_choices)),
+                .child(choice_row(t!("Default node color"), [node_color])),
         )
     }
 }
@@ -261,9 +434,13 @@ mod tests {
     fn colors_parse_only_as_six_hex_digits() {
         let pink = parse_color("#ff0072").unwrap();
         assert_eq!(pink, Hsla::from(gpui::rgb(0xff0072)));
-        for bad in ["", "ff0072", "#ff007", "#ff00720", "#gg0072", "red"] {
+        for bad in ["", "ff0072", "#ff007", "#ff00720", "#gg0072", "red", "#ff0072801"] {
             assert_eq!(parse_color(bad), None, "{bad}");
         }
+        assert_eq!(
+            parse_color("#ff007280"),
+            Some(Hsla::from(gpui::rgba(0xff007280)))
+        );
     }
 
     #[test]

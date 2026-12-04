@@ -3,9 +3,9 @@
 //! Each edit goes through [`DiagramView::edit`], so it is saved like any other change.
 
 use crate::{
-    appearance::{Face, NODE_ICONS, choice_row, swatch},
+    appearance::{Face, NODE_ICONS, PickerTarget, choice_row, swatch},
     style::{
-        COLOR_PRESETS, CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
+        CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
         INSPECTOR_PADDING, INSPECTOR_PROMPT_MAX_LINES, INSPECTOR_PROMPT_MIN_LINES, INSPECTOR_WIDTH,
         Palette,
     },
@@ -94,6 +94,14 @@ impl DiagramView {
             .selected()
             .and_then(|id| self.diagram.nodes.iter().find(|node| node.id == id))
             .cloned();
+        // The picker of a node's color goes when another node (or none) is selected.
+        let stale = matches!(
+            self.editing.picker.as_ref().map(|open| &open.target),
+            Some(PickerTarget::NodeColor(picked)) if node.as_ref().map(|node| &node.id) != Some(picked)
+        );
+        if stale {
+            self.editing.picker = None;
+        }
         match node {
             None => self.editing.inspector = None,
             Some(node)
@@ -151,23 +159,13 @@ impl DiagramView {
             })
             .collect();
 
-        let color_choices = std::iter::once(None)
-            .chain(COLOR_PRESETS.iter().map(|hex| Some(hex.to_string())))
-            .enumerate()
-            .map(|(index, choice)| {
-                let node_id = id.clone();
-                swatch(
-                    format!("diagram-inspector-color-{index}"),
-                    Face::of_color(choice.as_deref()),
-                    node.color == choice,
-                    palette,
-                )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.set_node_color(&node_id, choice.clone(), cx)
-                }))
-            })
-            .collect();
-        let icon_choices = std::iter::once(None)
+        let color_button = self.color_button(
+            "diagram-inspector-color",
+            PickerTarget::NodeColor(id.clone()),
+            palette,
+            cx,
+        );
+        let icon_choices: Vec<_> = std::iter::once(None)
             .chain(NODE_ICONS.iter().map(|(key, icon)| Some((*key, *icon))))
             .enumerate()
             .map(|(index, choice)| {
@@ -224,7 +222,7 @@ impl DiagramView {
                                 .children(agent_buttons),
                         ),
                 )
-                .child(choice_row(t!("Color"), color_choices))
+                .child(choice_row(t!("Color"), [color_button]))
                 .child(choice_row(t!("Icon"), icon_choices))
                 .child(field(t!("Prompt"), &inspector.prompt, palette))
                 .child(chat_buttons)
@@ -331,9 +329,29 @@ mod tests {
         };
         assert_eq!(node(cx), (None, None));
 
-        // The first swatch is the default; the second is the first preset, pink.
-        let pink = cx.debug_bounds("diagram-inspector-color-1").expect("pink");
+        // The swatch opens the picker; its first preset is pink.
+        let swatch = cx.debug_bounds("diagram-inspector-color").expect("swatch");
+        cx.simulate_click(swatch.center(), Modifiers::none());
+        cx.run_until_parked();
+        let pink = cx.debug_bounds("color-picker-preset-0").expect("pink");
         cx.simulate_click(pink.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(node(cx).0.as_deref(), Some("#ff0072"));
+        // A color with an alpha is saved as eight digits.
+        let alpha = cx.debug_bounds("color-picker-alpha").expect("alpha");
+        cx.simulate_mouse_down(alpha.origin, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(alpha.origin, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(node(cx).0.as_deref(), Some("#ff007200"));
+        let pink = cx.debug_bounds("color-picker-preset-0").expect("pink");
+        cx.simulate_click(pink.center(), Modifiers::none());
+        cx.run_until_parked();
+        // The swatch closes the picker again.
+        assert!(cx.debug_bounds("color-picker").is_some());
+        let swatch = cx.debug_bounds("diagram-inspector-color").expect("swatch");
+        cx.simulate_click(swatch.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_none());
         // The first icon is none; the second is "chat".
         let chat = cx.debug_bounds("diagram-inspector-icon-1").expect("chat");
         cx.simulate_click(chat.center(), Modifiers::none());
@@ -346,13 +364,30 @@ mod tests {
         assert_eq!(on_disk.nodes[0].icon.as_deref(), Some("chat"));
         assert_eq!(on_disk.nodes[1].color, None, "only the selected node");
 
-        // The first swatch of each row clears it again.
-        let default = cx.debug_bounds("diagram-inspector-color-0").unwrap();
+        // The picker's Default button and the first icon clear them again.
+        let swatch = cx.debug_bounds("diagram-inspector-color").unwrap();
+        cx.simulate_click(swatch.center(), Modifiers::none());
+        cx.run_until_parked();
+        let default = cx.debug_bounds("color-picker-default").unwrap();
         cx.simulate_click(default.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_none());
         let none = cx.debug_bounds("diagram-inspector-icon-0").unwrap();
         cx.simulate_click(none.center(), Modifiers::none());
         cx.run_until_parked();
         assert_eq!(node(cx), (None, None));
+
+        // Selecting another node closes a picker left open.
+        let swatch = cx.debug_bounds("diagram-inspector-color").unwrap();
+        cx.simulate_click(swatch.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_some());
+        view.update(cx, |view, cx| {
+            view.select(Some(crate::Selection::Node("build".into())), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_none());
+        assert!(cx.debug_bounds("diagram-inspector").is_some());
     }
 
     #[gpui::test]

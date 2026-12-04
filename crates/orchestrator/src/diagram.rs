@@ -40,7 +40,7 @@ pub struct Diagram {
     pub settings: DiagramSettings,
 }
 
-/// How the whole diagram looks. Colors are `#rrggbb` strings; `None` means the theme's.
+/// How the whole diagram looks. Colors are `#rrggbb` strings (`#rrggbbaa` with an alpha); `None` means the theme's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiagramSettings {
@@ -115,9 +115,9 @@ impl Node {
     }
 }
 
-/// Whether `color` is `#` and six hex digits.
+/// Whether `color` is `#` and six hex digits, or eight when it has an alpha (`#rrggbbaa`).
 pub fn is_valid_color(color: &str) -> bool {
-    color.len() == 7
+    matches!(color.len(), 7 | 9)
         && color.starts_with('#')
         && color[1..].chars().all(|digit| digit.is_ascii_hexdigit())
 }
@@ -768,6 +768,22 @@ mod tests {
             (Some(300.), Some(MIN_NODE_HEIGHT))
         );
         assert_eq!(nodes[3].width, None);
+    }
+
+    #[test]
+    fn colors_are_six_digits_or_eight_with_alpha() {
+        for good in ["#ff0072", "#FF0072", "#ff007280", "#00000000"] {
+            assert!(is_valid_color(good), "{good}");
+        }
+        for bad in ["", "#", "#fff", "#ff007", "#ff00728", "#ff0072801", "ff0072", "#gg0072"] {
+            assert!(!is_valid_color(bad), "{bad}");
+        }
+        let mut diagram = Diagram::new("Alpha");
+        diagram.settings.background = Some("#0f172a80".into());
+        diagram.settings.node_color = Some("#0f172a8".into());
+        diagram.sanitize();
+        assert_eq!(diagram.settings.background.as_deref(), Some("#0f172a80"));
+        assert_eq!(diagram.settings.node_color, None);
     }
 
     #[test]
