@@ -6,7 +6,9 @@
 //! Pure diagram geometry on `f32`. A [`Viewport`] maps world to screen as
 //! `screen = world * zoom + (x, y)`.
 
-use orchestrator::{Diagram, Node, Viewport};
+use orchestrator::{
+    Diagram, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, Node, Viewport,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
@@ -202,11 +204,60 @@ pub fn fit(nodes: &[Node], area: Size) -> Viewport {
     )
 }
 
+/// A node's size in world units: the one it was resized to, else [`NODE_SIZE`]. A stored size
+/// that is not finite is the default, one outside the resize limits is clamped, so nothing is
+/// ever drawn at it.
+pub fn node_size(node: &Node) -> Size {
+    let (width, height) = node.size();
+    Size { width, height }
+}
+
+/// `size` kept within the resize limits.
+pub fn clamp_node_size(size: Size) -> Size {
+    Size {
+        width: size.width.clamp(MIN_NODE_WIDTH, MAX_NODE_WIDTH),
+        height: size.height.clamp(MIN_NODE_HEIGHT, MAX_NODE_HEIGHT),
+    }
+}
+
 pub fn node_rect(node: &Node) -> Rect {
     Rect {
         origin: point(node.x, node.y),
-        size: NODE_SIZE,
+        size: node_size(node),
     }
+}
+
+/// Side of the square grip in a card's bottom right corner that resizes it, in screen pixels.
+pub const RESIZE_GRIP: f32 = 14.0;
+
+/// The grip's screen bounds on the card at `origin` / `size` (screen pixels). On a card
+/// zoomed out small it shrinks to a third of the card, so it never reaches the output handle.
+pub fn resize_grip_bounds(origin: Point, size: Size) -> Rect {
+    let side = RESIZE_GRIP.min(size.width / 3.0).min(size.height / 3.0);
+    Rect {
+        origin: point(origin.x + size.width - side, origin.y + size.height - side),
+        size: Size {
+            width: side,
+            height: side,
+        },
+    }
+}
+
+/// The node whose resize grip is under `screen`: the topmost node whose body is there (see
+/// [`node_at`]), when the point is in the corner. The grip beats the body.
+pub fn resize_grip_at(diagram: &Diagram, view: &Viewport, screen: Point) -> Option<String> {
+    let id = node_at(diagram, view, screen)?;
+    let node = diagram.nodes.iter().find(|node| node.id == id)?;
+    let world = node_rect(node);
+    let origin = to_screen(view, world.origin);
+    let grip = resize_grip_bounds(
+        origin,
+        Size {
+            width: world.size.width * view.zoom,
+            height: world.size.height * view.zoom,
+        },
+    );
+    (screen.x >= grip.origin.x && screen.y >= grip.origin.y).then_some(id)
 }
 
 /// Screen position of a node's input handle (left edge middle) or output handle (right).
@@ -432,6 +483,10 @@ mod tests {
             prompt: String::new(),
             x,
             y,
+            color: None,
+            icon: None,
+            width: None,
+            height: None,
         }
     }
 
@@ -442,6 +497,7 @@ mod tests {
             nodes,
             edges: Vec::new(),
             viewport: Viewport::default(),
+            settings: Default::default(),
         }
     }
 
@@ -553,6 +609,89 @@ mod tests {
         let body = pt(20.0 + 100.0, 30.0 + 20.0);
         assert_eq!(node_at(&d, &v, body).as_deref(), Some("a"));
         assert_eq!(output_handle_at(&d, &v, body), None);
+    }
+
+    #[test]
+    fn a_node_is_drawn_at_its_own_size_or_the_default() {
+        let mut n = node("a", 10.0, 20.0);
+        assert_eq!(node_size(&n), NODE_SIZE);
+        n.width = Some(300.0);
+        n.height = Some(120.0);
+        assert_eq!(
+            node_rect(&n),
+            Rect {
+                origin: pt(10.0, 20.0),
+                size: Size {
+                    width: 300.0,
+                    height: 120.0
+                }
+            }
+        );
+        n.width = Some(f32::NAN);
+        n.height = Some(5000.0);
+        assert_eq!(node_size(&n).width, NODE_SIZE.width);
+        assert_eq!(node_size(&n).height, MAX_NODE_HEIGHT);
+    }
+
+    #[test]
+    fn hit_tests_and_handles_follow_a_resized_node() {
+        let mut big = node("a", 0.0, 0.0);
+        big.width = Some(400.0);
+        big.height = Some(200.0);
+        let d = diagram(vec![big]);
+        let v = Viewport::default();
+        assert_eq!(node_at(&d, &v, pt(350.0, 150.0)).as_deref(), Some("a"));
+        assert_eq!(node_at(&d, &v, pt(401.0, 150.0)), None);
+        assert_eq!(
+            output_handle_at(&d, &v, pt(400.0, 100.0)).as_deref(),
+            Some("a")
+        );
+        assert_eq!(output_handle_at(&d, &v, pt(NODE_SIZE.width, 44.0)), None);
+        let bounds = fit(
+            &d.nodes,
+            Size {
+                width: 496.0,
+                height: 296.0,
+            },
+        );
+        assert_eq!(
+            bounds.zoom, 1.0,
+            "400 x 200 plus 48 px margins fits 496 x 296"
+        );
+    }
+
+    #[test]
+    fn the_grip_beats_the_body_in_the_bottom_right_corner_only() {
+        let d = diagram(vec![node("a", 0.0, 0.0)]);
+        let v = Viewport::default();
+        let grip = |x: f32, y: f32| resize_grip_at(&d, &v, pt(x, y));
+        assert_eq!(
+            grip(NODE_SIZE.width - 3.0, NODE_SIZE.height - 3.0).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            grip(NODE_SIZE.width - RESIZE_GRIP - 1.0, NODE_SIZE.height - 3.0),
+            None
+        );
+        assert_eq!(
+            grip(NODE_SIZE.width - 3.0, NODE_SIZE.height - RESIZE_GRIP - 1.0),
+            None
+        );
+        assert_eq!(
+            grip(NODE_SIZE.width + 3.0, NODE_SIZE.height - 3.0),
+            None,
+            "outside"
+        );
+        // The output handle at the right middle is not the grip.
+        assert_eq!(grip(NODE_SIZE.width, NODE_SIZE.height / 2.0), None);
+        // Zoomed out, the grip shrinks and stays clear of the handle.
+        let far = view(0.0, 0.0, 0.2);
+        let card = NODE_SIZE.height * 0.2;
+        assert_eq!(
+            resize_grip_at(&d, &far, pt(47.0, card - 1.0)).as_deref(),
+            Some("a")
+        );
+        assert_eq!(resize_grip_at(&d, &far, pt(47.0, card / 2.0)), None);
     }
 
     #[test]

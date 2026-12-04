@@ -13,7 +13,10 @@ pub mod diagram;
 pub mod diagram_store;
 mod node_task;
 
-pub use diagram::{Diagram, DiagramError, Edge, Node, Viewport};
+pub use diagram::{
+    Diagram, DiagramError, DiagramSettings, Edge, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT,
+    MIN_NODE_WIDTH, Node, Viewport, is_valid_color,
+};
 pub use diagram_store::{DiagramStore, DiagramSummary, LoadError, diagrams_directory};
 pub use node_task::{NodeBrief, brief_for_node, explain_prompt, render_task};
 

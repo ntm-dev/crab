@@ -36,7 +36,43 @@ pub struct Diagram {
     pub edges: Vec<Edge>,
     #[serde(default)]
     pub viewport: Viewport,
+    #[serde(default, skip_serializing_if = "DiagramSettings::is_default")]
+    pub settings: DiagramSettings,
 }
+
+/// How the whole diagram looks. Colors are `#rrggbb` strings; `None` means the theme's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiagramSettings {
+    /// Canvas background.
+    pub background: Option<String>,
+    /// Whether edges flow and running nodes glow.
+    pub animation: bool,
+    /// Color of nodes that have none of their own.
+    pub node_color: Option<String>,
+}
+
+impl Default for DiagramSettings {
+    fn default() -> Self {
+        Self {
+            background: None,
+            animation: true,
+            node_color: None,
+        }
+    }
+}
+
+impl DiagramSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Smallest and largest size a node can be resized to, in world units.
+pub const MIN_NODE_WIDTH: f32 = 160.;
+pub const MIN_NODE_HEIGHT: f32 = 64.;
+pub const MAX_NODE_WIDTH: f32 = 640.;
+pub const MAX_NODE_HEIGHT: f32 = 400.;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
@@ -51,6 +87,51 @@ pub struct Node {
     pub x: f32,
     #[serde(default)]
     pub y: f32,
+    /// `#rrggbb`; `None` means the diagram's default node color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// A key of the view's icon list; an unknown key shows no icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Size in world units; `None` means [`NODE_WIDTH`] / [`NODE_HEIGHT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+}
+
+impl Node {
+    /// Width and height in world units: the stored size, or the default for a part that is
+    /// unset or out of the limits.
+    pub fn size(&self) -> (f32, f32) {
+        let pick = |stored: Option<f32>, default: f32, min: f32, max: f32| match stored {
+            Some(value) if value.is_finite() => value.clamp(min, max),
+            _ => default,
+        };
+        (
+            pick(self.width, NODE_WIDTH, MIN_NODE_WIDTH, MAX_NODE_WIDTH),
+            pick(self.height, NODE_HEIGHT, MIN_NODE_HEIGHT, MAX_NODE_HEIGHT),
+        )
+    }
+}
+
+/// Whether `color` is `#` and six hex digits.
+pub fn is_valid_color(color: &str) -> bool {
+    color.len() == 7
+        && color.starts_with('#')
+        && color[1..].chars().all(|digit| digit.is_ascii_hexdigit())
+}
+
+fn clean_color(color: &mut Option<String>) {
+    if color.as_deref().is_some_and(|text| !is_valid_color(text)) {
+        *color = None;
+    }
+}
+
+fn clean_size(size: &mut Option<f32>, min: f32, max: f32) {
+    if size.is_some_and(|value| !value.is_finite() || value < min || value > max) {
+        *size = None;
+    }
 }
 
 /// `from` runs before `to`.
@@ -119,6 +200,20 @@ impl Diagram {
             nodes: Vec::new(),
             edges: Vec::new(),
             viewport: Viewport::default(),
+            settings: DiagramSettings::default(),
+        }
+    }
+
+    /// Drops what a hand-edited file can hold that the view cannot draw: colors that are not
+    /// `#rrggbb`, and sizes that are not finite or are outside the resize limits. The dropped
+    /// value falls back to the default.
+    pub fn sanitize(&mut self) {
+        clean_color(&mut self.settings.background);
+        clean_color(&mut self.settings.node_color);
+        for node in &mut self.nodes {
+            clean_color(&mut node.color);
+            clean_size(&mut node.width, MIN_NODE_WIDTH, MAX_NODE_WIDTH);
+            clean_size(&mut node.height, MIN_NODE_HEIGHT, MAX_NODE_HEIGHT);
         }
     }
 
@@ -156,6 +251,10 @@ impl Diagram {
             prompt: String::new(),
             x,
             y,
+            color: None,
+            icon: None,
+            width: None,
+            height: None,
         });
         id
     }
@@ -314,14 +413,21 @@ impl Diagram {
         }
         let workflow = self.unchecked_workflow();
         let mut positions = Vec::new();
-        for (column, layer) in workflow.layers().iter().enumerate() {
-            for (row, id) in layer.iter().enumerate() {
-                positions.push((
-                    id.to_string(),
-                    MARGIN + column as f32 * (NODE_WIDTH + COLUMN_GAP),
-                    MARGIN + row as f32 * (NODE_HEIGHT + ROW_GAP),
-                ));
+        let mut x = MARGIN;
+        for layer in workflow.layers() {
+            let mut y = MARGIN;
+            let mut column_width = 0f32;
+            for id in layer {
+                let (width, height) = self
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == id)
+                    .map_or((NODE_WIDTH, NODE_HEIGHT), Node::size);
+                positions.push((id.to_string(), x, y));
+                y += height + ROW_GAP;
+                column_width = column_width.max(width);
             }
+            x += column_width + COLUMN_GAP;
         }
         for (id, x, y) in positions {
             if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
@@ -462,6 +568,19 @@ mod tests {
     }
 
     #[test]
+    fn auto_layout_leaves_room_for_resized_nodes() {
+        let (mut diagram, ids) = diagram_with(&["a", "b", "c"]);
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        diagram.connect(&ids[0], &ids[2]).unwrap();
+        diagram.nodes[0].width = Some(500.);
+        diagram.nodes[1].height = Some(300.);
+        diagram.auto_layout();
+        let nodes = &diagram.nodes;
+        assert!(nodes[1].x >= nodes[0].x + 500., "next column clears the wide node");
+        assert!(nodes[2].y >= nodes[1].y + 300., "next row clears the tall node");
+    }
+
+    #[test]
     fn auto_laid_out_nodes_do_not_overlap_at_the_size_the_view_draws_them() {
         // The diagram view draws every node 240 x 88 (`orchestrator_ui::NODE_SIZE`). Written out
         // here, not taken from the layout constants, so the test checks the layout against the
@@ -536,6 +655,10 @@ mod tests {
                 prompt: String::new(),
                 x: index as f32 * 7.,
                 y: 3.,
+                color: None,
+                icon: None,
+                width: None,
+                height: None,
             })
             .collect();
         diagram.edges = edges
@@ -571,6 +694,80 @@ mod tests {
         let mut laid_out = duplicate.clone();
         laid_out.auto_layout();
         assert_eq!(laid_out.nodes, duplicate.nodes, "left as it is");
+    }
+
+    #[test]
+    fn an_old_file_loads_with_default_appearance_and_writes_back_unchanged() {
+        let old = r#"{"id":"d","title":"Old","nodes":[{"id":"a","title":"A","x":1.0,"y":2.0}]}"#;
+        let diagram: Diagram = serde_json::from_str(old).unwrap();
+        assert_eq!(diagram.settings, DiagramSettings::default());
+        assert!(diagram.settings.animation);
+        let node = &diagram.nodes[0];
+        assert_eq!(
+            (&node.color, &node.icon, node.width, node.height),
+            (&None, &None, None, None)
+        );
+        let written = serde_json::to_string(&diagram).unwrap();
+        for key in ["settings", "color", "icon", "width", "height"] {
+            assert!(!written.contains(key), "{key} written: {written}");
+        }
+    }
+
+    #[test]
+    fn appearance_round_trips_and_partial_settings_keep_the_other_defaults() {
+        let mut diagram = Diagram::new("Look");
+        diagram.add_node("a", 0., 0.);
+        diagram.settings.animation = false;
+        diagram.settings.background = Some("#101820".into());
+        diagram.nodes[0].width = Some(300.);
+        diagram.nodes[0].icon = Some("chat".into());
+        let back: Diagram =
+            serde_json::from_str(&serde_json::to_string(&diagram).unwrap()).unwrap();
+        assert_eq!(back, diagram);
+
+        let partial: Diagram =
+            serde_json::from_str(r##"{"id":"d","title":"T","settings":{"node_color":"#3b82f6"}}"##)
+                .unwrap();
+        assert!(partial.settings.animation);
+        assert_eq!(partial.settings.node_color.as_deref(), Some("#3b82f6"));
+    }
+
+    #[test]
+    fn sanitizing_drops_bad_colors_and_sizes_and_keeps_good_ones() {
+        let mut diagram = Diagram::new("Bad");
+        for title in ["a", "b", "c", "d"] {
+            diagram.add_node(title, 0., 0.);
+        }
+        diagram.settings.background = Some("red".into());
+        diagram.settings.node_color = Some("#abcdef".into());
+        diagram.nodes[0].color = Some("#12345".into());
+        diagram.nodes[1].color = Some("#GG0000".into());
+        diagram.nodes[2].color = Some("#ff0072".into());
+        diagram.nodes[0].width = Some(f32::NAN);
+        diagram.nodes[0].height = Some(f32::INFINITY);
+        diagram.nodes[1].width = Some(10.);
+        diagram.nodes[1].height = Some(9000.);
+        diagram.nodes[2].width = Some(300.);
+        diagram.nodes[2].height = Some(MIN_NODE_HEIGHT);
+        diagram.nodes[3].width = Some(-5.);
+        diagram.sanitize();
+        assert_eq!(diagram.settings.background, None);
+        assert_eq!(diagram.settings.node_color.as_deref(), Some("#abcdef"));
+        let nodes = &diagram.nodes;
+        assert_eq!(
+            (&nodes[0].color, nodes[0].width, nodes[0].height),
+            (&None, None, None)
+        );
+        assert_eq!(
+            (&nodes[1].color, nodes[1].width, nodes[1].height),
+            (&None, None, None)
+        );
+        assert_eq!(nodes[2].color.as_deref(), Some("#ff0072"));
+        assert_eq!(
+            (nodes[2].width, nodes[2].height),
+            (Some(300.), Some(MIN_NODE_HEIGHT))
+        );
+        assert_eq!(nodes[3].width, None);
     }
 
     #[test]

@@ -243,6 +243,7 @@ fn is_missing(error: &anyhow::Error) -> bool {
 impl DiagramView {
     pub fn new(mut diagram: Diagram, store: DiagramStore, cx: &mut Context<Self>) -> Self {
         diagram.viewport = sanitize_viewport(diagram.viewport);
+        diagram.sanitize();
         sanitize_nodes(&mut diagram.nodes);
         Self {
             written: Written::of(&diagram),
@@ -779,6 +780,25 @@ fn render_card(
         .children(run.map(|run| render_run_badges(&card.id, run, zoom, cx)))
 }
 
+/// The square grip in the bottom right corner of a card that resizes it, drawn over the diagram
+/// (not inside the card) where [`geometry::resize_grip_at`] hit tests.
+fn render_resize_grip(card: &NodeCard, palette: &Palette) -> impl IntoElement {
+    let grip = geometry::resize_grip_bounds(card.bounds.origin, card.bounds.size);
+    let id = format!("diagram-resize-{}", card.id);
+    div()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(move || id.clone())
+        .absolute()
+        .left(px(grip.origin.x))
+        .top(px(grip.origin.y))
+        .size(px(grip.size.width))
+        .cursor_nwse_resize()
+        .rounded_sm()
+        .bg(palette.handle_fill)
+        .border_1()
+        .border_color(palette.handle_border)
+}
+
 /// Zoom in, zoom out and fit, as in xyflow's `Controls`. The panel occludes the diagram, so a
 /// press on it neither pans nor clears the selection.
 fn render_controls(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
@@ -943,9 +963,26 @@ impl Render for DiagramView {
             _ => None,
         };
         let hover = match &self.editing.gesture {
-            Some(Gesture::MoveNode(_)) => None,
+            Some(Gesture::MoveNode(_) | Gesture::ResizeNode(_)) => None,
             _ => self.editing.hover.clone(),
         };
+        // The grip shows on the selected node, on the one the pointer is in the corner of, and
+        // on the one being resized.
+        let resizing = match &self.editing.gesture {
+            Some(Gesture::ResizeNode(resize)) => Some(resize.id.as_str()),
+            _ => None,
+        };
+        let grip_cards = self.node_cards();
+        let grips: Vec<_> = grip_cards
+            .iter()
+            .filter(|card| {
+                resizing == Some(card.id.as_str())
+                    || (resizing.is_none()
+                        && (self.selected() == Some(card.id.as_str())
+                            || self.editing.grip_hover.as_deref() == Some(card.id.as_str())))
+            })
+            .map(|card| render_resize_grip(card, &palette))
+            .collect();
         let all_cards = self.node_cards();
         let handles: Vec<_> = all_cards
             .iter()
@@ -985,6 +1022,7 @@ impl Render for DiagramView {
             )
             .children(cards)
             .children(handles)
+            .children(grips)
             .child(render_controls(&palette, cx))
             .child(self.render_side(&palette, cx))
     }

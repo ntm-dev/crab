@@ -7,8 +7,8 @@
 use crate::{
     edit::Selection,
     geometry::{
-        ARROW_LENGTH, EDGE_HIT_SEGMENTS, EDGE_HIT_TOLERANCE, NODE_SIZE, Point, Rect, arrow_head, cubic_point,
-        distance_to_segment, edge_curve, node_rect, to_screen,
+        ARROW_LENGTH, EDGE_HIT_SEGMENTS, EDGE_HIT_TOLERANCE, Point, Rect, arrow_head, cubic_point,
+        distance_to_segment, edge_curve, node_rect, node_size, to_screen,
     },
     layout,
 };
@@ -255,7 +255,7 @@ pub(crate) fn auto_place(diagram: &mut Diagram) {
     let nodes: Vec<(String, crate::geometry::Size)> = diagram
         .nodes
         .iter()
-        .map(|node| (node.id.clone(), NODE_SIZE))
+        .map(|node| (node.id.clone(), node_size(node)))
         .collect();
     let edges: Vec<(String, String)> = diagram
         .edges
@@ -281,6 +281,10 @@ mod tests {
             prompt: String::new(),
             x,
             y,
+            color: None,
+            icon: None,
+            width: None,
+            height: None,
         }
     }
 
@@ -298,6 +302,7 @@ mod tests {
             nodes,
             edges,
             viewport: Viewport::default(),
+            settings: Default::default(),
         }
     }
 

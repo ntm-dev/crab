@@ -1,4 +1,5 @@
 //! Changing a diagram from its view: adding a node at the middle of the view, dragging a node,
+//! resizing it by the grip in its bottom right corner (drawn live, written once on release),
 //! dragging from an output handle to an input handle to connect two nodes, selecting a node or
 //! an edge, deleting the selection with `Delete` or `Backspace`, and undoing the last deleted
 //! node with `Cmd-Z` (`Ctrl-Z` off macOS). Every change to the diagram goes through
@@ -7,8 +8,9 @@
 use crate::{
     edge_paths::edge_at,
     geometry::{
-        NODE_SIZE, Point, Position, Size, connection_curve, handle_zone_at, input_handle_at,
-        node_at, node_rect, output_handle_at, to_screen, to_world,
+        NODE_SIZE, Point, Position, Size, clamp_node_size, connection_curve, handle_zone_at,
+        input_handle_at, node_at, node_rect, node_size, output_handle_at, resize_grip_at,
+        to_screen, to_world,
     },
     inspector::Inspector,
     interaction::CLICK_SLOP,
@@ -40,6 +42,32 @@ pub(crate) enum Gesture {
     /// A press on a node's output handle: a line follows the pointer (`cursor`, in view
     /// coordinates) until it is dropped on an input handle.
     Connect { from: String, cursor: Point },
+    /// A press on a node's resize grip: the node's size follows the pointer.
+    ResizeNode(NodeResize),
+}
+
+/// A node being resized by its bottom right corner.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NodeResize {
+    pub(crate) id: String,
+    pressed_at: Point,
+    /// The node's size when the press began, in world units.
+    start: Size,
+    zoom: f32,
+    /// Where the node's size is drawn while it is dragged, in world units. The diagram keeps the
+    /// old size until the release, so a save made in between writes that one.
+    live: Option<Size>,
+}
+
+impl NodeResize {
+    /// The size with the pointer at `position`: the distance on screen divided by the zoom,
+    /// kept within the resize limits.
+    fn resized_to(&self, position: Point) -> Size {
+        clamp_node_size(Size {
+            width: self.start.width + (position.x - self.pressed_at.x) / self.zoom,
+            height: self.start.height + (position.y - self.pressed_at.y) / self.zoom,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +130,8 @@ pub(crate) struct Editing {
     /// The node and side (`Left` or `Right`) whose edge the pointer is at: only that edge shows
     /// its connection handle.
     pub(crate) hover: Option<(String, Position)>,
+    /// The node whose resize grip the pointer is on.
+    pub(crate) grip_hover: Option<String>,
     /// Why the last connection was refused, shown under the toolbar.
     message: Option<SharedString>,
     message_timeout: Option<Task<()>>,
@@ -362,6 +392,19 @@ impl DiagramView {
             cx.notify();
             return true;
         }
+        if let Some(id) = resize_grip_at(&self.diagram, &view, position)
+            && let Some(node) = self.diagram.nodes.iter().find(|node| node.id == id)
+        {
+            self.editing.gesture = Some(Gesture::ResizeNode(NodeResize {
+                id: id.clone(),
+                pressed_at: position,
+                start: node_size(node),
+                zoom: view.zoom,
+                live: None,
+            }));
+            self.select(Some(Selection::Node(id)), cx);
+            return true;
+        }
         if let Some(id) = node_at(&self.diagram, &view, position)
             && let Some(node) = self.diagram.nodes.iter().find(|node| node.id == id)
         {
@@ -394,8 +437,10 @@ impl DiagramView {
     /// when it changed.
     pub(crate) fn hover_at(&mut self, position: Point, cx: &mut Context<Self>) {
         let hover = handle_zone_at(&self.diagram, &self.diagram.viewport, position);
-        if hover != self.editing.hover {
+        let grip = resize_grip_at(&self.diagram, &self.diagram.viewport, position);
+        if hover != self.editing.hover || grip != self.editing.grip_hover {
             self.editing.hover = hover;
+            self.editing.grip_hover = grip;
             cx.notify();
         }
     }
@@ -415,6 +460,12 @@ impl DiagramView {
                     drag.live = Some(moved);
                     cx.notify();
                 }
+                true
+            }
+            Some(Gesture::ResizeNode(resize)) => {
+                // Only drawn while dragging; written once, on release, by `end_gesture`.
+                resize.live = Some(resize.resized_to(position));
+                cx.notify();
                 true
             }
         }
@@ -441,6 +492,21 @@ impl DiagramView {
                     cx,
                 );
             }
+            Some(Gesture::ResizeNode(resize)) => {
+                // A press that never moved only selected the node.
+                let Some(size) = resize.live else {
+                    return;
+                };
+                self.edit(
+                    |diagram| {
+                        if let Some(node) = diagram.nodes.iter_mut().find(|n| n.id == resize.id) {
+                            node.width = Some(size.width);
+                            node.height = Some(size.height);
+                        }
+                    },
+                    cx,
+                );
+            }
             Some(Gesture::Connect { from, .. }) => {
                 let target = position.and_then(|position| {
                     input_handle_at(&self.diagram, &self.diagram.viewport, position)
@@ -460,22 +526,36 @@ impl DiagramView {
     }
 
     /// The diagram as it is drawn: during a node drag the dragged node stands where the pointer
-    /// put it, everywhere else this is the diagram itself.
+    /// put it, during a resize it has the size the pointer gave it, everywhere else this is the
+    /// diagram itself.
     pub(crate) fn shown_diagram(&self) -> Cow<'_, Diagram> {
-        let Some(Gesture::MoveNode(NodeMove {
-            id,
-            live: Some(live),
-            ..
-        })) = &self.editing.gesture
-        else {
-            return Cow::Borrowed(&self.diagram);
-        };
-        let mut shown = self.diagram.clone();
-        if let Some(node) = shown.nodes.iter_mut().find(|node| &node.id == id) {
-            node.x = live.x;
-            node.y = live.y;
+        match &self.editing.gesture {
+            Some(Gesture::MoveNode(NodeMove {
+                id,
+                live: Some(live),
+                ..
+            })) => {
+                let mut shown = self.diagram.clone();
+                if let Some(node) = shown.nodes.iter_mut().find(|node| &node.id == id) {
+                    node.x = live.x;
+                    node.y = live.y;
+                }
+                Cow::Owned(shown)
+            }
+            Some(Gesture::ResizeNode(NodeResize {
+                id,
+                live: Some(live),
+                ..
+            })) => {
+                let mut shown = self.diagram.clone();
+                if let Some(node) = shown.nodes.iter_mut().find(|node| &node.id == id) {
+                    node.width = Some(live.width);
+                    node.height = Some(live.height);
+                }
+                Cow::Owned(shown)
+            }
+            _ => Cow::Borrowed(&self.diagram),
         }
-        Cow::Owned(shown)
     }
 
     /// The line from a connection's output handle to the pointer, in view coordinates.
@@ -523,7 +603,9 @@ mod tests {
     use gpui::{
         AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px,
     };
-    use orchestrator::DiagramStore;
+    use orchestrator::{
+        DiagramStore, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT, MIN_NODE_WIDTH,
+    };
 
     fn pt(x: f32, y: f32) -> Point {
         Point { x, y }
@@ -775,6 +857,132 @@ mod tests {
         );
         let shown = diagram_of(&view, cx);
         assert_eq!((shown.nodes[1].x, shown.nodes[1].y), (400., 200.));
+    }
+
+    fn plan_size(diagram: &Diagram) -> (Option<f32>, Option<f32>) {
+        (diagram.nodes[0].width, diagram.nodes[0].height)
+    }
+
+    #[gpui::test]
+    async fn dragging_the_corner_grip_resizes_the_node_and_saves_once_on_release(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = two_nodes();
+        diagram.viewport = Viewport {
+            x: 0.,
+            y: 0.,
+            zoom: 2.,
+        };
+        let id = diagram.id.clone();
+        let (view, cx, disk, _directory) = open(diagram, cx);
+        let none = Modifiers::none();
+
+        // "plan" covers (0, 0) to (480, 176) on screen at zoom 2: its grip is at the corner.
+        cx.simulate_mouse_move(at(470., 166.), None, none);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("diagram-resize-plan").is_some(),
+            "grip on hover"
+        );
+        assert!(cx.debug_bounds("diagram-resize-build").is_none());
+
+        cx.simulate_mouse_down(at(470., 166.), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(530., 196.), MouseButton::Left, none);
+        cx.run_until_parked();
+        // Drawn at the new size, kept at the old one on the diagram until the release.
+        assert_eq!(plan_size(&diagram_of(&view, cx)), (None, None));
+        let card = cx.debug_bounds("diagram-node-plan").unwrap();
+        assert_eq!((card.size.width, card.size.height), (px(540.), px(206.)));
+        let shown = view.read_with(cx, |view, _| view.shown_diagram().into_owned());
+        let paths = crate::edge_paths::edge_paths(&shown);
+        match &paths[0].1 {
+            crate::edge_paths::EdgePath::Bezier([start, ..]) => {
+                assert_eq!(*start, pt(270., 51.5), "the edge leaves the resized card")
+            }
+            other => panic!("{other:?}"),
+        }
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(plan_size(&disk.load(&id).unwrap()), (None, None));
+
+        cx.simulate_mouse_up(at(530., 196.), MouseButton::Left, none);
+        cx.run_until_parked();
+        // (60, 30) screen pixels is (30, 15) world units at zoom 2.
+        assert_eq!(plan_size(&diagram_of(&view, cx)), (Some(270.), Some(103.)));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string))
+                .as_deref(),
+            Some("plan")
+        );
+        wait_for_save(cx);
+        assert_eq!(
+            plan_size(&disk.load(&id).unwrap()),
+            (Some(270.), Some(103.))
+        );
+    }
+
+    #[gpui::test]
+    async fn a_resize_is_clamped_to_the_limits(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let (view, cx, _disk, _directory) = open(diagram, cx);
+
+        drag((233., 81.), &[(-500., -500.)], cx);
+        assert_eq!(
+            plan_size(&diagram_of(&view, cx)),
+            (Some(MIN_NODE_WIDTH), Some(MIN_NODE_HEIGHT))
+        );
+
+        // The grip moved with the corner.
+        let corner = (MIN_NODE_WIDTH - 7., MIN_NODE_HEIGHT - 7.);
+        drag(corner, &[(5000., 5000.)], cx);
+        assert_eq!(
+            plan_size(&diagram_of(&view, cx)),
+            (Some(MAX_NODE_WIDTH), Some(MAX_NODE_HEIGHT))
+        );
+    }
+
+    #[gpui::test]
+    async fn pressing_the_grip_without_moving_selects_without_resizing(cx: &mut TestAppContext) {
+        let (view, cx, _disk, _directory) = open(two_nodes(), cx);
+        cx.simulate_click(at(233., 81.), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(plan_size(&diagram_of(&view, cx)), (None, None));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string))
+                .as_deref(),
+            Some("plan")
+        );
+        assert!(
+            cx.debug_bounds("diagram-resize-plan").is_some(),
+            "selected shows its grip"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_viewport_save_does_not_put_back_a_size_another_view_saved(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let id = diagram.id.clone();
+        let (view, cx, disk, directory) = open(diagram, cx);
+        // Another window resized "plan" on disk.
+        DiagramStore::new(directory.path().to_path_buf())
+            .update(&id, |on_disk| on_disk.nodes[0].width = Some(333.))
+            .unwrap();
+
+        view.update(cx, |view, cx| {
+            view.set_viewport(
+                Viewport {
+                    x: 9.,
+                    y: 9.,
+                    zoom: 1.,
+                },
+                cx,
+            )
+        });
+        wait_for_save(cx);
+
+        let on_disk = disk.load(&id).unwrap();
+        assert_eq!(on_disk.viewport.x, 9.);
+        assert_eq!(on_disk.nodes[0].width, Some(333.));
     }
 
     #[gpui::test]

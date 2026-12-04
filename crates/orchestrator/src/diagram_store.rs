@@ -193,8 +193,9 @@ fn valid_id(id: &str) -> bool {
 fn read_diagram(path: &Path, expected_id: &str) -> Result<Diagram> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let diagram: Diagram = serde_json::from_str(&text)
+    let mut diagram: Diagram = serde_json::from_str(&text)
         .with_context(|| format!("{} is not a diagram", path.display()))?;
+    diagram.sanitize();
     ensure!(
         diagram.id == expected_id,
         "id does not match file name ({} in {}.json)",
@@ -213,6 +214,24 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = DiagramStore::new(directory.path().join("diagrams"));
         (directory, store)
+    }
+
+    #[test]
+    fn loading_sanitizes_a_hand_edited_file() {
+        let (directory, store) = store();
+        let mut diagram = Diagram::new("Edited");
+        diagram.add_node("a", 0., 0.);
+        diagram.nodes[0].width = Some(300.);
+        store.save(&diagram).unwrap();
+        let path = directory
+            .path()
+            .join("diagrams")
+            .join(format!("{}.json", diagram.id));
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"width\": 300.0", "\"width\": 99999.0");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(store.load(&diagram.id).unwrap().nodes[0].width, None);
     }
 
     #[test]
