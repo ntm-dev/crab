@@ -4,7 +4,7 @@
 //! The arithmetic is in pure functions; the handlers at the end apply it to a [`DiagramView`].
 
 use crate::{
-    geometry::{Point, zoom_at},
+    geometry::{Point, node_at, zoom_at},
     view::DiagramView,
 };
 use gpui::{
@@ -121,6 +121,12 @@ impl DiagramView {
         self.pan = None;
         if !self.press_on_diagram(position, cx) {
             self.pan = Some(Pan::new(position, self.diagram.viewport));
+        }
+        // A double click on a node opens its task's chat (see [`crate::run`]).
+        if event.click_count >= 2
+            && let Some(id) = node_at(&self.diagram, &self.diagram.viewport, position)
+        {
+            self.open_node_chat(&id, window, cx);
         }
     }
 

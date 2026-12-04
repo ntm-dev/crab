@@ -16,6 +16,12 @@ pub const NODE_WIDTH: f32 = 240.;
 /// Height of a node as the diagram view draws it, in world units. [`Diagram::auto_layout`] spaces
 /// rows by it.
 pub const NODE_HEIGHT: f32 = 88.;
+/// What a run started from a diagram records as its [`crate::Run::source`]: `diagram:<id>`. The
+/// app finds a diagram's latest run by it.
+pub fn run_source(diagram_id: &str) -> String {
+    format!("diagram:{diagram_id}")
+}
+
 const COLUMN_GAP: f32 = 80.;
 const ROW_GAP: f32 = 24.;
 const MARGIN: f32 = 20.;

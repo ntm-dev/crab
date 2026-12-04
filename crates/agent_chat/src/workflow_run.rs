@@ -55,24 +55,40 @@ pub(crate) struct Driver {
     _subscriptions: Vec<Subscription>,
 }
 
-fn show(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>) {
+pub(crate) fn show(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>) {
     workspace.show_toast(
         Toast::new(NotificationId::unique::<WorkflowToast>(), message).autohide(),
         cx,
     );
 }
 
-fn runs_directory() -> PathBuf {
+pub(crate) fn runs_directory() -> PathBuf {
     crate::note_blocks::notes_directory().join("workflow_runs")
 }
 
 fn agent_for(task: &TaskSpec, cx: &App) -> Option<AgentKind> {
-    match task.agent.as_deref().map(str::to_ascii_lowercase).as_deref() {
-        Some("claude") => Some(AgentKind::Claude),
-        Some("codex") => Some(AgentKind::Codex),
-        Some("opencode") => Some(AgentKind::Opencode),
-        Some(_) => None,
+    match task.agent.as_deref() {
+        Some(name) => agent_named(name),
         None => AgentChatSettings::get_global(cx).agents().first().copied(),
+    }
+}
+
+/// The agent a task names, in any case: `claude`, `codex` or `opencode`.
+fn agent_named(name: &str) -> Option<AgentKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "claude" => Some(AgentKind::Claude),
+        "codex" => Some(AgentKind::Codex),
+        "opencode" => Some(AgentKind::Opencode),
+        _ => None,
+    }
+}
+
+/// The name a task gives to run on `kind`, as [`agent_named`] reads it.
+pub(crate) fn agent_id(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Claude => "claude",
+        AgentKind::Codex => "codex",
+        AgentKind::Opencode => "opencode",
     }
 }
 
@@ -223,6 +239,16 @@ pub(crate) fn run_workflow(
             return;
         }
     };
+    start_new_run(workspace, run, cx);
+}
+
+/// Starts a run that has not been saved yet, after checking that every task's agent is
+/// available, and says so. Returns `None`, with a toast saying why, when an agent is missing.
+pub(crate) fn start_new_run(
+    workspace: &mut Workspace,
+    run: Run,
+    cx: &mut Context<Workspace>,
+) -> Option<Entity<Driver>> {
     if let Some(task) = run
         .workflow
         .tasks
@@ -238,7 +264,7 @@ pub(crate) fn run_workflow(
             .to_string(),
             cx,
         );
-        return;
+        return None;
     }
     let run_path = runs_directory().join(format!("{}.json", uuid::Uuid::new_v4()));
     let total = run.workflow.tasks.len();
@@ -253,7 +279,7 @@ pub(crate) fn run_workflow(
         .to_string(),
         cx,
     );
-    start_driver(workspace, run, run_path, cx);
+    Some(start_driver(workspace, run, run_path, cx))
 }
 
 /// Carries on with the last workflow that was left unfinished, for instance when Crab was closed.
@@ -303,7 +329,7 @@ fn start_driver(
     run: Run,
     run_path: PathBuf,
     cx: &mut Context<Workspace>,
-) {
+) -> Entity<Driver> {
     let project = workspace.project().clone();
     let store = store_for(workspace, cx);
     let weak = cx.entity().downgrade();
@@ -336,6 +362,7 @@ fn start_driver(
             .detach();
         }
     });
+    driver
 }
 
 /// How often the requests a coordinator left are looked at.
@@ -587,6 +614,7 @@ pub(crate) fn show_workflow_status(
 }
 
 /// The run to show: the one being carried out, or else the latest one saved.
+#[derive(Clone)]
 pub(crate) enum StatusSource {
     Live(Entity<Driver>),
     Saved(Box<Run>),
@@ -601,6 +629,16 @@ pub(crate) fn current_source(cx: &App) -> Option<StatusSource> {
         Some(driver) => Some(StatusSource::Live(driver)),
         None => Run::latest(&runs_directory()).map(|(_, run)| StatusSource::Saved(Box::new(run))),
     }
+}
+
+/// The latest run being carried out that `matches`, if any.
+pub(crate) fn live_driver(cx: &App, matches: impl Fn(&Run) -> bool) -> Option<Entity<Driver>> {
+    cx.try_global::<Drivers>()?
+        .0
+        .iter()
+        .rev()
+        .find(|driver| matches(&driver.read(cx).run))
+        .cloned()
 }
 
 impl StatusSource {
@@ -823,6 +861,18 @@ mod tests {
         assert!(prompt.contains("workflow.toml"));
         assert!(prompt.contains("```toml\nname = \"Add login\""));
         assert!(prompt.ends_with("Specification:\n\nUsers can log in"));
+    }
+
+    #[test]
+    fn every_agent_id_names_its_own_agent() {
+        for kind in AgentKind::ALL {
+            assert_eq!(agent_named(agent_id(kind)), Some(kind), "{kind:?}");
+            assert_eq!(
+                agent_named(&agent_id(kind).to_ascii_uppercase()),
+                Some(kind)
+            );
+        }
+        assert_eq!(agent_named("gemini"), None);
     }
 
     #[test]

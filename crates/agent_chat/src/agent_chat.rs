@@ -17,6 +17,7 @@ mod thread_bundle;
 mod trace_line;
 mod turn_history;
 mod usage_rings;
+mod workflow_api;
 mod workflow_canvas;
 mod workflow_run;
 
@@ -26,6 +27,10 @@ pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
 pub use commit_message::{
     commit_message_agent_label, commit_message_menu, generate_commit_message,
+};
+pub use workflow_api::{
+    RunHandle, open_task_chat, run_diagram, run_for_diagram, run_loaded_workflow,
+    workflow_agent_ids,
 };
 
 use command_palette_hooks::CommandPaletteFilter;

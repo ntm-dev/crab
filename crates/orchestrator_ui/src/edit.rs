@@ -187,7 +187,7 @@ impl DiagramView {
         self.editing.message.as_ref()
     }
 
-    fn show_message(&mut self, message: SharedString, cx: &mut Context<Self>) {
+    pub(crate) fn show_message(&mut self, message: SharedString, cx: &mut Context<Self>) {
         self.editing.message = Some(message);
         self.editing.message_timeout = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(MESSAGE_TIMEOUT).await;

@@ -8315,6 +8315,7 @@ dependencies = [
 name = "orchestrator_ui"
 version = "0.1.0"
 dependencies = [
+ "agent_chat",
  "anyhow",
  "editor",
  "fs",
@@ -8324,6 +8325,7 @@ dependencies = [
  "orchestrator",
  "paths",
  "project",
+ "remote_connection",
  "serde_json",
  "settings",
  "tempfile",

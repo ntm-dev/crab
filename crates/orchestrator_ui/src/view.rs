@@ -11,10 +11,11 @@ use crate::{
     edit::{Editing, Selection},
     geometry::{self, Rect, Size, arrow_head, edge_curve, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
+    run::{NodeRun, Running, card_border, render_run_badges},
     style::{
         CONTROL_BUTTON_SIZE, CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, DOT_DIAMETER, DOT_GAP,
         EDGE_SELECTED_STROKE_WIDTH, EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH, HANDLE_DIAMETER,
-        MIN_DOT_SPACING, NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_PADDING, Palette, node_border,
+        MIN_DOT_SPACING, NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_PADDING, Palette,
     },
 };
 use gpui::{
@@ -33,7 +34,7 @@ use workspace::{
     notifications::NotificationId,
 };
 
-/// Where a node stands in a run. Drawn from Task 8 on.
+/// Where a node stands in a run (see [`crate::run`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeStatus {
     Idle,
@@ -190,8 +191,11 @@ pub struct DiagramView {
     /// Shared with the background task that writes the diagram.
     store: Arc<DiagramStore>,
     pub(crate) focus_handle: FocusHandle,
-    /// Shows a toast when a save fails. Unset until the view is added to a workspace.
-    workspace: Option<WeakEntity<Workspace>>,
+    /// Shows a toast when a save fails, and starts runs. Unset until the view is added to a
+    /// workspace.
+    pub(crate) workspace: Option<WeakEntity<Workspace>>,
+    /// The run shown on the nodes, and how a new one starts (see [`crate::run`]).
+    pub(crate) running: Running,
     /// The selection, the gesture under way, the inspector and the rest of [`crate::edit`].
     pub(crate) editing: Editing,
     /// A press of the left button on the background, until it is released. Driven by the
@@ -217,6 +221,7 @@ impl DiagramView {
             store: Arc::new(store),
             focus_handle: cx.focus_handle(),
             workspace: None,
+            running: Running::default(),
             editing: Editing::default(),
             pan: None,
             bounds: Rc::default(),
@@ -477,8 +482,15 @@ fn render_handle(
     }
 }
 
-fn render_card(card: &NodeCard, zoom: f32, selected: bool, palette: &Palette, cx: &App) -> Div {
-    let (border_color, border_width) = node_border(selected, cx);
+fn render_card(
+    card: &NodeCard,
+    zoom: f32,
+    selected: bool,
+    run: Option<&NodeRun>,
+    palette: &Palette,
+    cx: &App,
+) -> Div {
+    let (border_color, border_width) = card_border(selected, run.map(|run| run.status), cx);
     let border_width = border_width * zoom;
     div()
         .debug_selector(|| format!("diagram-node-{}", card.id))
@@ -504,6 +516,7 @@ fn render_card(card: &NodeCard, zoom: f32, selected: bool, palette: &Palette, cx
                 .line_clamp(2)
                 .child(card.title.clone()),
         )
+        .children(run.map(|run| render_run_badges(&card.id, run, zoom, cx)))
         .child(render_handle(card, zoom, border_width, palette, true))
         .child(render_handle(card, zoom, border_width, palette, false))
 }
@@ -627,7 +640,8 @@ impl Render for DiagramView {
             .iter()
             .map(|card| {
                 let selected = self.selected() == Some(card.id.as_str());
-                render_card(card, view.zoom, selected, &palette, cx)
+                let run = self.node_run(&card.id, cx);
+                render_card(card, view.zoom, selected, run.as_ref(), &palette, cx)
             })
             .collect();
 

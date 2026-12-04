@@ -3,6 +3,7 @@ pub mod geometry;
 mod inspector;
 mod interaction;
 mod panel;
+mod run;
 pub mod style;
 mod toolbar;
 mod view;

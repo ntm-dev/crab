@@ -297,6 +297,10 @@ pub struct TaskResult {
 pub struct Run {
     pub workflow: Workflow,
     pub states: BTreeMap<String, TaskState>,
+    /// Where the run was started from, such as [`diagram::run_source`] for a diagram. Runs saved
+    /// before this field existed, and runs of a TOML file, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl Run {
@@ -323,7 +327,11 @@ impl Run {
                 )
             })
             .collect();
-        Ok(Self { workflow, states })
+        Ok(Self {
+            workflow,
+            states,
+            source: None,
+        })
     }
 
     fn spec(&self, id: &str) -> Result<&TaskSpec> {
@@ -424,6 +432,13 @@ impl Run {
         Self::saved_runs(directory)
             .into_iter()
             .find(|(_, run)| !run.is_finished())
+    }
+
+    /// The most recent run in `directory` whose [`Run::source`] is `source`, if any.
+    pub fn latest_from(directory: &Path, source: &str) -> Option<(std::path::PathBuf, Run)> {
+        Self::saved_runs(directory)
+            .into_iter()
+            .find(|(_, run)| run.source.as_deref() == Some(source))
     }
 
     /// Every readable run in `directory`, newest first.
@@ -854,6 +869,79 @@ depends_on = ["api", "ui"]
         assert_eq!(found, interrupted);
         std::fs::write(directory.path().join("junk.json"), "{").unwrap();
         assert!(Run::latest_unfinished(directory.path()).is_some());
+    }
+
+    #[test]
+    fn an_old_run_file_without_source_still_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("old.json");
+        // Written before runs knew where they came from.
+        std::fs::write(
+            &path,
+            r#"{"workflow":{"name":"w","task":[{"id":"a","prompt":"p"}]},
+               "states":{"a":{"status":"ready","attempts":0}}}"#,
+        )
+        .unwrap();
+        let old = Run::load(&path).unwrap();
+        assert_eq!(old.source, None);
+        assert_eq!(old.status("a"), Some(Status::Ready));
+
+        // A run without a source is written as before, without the field.
+        old.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("source"), "{text}");
+
+        let mut tagged = old.clone();
+        tagged.source = Some(crate::diagram::run_source("abc123"));
+        tagged.save(&path).unwrap();
+        assert_eq!(
+            Run::load(&path).unwrap().source.as_deref(),
+            Some("diagram:abc123")
+        );
+    }
+
+    #[test]
+    fn the_latest_run_from_a_source_is_found() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        let one_source = "diagram:one";
+        assert!(Run::latest_from(directory.path(), one_source).is_none());
+
+        let tagged = |source: Option<&str>| {
+            let mut run = run();
+            run.source = source.map(str::to_string);
+            run
+        };
+        let older = tagged(Some(one_source));
+        older.save(&path("older.json")).unwrap();
+        let mut newer = tagged(Some(one_source));
+        newer.start("api").unwrap();
+        newer.save(&path("newer.json")).unwrap();
+        tagged(Some("diagram:two"))
+            .save(&path("other.json"))
+            .unwrap();
+        tagged(None).save(&path("untagged.json")).unwrap();
+        std::fs::write(path("junk.json"), "{").unwrap();
+        // Oldest to newest: older, newer, then the runs of other sources.
+        let now = std::time::SystemTime::now();
+        for (age, name) in [
+            (40, "older.json"),
+            (30, "newer.json"),
+            (20, "other.json"),
+            (10, "untagged.json"),
+        ] {
+            std::fs::File::options()
+                .write(true)
+                .open(path(name))
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+
+        let (found_at, found) = Run::latest_from(directory.path(), one_source).unwrap();
+        assert!(found_at.ends_with("newer.json"));
+        assert_eq!(found, newer);
+        assert!(Run::latest_from(directory.path(), "diagram:three").is_none());
     }
 
     #[test]

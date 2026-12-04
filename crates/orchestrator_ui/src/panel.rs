@@ -87,7 +87,11 @@ pub fn open_diagram(
         return Ok(());
     }
     let diagram = store.load(id)?;
-    let view = cx.new(|cx| DiagramView::new(diagram, store, cx));
+    let view = cx.new(|cx| {
+        let mut view = DiagramView::new(diagram, store, cx);
+        view.follow_agent_chat(cx);
+        view
+    });
     workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
     Ok(())
 }

@@ -1,6 +1,6 @@
-//! The column in the top right corner of a diagram: the toolbar ("Add node", "Fit view",
-//! "Auto layout"), under it the message of a refused connection, and under that the inspector
-//! of the selected node. Each part occludes the diagram, so a press on it neither pans nor
+//! The column in the top right corner of a diagram: the toolbar ("Run", "Add node", "Fit view",
+//! "Auto layout"), under it the message of a refused connection or run, and under that the
+//! inspector of the selected node. Each part occludes the diagram, so a press on it neither pans nor
 //! changes the selection; the gaps between them do not.
 
 use crate::{
@@ -12,6 +12,10 @@ use i18n::t;
 use ui::prelude::*;
 
 fn render_toolbar(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
+    let run = Button::new("diagram-run", t!("Run"))
+        .label_size(LabelSize::Small)
+        .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::Small))
+        .on_click(cx.listener(|view, _, window, cx| view.run_diagram(window, cx)));
     let add_node = Button::new("diagram-add-node", t!("Add node"))
         .label_size(LabelSize::Small)
         .on_click(cx.listener(|view, _, _, cx| view.add_node(cx)));
@@ -28,6 +32,7 @@ fn render_toolbar(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
         .bg(palette.controls_background)
         .border(px(CONTROL_SEPARATOR_WIDTH))
         .border_color(palette.controls_separator)
+        .child(div().debug_selector(|| "diagram-run".into()).child(run))
         .child(
             div()
                 .debug_selector(|| "diagram-add-node".into())
