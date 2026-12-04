@@ -7,7 +7,10 @@ use crate::{
     geometry::{Point, node_at, zoom_at},
     view::DiagramView,
 };
-use gpui::{Context, MouseDownEvent, MouseMoveEvent, PinchEvent, Pixels, ScrollWheelEvent, Window};
+use gpui::{
+    Context, MouseButton, MouseDownEvent, MouseMoveEvent, PinchEvent, Pixels, ScrollWheelEvent,
+    Window,
+};
 use orchestrator::Viewport;
 use std::time::Duration;
 
@@ -123,7 +126,13 @@ impl DiagramView {
         }
     }
 
+    /// Follows the pointer during a pan. A move with the left button up means the release
+    /// happened where the view could not see it: the pan ends there.
     pub(crate) fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.pan = None;
+            return;
+        }
         let position = self.local(event.position);
         if let Some(viewport) = self.pan.as_mut().and_then(|pan| pan.moved_to(position)) {
             self.set_viewport(viewport, cx);
@@ -206,6 +215,27 @@ mod tests {
             (local, node_at(&view.diagram, &view.viewport(), local))
         });
         assert_eq!(inside, (pt(60., 30.), Some("plan".to_string())));
+    }
+
+    #[gpui::test]
+    async fn a_move_with_no_button_held_ends_the_pan(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let none = Modifiers::none();
+        let (x, y) = BACKGROUND;
+
+        // The button went up outside the window, so no release arrived.
+        cx.simulate_mouse_down(at(x, y), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(x + 50., y + 20.), None, none);
+        cx.simulate_mouse_move(at(x + 80., y + 40.), MouseButton::Left, none);
+
+        assert_eq!(
+            view.read_with(cx, |view, _| (view.viewport(), view.pan)),
+            (Viewport::default(), None)
+        );
     }
 
     #[gpui::test]

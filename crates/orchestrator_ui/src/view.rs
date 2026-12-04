@@ -17,8 +17,8 @@ use crate::{
 };
 use gpui::{
     App, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Task, WeakEntity,
-    Window, canvas, fill, point, size,
+    MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Subscription, Task,
+    WeakEntity, Window, canvas, fill, point, size,
 };
 use i18n::t;
 use orchestrator::{Diagram, DiagramStore, Viewport};
@@ -163,14 +163,18 @@ fn save_error_message(error: &anyhow::Error) -> SharedString {
     )
 }
 
-/// Writes the view's copy of a diagram and returns the title on disk. The title is not the
-/// view's to change: the panel renames through the store while the tab keeps the copy it opened
-/// with. A diagram whose file is gone, deleted from the panel, is not written back.
-fn save_keeping_title(store: &DiagramStore, mut diagram: Diagram) -> anyhow::Result<String> {
-    let on_disk = store.load(&diagram.id)?;
-    diagram.title = on_disk.title;
-    store.save(&diagram)?;
-    Ok(diagram.title)
+/// Writes the parts of a diagram the view owns (viewport, nodes, edges) and returns the title on
+/// disk. The title is not the view's: the panel renames through the store while the tab keeps
+/// the copy it opened with. [`DiagramStore::update`] reads and writes under the store's lock, so
+/// a rename cannot slip in between. A diagram whose file is gone, deleted from the panel, is not
+/// written back.
+fn write_owned_fields(store: &DiagramStore, diagram: &Diagram) -> anyhow::Result<String> {
+    let updated = store.update(&diagram.id, |on_disk| {
+        on_disk.viewport = diagram.viewport;
+        on_disk.nodes = diagram.nodes.clone();
+        on_disk.edges = diagram.edges.clone();
+    })?;
+    Ok(updated.title)
 }
 
 pub struct DiagramView {
@@ -188,8 +192,10 @@ pub struct DiagramView {
     /// coordinates; hit tests and zoom anchors need them inside the view.
     pub(crate) bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The save waiting for the viewport to stay still for [`SAVE_DELAY`]. Each change replaces
-    /// it, which drops (cancels) the one before.
+    /// it, which drops (cancels) the one before. Set from a change until its write is done, so
+    /// closing the view or quitting in between writes at once instead.
     pending_save: Option<Task<()>>,
+    _flush_on_quit: Subscription,
     #[cfg(test)]
     saves: usize,
 }
@@ -206,8 +212,21 @@ impl DiagramView {
             pan: None,
             bounds: Rc::default(),
             pending_save: None,
+            _flush_on_quit: cx.on_app_quit(|view, _| {
+                view.flush_pending_save();
+                async {}
+            }),
             #[cfg(test)]
             saves: 0,
+        }
+    }
+
+    /// Writes a change still waiting for [`SAVE_DELAY`] right away, on this thread. Runs when
+    /// the view goes away (its tab closed) or the app quits, when the waiting task would be
+    /// dropped with the change unsaved. A failure is logged: there is no view left to show it.
+    fn flush_pending_save(&mut self) {
+        if self.pending_save.take().is_some() {
+            write_owned_fields(&self.store, &self.diagram).log_err();
         }
     }
 
@@ -279,7 +298,7 @@ impl DiagramView {
                 return;
             };
             let saved = cx
-                .background_spawn(async move { save_keeping_title(&store, diagram) })
+                .background_spawn(async move { write_owned_fields(&store, &diagram) })
                 .await;
             this.update(cx, |this, cx| this.finish_save(saved, cx)).ok();
         }));
@@ -318,6 +337,12 @@ impl DiagramView {
     #[cfg(test)]
     fn saves(&self) -> usize {
         self.saves
+    }
+}
+
+impl Drop for DiagramView {
+    fn drop(&mut self) {
+        self.flush_pending_save();
     }
 }
 
@@ -912,6 +937,55 @@ pub(crate) mod tests {
         cx.executor().advance_clock(SAVE_DELAY * 4);
         cx.run_until_parked();
         assert_eq!(saves(cx), 1, "nothing changed since");
+    }
+
+    /// Opens `diagram` in a view without a window, applies `change`, drops the view before the
+    /// save delay has passed, and returns the diagram as shown and as on disk.
+    fn closed_right_after(
+        diagram: Diagram,
+        change: impl FnOnce(&mut DiagramView, &mut Context<DiagramView>),
+        cx: &mut TestAppContext,
+    ) -> (Diagram, Diagram) {
+        init(cx);
+        let id = diagram.id.clone();
+        let (directory, store) = saved(&diagram);
+        let view = cx.new(|cx| DiagramView::new(diagram, store, cx));
+        let shown = view.update(cx, |view, cx| {
+            change(view, cx);
+            view.diagram.clone()
+        });
+        drop(view);
+        cx.update(|_| {});
+        cx.run_until_parked();
+        let on_disk = DiagramStore::new(directory.path().to_path_buf())
+            .load(&id)
+            .unwrap();
+        (shown, on_disk)
+    }
+
+    #[gpui::test]
+    fn a_pan_pending_when_the_view_closes_is_written_at_once(cx: &mut TestAppContext) {
+        let moved = Viewport {
+            x: 70.,
+            y: -30.,
+            zoom: 1.5,
+        };
+        let (shown, on_disk) =
+            closed_right_after(two_nodes(), |view, cx| view.set_viewport(moved, cx), cx);
+        assert_eq!(shown.viewport, moved);
+        assert_eq!(on_disk.viewport, moved);
+    }
+
+    #[gpui::test]
+    fn an_auto_layout_pending_when_the_view_closes_is_written_at_once(cx: &mut TestAppContext) {
+        let mut diagram = two_nodes();
+        for node in &mut diagram.nodes {
+            node.x = 0.;
+            node.y = 0.;
+        }
+        let (shown, on_disk) = closed_right_after(diagram, |view, cx| view.auto_layout(cx), cx);
+        assert_ne!(shown.nodes[0].x, shown.nodes[1].x, "laid out");
+        assert_eq!(on_disk.nodes, shown.nodes);
     }
 
     #[gpui::test]

@@ -5,8 +5,22 @@ use crate::diagram::{Diagram, generate_id};
 use anyhow::{Context as _, Result, ensure};
 use std::{
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
+
+/// Every write to diagram files in this process holds this lock, so a read-modify-write
+/// ([`DiagramStore::update`]) never interleaves with a rename, a delete or another save. It is
+/// one lock for the whole process rather than one per store: the panel and every open tab each
+/// own a store on the same directory, and they must exclude each other. Writes are small and
+/// rare, so one lock costs nothing. Another process writing the same files is not covered.
+static WRITES: Mutex<()> = Mutex::new(());
+
+/// A panic while the lock was held leaves no half-written file (writes go through a rename), so
+/// a poisoned lock is still safe to take.
+fn write_lock() -> MutexGuard<'static, ()> {
+    WRITES.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Where diagrams live under the app's data directory.
 pub fn diagrams_directory(data: &Path) -> PathBuf {
@@ -100,6 +114,12 @@ impl DiagramStore {
     /// Writes through a temporary file in the same directory, then renames it over the target, so
     /// a crash never leaves half a file.
     pub fn save(&self, diagram: &Diagram) -> Result<()> {
+        let _writing = write_lock();
+        self.write(diagram)
+    }
+
+    /// [`Self::save`] for a caller that already holds [`write_lock`].
+    fn write(&self, diagram: &Diagram) -> Result<()> {
         let target = self.path(&diagram.id)?;
         std::fs::create_dir_all(&self.directory)
             .with_context(|| format!("cannot create {}", self.directory.display()))?;
@@ -119,15 +139,17 @@ impl DiagramStore {
     /// Saves a diagram that is not on disk yet. If its id is already a file, it gets a new id
     /// first, so it never overwrites another diagram.
     pub fn save_new(&self, mut diagram: Diagram) -> Result<Diagram> {
+        let _writing = write_lock();
         while self.path(&diagram.id)?.exists() {
             diagram.id = generate_id();
         }
-        self.save(&diagram)?;
+        self.write(&diagram)?;
         Ok(diagram)
     }
 
     /// Deleting a diagram that is already gone is fine.
     pub fn delete(&self, id: &str) -> Result<()> {
+        let _writing = write_lock();
         match std::fs::remove_file(self.path(id)?) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -135,11 +157,21 @@ impl DiagramStore {
         }
     }
 
+    /// Reads diagram `id`, applies `change` and writes the result back, with no other write
+    /// from this process in between: a rename or a delete waits until the update is done. A
+    /// diagram that is not on disk is an error and is not created.
+    pub fn update(&self, id: &str, change: impl FnOnce(&mut Diagram)) -> Result<Diagram> {
+        let _writing = write_lock();
+        let mut diagram = self.load(id)?;
+        change(&mut diagram);
+        self.write(&diagram)?;
+        Ok(diagram)
+    }
+
     /// Changes the title only; the id and the file name stay.
     pub fn rename(&self, id: &str, title: &str) -> Result<()> {
-        let mut diagram = self.load(id)?;
-        diagram.title = title.to_string();
-        self.save(&diagram)
+        self.update(id, |diagram| diagram.title = title.to_string())
+            .map(drop)
     }
 }
 
@@ -175,6 +207,91 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = DiagramStore::new(directory.path().join("diagrams"));
         (directory, store)
+    }
+
+    #[test]
+    fn update_keeps_a_title_changed_on_disk() {
+        let (_directory, store) = store();
+        let diagram = Diagram::new("Old");
+        store.save(&diagram).unwrap();
+        store.rename(&diagram.id, "New").unwrap();
+        let moved = Viewport {
+            x: 40.,
+            y: 50.,
+            zoom: 2.,
+        };
+
+        let updated = store
+            .update(&diagram.id, |on_disk| on_disk.viewport = moved)
+            .unwrap();
+
+        assert_eq!(updated.title, "New");
+        assert_eq!(updated.viewport, moved);
+        assert_eq!(store.load(&diagram.id).unwrap(), updated);
+    }
+
+    #[test]
+    fn update_of_a_missing_diagram_fails_and_writes_nothing() {
+        let (_directory, store) = store();
+        let diagram = Diagram::new("Gone");
+        store.save(&diagram).unwrap();
+        store.delete(&diagram.id).unwrap();
+
+        assert!(store.update(&diagram.id, |_| {}).is_err());
+        assert!(store.load(&diagram.id).is_err(), "the file was recreated");
+    }
+
+    #[test]
+    fn a_rename_during_an_update_waits_for_it_and_is_not_lost() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let (directory, store) = store();
+        let diagram = Diagram::new("Old");
+        let id = diagram.id.clone();
+        store.save(&diagram).unwrap();
+        let moved = Viewport {
+            x: 40.,
+            y: 50.,
+            zoom: 2.,
+        };
+        let (inside_sender, inside) = mpsc::channel();
+        let (go, go_receiver) = mpsc::channel::<()>();
+        let updating = thread::spawn({
+            let id = id.clone();
+            move || {
+                store
+                    .update(&id, |on_disk| {
+                        inside_sender.send(()).unwrap();
+                        go_receiver.recv().unwrap();
+                        on_disk.viewport = moved;
+                    })
+                    .unwrap();
+            }
+        });
+        inside.recv().unwrap();
+        // A second store on the same directory, as the panel and a tab each have one.
+        let other = DiagramStore::new(directory.path().join("diagrams"));
+        let (renamed_sender, renamed) = mpsc::channel();
+        let renaming = thread::spawn({
+            let id = id.clone();
+            move || {
+                other.rename(&id, "Renamed").unwrap();
+                renamed_sender.send(()).unwrap();
+            }
+        });
+        assert!(
+            renamed.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the rename finished while the update held the diagram"
+        );
+        go.send(()).unwrap();
+        updating.join().unwrap();
+        renaming.join().unwrap();
+
+        let on_disk = DiagramStore::new(directory.path().join("diagrams"))
+            .load(&id)
+            .unwrap();
+        assert_eq!(on_disk.title, "Renamed");
+        assert_eq!(on_disk.viewport, moved);
     }
 
     #[test]
