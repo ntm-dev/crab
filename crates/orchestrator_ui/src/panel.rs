@@ -1,5 +1,5 @@
-//! The "Diagrams" panel in the activity bar, below the chats: the diagrams saved under the app's
-//! data directory, newest first. A click selects a row and opens the diagram in a tab.
+//! The "Agent Workflows" panel in the activity bar, below the chats: the diagrams saved under the
+//! app's data directory, newest first. A click selects a row and opens the diagram in a tab.
 
 use crate::{
     NewDiagram, ToggleFocus,
@@ -201,7 +201,7 @@ impl DiagramPanel {
     }
 
     pub(crate) fn create_diagram(&mut self, cx: &mut Context<Self>) -> Result<String> {
-        let diagram = self.store.save_new(Diagram::new(&t!("New diagram")))?;
+        let diagram = self.store.save_new(Diagram::new(&t!("New agent workflow")))?;
         self.selected = Some(diagram.id.clone());
         self.refresh(cx);
         DiagramEvents::emit(&diagram.id, ChangeKind::Created, None, cx);
@@ -271,7 +271,7 @@ impl DiagramPanel {
             {
                 self.show_error(
                     t!(
-                        "Couldn't rename the diagram: {error}",
+                        "Couldn't rename the agent workflow: {error}",
                         error = format!("{error:#}")
                     ),
                     cx,
@@ -307,7 +307,7 @@ impl DiagramPanel {
                 if let Err(error) = this.delete_diagram(&id, cx) {
                     this.show_error(
                         t!(
-                            "Couldn't delete the diagram: {error}",
+                            "Couldn't delete the agent workflow: {error}",
                             error = format!("{error:#}")
                         ),
                         cx,
@@ -374,14 +374,14 @@ impl DiagramPanel {
                     .px(px(SPACING))
                     .text_size(font_size(TITLE_FONT_SIZE))
                     .text_color(cx.theme().colors().text)
-                    .child(div().truncate().child(t!("Diagrams"))),
+                    .child(div().truncate().child(t!("Agent Workflows"))),
             )
             .child(
                 div().debug_selector(|| "diagram-panel-new".into()).child(
                     IconButton::new("diagram-panel-new", IconName::Plus)
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)
-                        .tooltip(Tooltip::for_action_title(t!("New Diagram"), &NewDiagram))
+                        .tooltip(Tooltip::for_action_title(t!("New Agent Workflow"), &NewDiagram))
                         .on_click(cx.listener(|this, _, window, cx| this.new_diagram(window, cx))),
                 ),
             )
@@ -402,7 +402,7 @@ impl DiagramPanel {
                     .pb(px(SPACING))
                     .text_size(font_size(HINT_FONT_SIZE))
                     .text_color(colors.text_placeholder)
-                    .child(t!("No diagrams yet.")),
+                    .child(t!("No agent workflows yet.")),
             )
             .child(
                 h_flex()
@@ -422,7 +422,7 @@ impl DiagramPanel {
                             .size(IconSize::Small)
                             .color(Color::Muted),
                     )
-                    .child(t!("New Diagram")),
+                    .child(t!("New Agent Workflow")),
             )
     }
 
@@ -630,14 +630,14 @@ fn error_toast(message: SharedString) -> Toast {
 
 fn create_error_message(error: &anyhow::Error) -> SharedString {
     t!(
-        "Couldn't create a diagram: {error}",
+        "Couldn't create an agent workflow: {error}",
         error = format!("{error:#}")
     )
 }
 
 fn open_error_message(error: &anyhow::Error) -> SharedString {
     t!(
-        "Couldn't open the diagram: {error}",
+        "Couldn't open the agent workflow: {error}",
         error = format!("{error:#}")
     )
 }
@@ -742,7 +742,7 @@ impl Panel for DiagramPanel {
     }
 
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
-        Some(n!("Diagrams"))
+        Some(n!("Agent Workflows"))
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {
@@ -1010,7 +1010,7 @@ mod tests {
         assert_ne!(id, existing);
         assert!(directory.path().join(format!("{id}.json")).exists());
         assert_eq!(json_files(directory.path()).len(), 2);
-        assert_eq!(rows(&panel, cx), ["New diagram", "Existing"]);
+        assert_eq!(rows(&panel, cx), ["New agent workflow", "Existing"]);
     }
 
     #[gpui::test]
@@ -1126,7 +1126,7 @@ mod tests {
         let id = selected(&panel, cx).expect("the new diagram is selected");
         assert_eq!(diagram_tabs(&workspace, cx), std::slice::from_ref(&id));
         assert_eq!(active_diagram_id(&workspace, cx), Some(id));
-        assert_eq!(rows(&panel, cx), ["New diagram", "Existing"]);
+        assert_eq!(rows(&panel, cx), ["New agent workflow", "Existing"]);
     }
 
     #[gpui::test]
@@ -1251,7 +1251,7 @@ mod tests {
             assert!(!panel.position_is_valid(DockPosition::Bottom));
             assert_eq!(panel.default_size(window, cx), px(300.));
             assert_eq!(panel.activation_priority(), 10);
-            assert_eq!(panel.icon_tooltip(window, cx), Some("Diagrams"));
+            assert_eq!(panel.icon_tooltip(window, cx), Some("Agent Workflows"));
             assert!(panel.toggle_action().partial_eq(&ToggleFocus));
         });
         assert_eq!(DiagramPanel::persistent_name(), "Diagram Panel");

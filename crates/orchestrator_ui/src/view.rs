@@ -161,12 +161,12 @@ pub(crate) fn display_title(title: &str) -> SharedString {
 }
 
 pub(crate) fn empty_hint() -> SharedString {
-    t!("This diagram has no tasks yet.")
+    t!("This agent workflow has no tasks yet.")
 }
 
 fn save_error_message(error: &anyhow::Error) -> SharedString {
     t!(
-        "Couldn't save the diagram: {error}",
+        "Couldn't save the agent workflow: {error}",
         error = format!("{error:#}")
     )
 }
@@ -1286,7 +1286,7 @@ pub(crate) mod tests {
             cx.debug_bounds("diagram-canvas").is_none(),
             "no canvas is drawn"
         );
-        assert_eq!(empty_hint().as_ref(), "This diagram has no tasks yet.");
+        assert_eq!(empty_hint().as_ref(), "This agent workflow has no tasks yet.");
     }
 
     #[gpui::test]

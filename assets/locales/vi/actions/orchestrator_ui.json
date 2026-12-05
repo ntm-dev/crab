@@ -1,10 +1,10 @@
 {
   "orchestrator_ui::NewDiagram": {
-    "name": "Tạo sơ đồ",
-    "description": "Tạo một sơ đồ trống mới và chọn nó trong bảng sơ đồ."
+    "name": "Tạo quy trình tác tử",
+    "description": "Tạo một quy trình tác tử trống mới và chọn nó trong bảng quy trình tác tử."
   },
   "orchestrator_ui::ToggleFocus": {
     "name": "Bật/tắt tiêu điểm",
-    "description": "Chuyển tiêu điểm vào hoặc ra khỏi bảng sơ đồ."
+    "description": "Chuyển tiêu điểm vào hoặc ra khỏi bảng quy trình tác tử."
   }
 }

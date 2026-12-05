@@ -33,7 +33,7 @@ fn render_toolbar(
     let settings = IconButton::new("diagram-settings", IconName::Settings)
         .icon_size(IconSize::Small)
         .toggle_state(settings_open)
-        .tooltip(Tooltip::text(t!("Diagram settings")))
+        .tooltip(Tooltip::text(t!("Agent workflow settings")))
         .on_click(cx.listener(|view, _, window, cx| {
             // Focus the diagram, so `Escape` reaches it and closes the popover.
             window.focus(&view.focus_handle, cx);

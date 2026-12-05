@@ -197,7 +197,7 @@ pub(crate) fn card_border(
 
 pub(crate) fn run_refused_message(error: &anyhow::Error) -> SharedString {
     t!(
-        "Couldn't run the diagram: {error}",
+        "Couldn't run the agent workflow: {error}",
         error = format!("{error:#}")
     )
 }
@@ -278,7 +278,7 @@ impl DiagramView {
             .as_ref()
             .is_some_and(|handle| handle.is_live() && !handle.run(cx).is_finished());
         if still_running {
-            self.show_message(t!("This diagram is already running."), cx);
+            self.show_message(t!("This agent workflow is already running."), cx);
             return;
         }
         let workflow = match self.diagram.to_workflow() {
@@ -492,7 +492,7 @@ mod tests {
         let message = view.read_with(cx, |view, _| view.message().cloned());
         let message = message.expect("the user is told why");
         assert!(
-            message.starts_with("Couldn't run the diagram: ") && message.contains("loop"),
+            message.starts_with("Couldn't run the agent workflow: ") && message.contains("loop"),
             "{message}"
         );
         assert!(cx.debug_bounds("diagram-connect-message").is_some());
