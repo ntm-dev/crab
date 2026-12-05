@@ -246,15 +246,41 @@ pub(crate) fn choice_row(
 
 /// A choice button with its label right after it, the bottom of the button level with the
 /// bottom of the text.
-pub(crate) fn inline_choice(label: SharedString, choice: impl IntoElement) -> Div {
+pub(crate) fn inline_choice(
+    label: SharedString,
+    choice: impl IntoElement,
+    reset: impl IntoElement,
+) -> Div {
     h_flex()
         .items_end()
         .gap(px(INSPECTOR_PADDING / 2.))
         .child(choice)
         .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+        .child(reset)
 }
 
 impl DiagramView {
+    /// A small button that puts the color of `target` back to the default (none). Dimmed and
+    /// inert while it already is.
+    pub(crate) fn reset_color_button(
+        &self,
+        id: &'static str,
+        target: PickerTarget,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_set = self.color_of(&target).is_some();
+        div().debug_selector(move || id.to_string()).child(
+            IconButton::new(id, IconName::RotateCcw)
+                .icon_size(IconSize::XSmall)
+                .disabled(!is_set)
+                .tooltip(Tooltip::text(t!("Reset to default")))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.apply_color(&target, None, cx);
+                    view.close_picker(cx);
+                })),
+        )
+    }
+
     /// Applies `change` to the diagram's settings, if it changes them.
     pub(crate) fn change_settings(
         &mut self,
@@ -621,6 +647,22 @@ impl DiagramView {
             cx,
         );
 
+        let reset_background = self.reset_color_button(
+            "diagram-setting-background-reset",
+            PickerTarget::Background,
+            cx,
+        );
+        let reset_node_color = self.reset_color_button(
+            "diagram-setting-node-color-reset",
+            PickerTarget::DefaultNodeColor,
+            cx,
+        );
+        let reset_node_background = self.reset_color_button(
+            "diagram-setting-node-background-reset",
+            PickerTarget::DefaultNodeBackground,
+            cx,
+        );
+
         let this = cx.entity().downgrade();
         let animation = Switch::new(
             "diagram-setting-animation-switch",
@@ -650,16 +692,19 @@ impl DiagramView {
                 .bg(palette.controls_background)
                 .border(px(CONTROL_SEPARATOR_WIDTH))
                 .border_color(palette.controls_separator)
-                .child(choice_row(t!("Background"), [background]))
+                .child(choice_row(t!("Background"), [background, reset_background]))
                 .child(
                     div()
                         .debug_selector(|| "diagram-setting-animation".into())
                         .child(animation),
                 )
-                .child(choice_row(t!("Default node color"), [node_color]))
+                .child(choice_row(
+                    t!("Default node color"),
+                    [node_color, reset_node_color],
+                ))
                 .child(choice_row(
                     t!("Default node background"),
-                    [node_background],
+                    [node_background, reset_node_background],
                 )),
         )
     }

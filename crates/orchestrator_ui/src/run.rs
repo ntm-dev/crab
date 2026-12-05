@@ -8,7 +8,7 @@
 
 use crate::{
     node_chat::{AgentChatOpener, ChatOpener},
-    style::{NODE_BORDER_WIDTH, NODE_PADDING, node_border},
+    style::{NODE_BORDER_WIDTH, NODE_PADDING, NODE_SELECTED_BORDER_WIDTH, node_border},
     view::{DiagramView, NodeBadge, NodeStatus, node_status_color},
 };
 use agent_chat::RunHandle;
@@ -165,23 +165,33 @@ pub(crate) fn node_run(run: &Run, id: &str) -> Option<NodeRun> {
     Some(NodeRun { status, badges })
 }
 
-/// Border color and width of a card: the selection wins, then the status of its task while it is
-/// in a run (not `Idle`), then the node's `color`, then the theme's.
+/// Border color and width of a card. A task that is running, done or failed shows its status
+/// color. Otherwise the node's `color` is the border (then the theme's); a selection only makes
+/// that border thicker, so the color can be seen while it is edited. A selected node with no
+/// color of its own has the theme's selection color.
 pub(crate) fn card_border(
     selected: bool,
     status: Option<NodeStatus>,
     color: Option<Hsla>,
     cx: &App,
 ) -> (Hsla, f32) {
-    if selected {
-        return node_border(true, cx);
+    if let Some(
+        status @ (NodeStatus::Running | NodeStatus::Done | NodeStatus::Failed),
+    ) = status
+    {
+        return (node_status_color(status, cx), NODE_STATUS_BORDER_WIDTH);
     }
-    match (status, color) {
-        (Some(status), _) if status != NodeStatus::Idle => {
-            (node_status_color(status, cx), NODE_STATUS_BORDER_WIDTH)
-        }
-        (_, Some(color)) => (color, NODE_BORDER_WIDTH),
-        _ => node_border(false, cx),
+    match (color, selected) {
+        (Some(color), true) => (color, NODE_SELECTED_BORDER_WIDTH),
+        (Some(color), false) => (color, NODE_BORDER_WIDTH),
+        (None, true) => node_border(true, cx),
+        // Waiting or ready with no color of its own: the status color, as before.
+        (None, false) => match status {
+            Some(status) if status != NodeStatus::Idle => {
+                (node_status_color(status, cx), NODE_STATUS_BORDER_WIDTH)
+            }
+            _ => node_border(false, cx),
+        },
     }
 }
 
@@ -572,15 +582,20 @@ mod tests {
         let (_, width) = cx.update(|_, cx| card_border(false, None, pink, cx));
         assert_eq!(width, crate::style::NODE_BORDER_WIDTH);
 
-        // Selection wins, then the status of a task in a run.
-        let selected = cx.update(|_, cx| node_border(true, cx).0);
-        assert_eq!(drawn_border(&view, true, None, cx), Some(selected));
-        for status in [
-            NodeStatus::Blocked,
-            NodeStatus::Ready,
-            NodeStatus::Done,
-            NodeStatus::Failed,
-        ] {
+        // The regression of editing a color: the node is selected then, and the selection used
+        // to hide the color. Selected, it keeps its color and gets the thicker border.
+        assert_eq!(drawn_border(&view, true, None, cx), pink);
+        let (_, selected_width) = cx.update(|_, cx| card_border(true, None, pink, cx));
+        assert_eq!(selected_width, crate::style::NODE_SELECTED_BORDER_WIDTH);
+        // With no color of its own, a selected node has the theme's selection color.
+        let selection = cx.update(|_, cx| node_border(true, cx).0);
+        let (plain_color, _) = cx.update(|_, cx| card_border(true, None, None, cx));
+        assert_eq!(plain_color, selection);
+        // Waiting and ready tasks keep the node's color; running, done and failed ones show
+        // the status.
+        assert_eq!(drawn_border(&view, false, Some(NodeStatus::Blocked), cx), pink);
+        assert_eq!(drawn_border(&view, false, Some(NodeStatus::Ready), cx), pink);
+        for status in [NodeStatus::Done, NodeStatus::Failed] {
             let color = cx.update(|_, cx| node_status_color(status, cx));
             assert_eq!(drawn_border(&view, false, Some(status), cx), Some(color), "{status:?}");
         }

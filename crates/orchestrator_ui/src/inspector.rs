@@ -183,6 +183,16 @@ impl DiagramView {
             palette,
             cx,
         );
+        let reset_color = self.reset_color_button(
+            "diagram-inspector-color-reset",
+            PickerTarget::NodeColor(id.clone()),
+            cx,
+        );
+        let reset_background = self.reset_color_button(
+            "diagram-inspector-background-reset",
+            PickerTarget::NodeBackground(id.clone()),
+            cx,
+        );
         let icon_button = self.icon_button(
             &id,
             node.icon.as_deref().and_then(node_icon),
@@ -230,9 +240,13 @@ impl DiagramView {
                 .child(
                     h_flex()
                         .gap(px(INSPECTOR_PADDING))
-                        .child(inline_choice(t!("Color"), color_button))
-                        .child(inline_choice(t!("Background"), background_button))
-                        .child(inline_choice(t!("Icon"), icon_button)),
+                        .child(inline_choice(t!("Color"), color_button, reset_color))
+                        .child(inline_choice(
+                            t!("Background"),
+                            background_button,
+                            reset_background,
+                        ))
+                        .child(inline_choice(t!("Icon"), icon_button, div())),
                 )
                 .child(field(t!("Prompt"), &inspector.prompt, palette))
                 .child(chat_buttons)
@@ -496,6 +510,42 @@ mod tests {
             top("diagram-setting-node-background", cx),
         );
         assert!(color < background, "Default node color, then Default node background");
+    }
+
+    #[gpui::test]
+    async fn the_reset_buttons_put_the_color_and_the_background_back_to_the_default(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = two_nodes();
+        let first = diagram.nodes[0].id.clone();
+        diagram.nodes[0].color = Some("#ff0072".into());
+        diagram.nodes[0].background = Some("#222222".into());
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        cx.simulate_click(at(120., 30.), Modifiers::none());
+        cx.run_until_parked();
+        let node = |view: &gpui::Entity<DiagramView>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let node = view.diagram.nodes.iter().find(|n| n.id == first).unwrap();
+                (node.color.clone(), node.background.clone())
+            })
+        };
+
+        let reset = cx
+            .debug_bounds("diagram-inspector-color-reset")
+            .expect("the color reset button");
+        cx.simulate_click(reset.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(node(&view, cx), (None, Some("#222222".into())));
+
+        let reset = cx
+            .debug_bounds("diagram-inspector-background-reset")
+            .expect("the background reset button");
+        cx.simulate_click(reset.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(node(&view, cx), (None, None));
     }
 
     #[gpui::test]
