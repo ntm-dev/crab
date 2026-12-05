@@ -255,8 +255,7 @@ impl ColorPicker {
     /// Turns the alpha controls on or off (they are off after [`ColorPicker::new`]). Off, the
     /// slider and the `A` field are not shown and the color is always opaque, whatever alpha the
     /// picker was given.
-    // No owner turns the alpha on yet; it is kept to be switched on later.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // The pickers of the backgrounds turn it on; the ones of borders and icons leave it off.
     pub(crate) fn with_alpha(
         mut self,
         enabled: bool,

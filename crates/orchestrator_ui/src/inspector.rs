@@ -530,7 +530,9 @@ mod tests {
             .expect("swatch");
         cx.simulate_click(swatch.center(), Modifiers::none());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("color-picker-alpha").is_none());
+        // A background can be see-through: the opacity slider and field are there.
+        assert!(cx.debug_bounds("color-picker-alpha").is_some());
+        assert!(cx.debug_bounds("color-picker-a").is_some());
         // The background presets: the first is a light tint.
         let first = cx.debug_bounds("color-picker-preset-0").expect("preset");
         cx.simulate_click(first.center(), Modifiers::none());

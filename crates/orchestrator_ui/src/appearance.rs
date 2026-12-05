@@ -386,7 +386,16 @@ impl DiagramView {
         .chain(NEUTRAL_PRESETS.iter())
         .filter_map(|hex| parse_color(hex).map(Hsla::to_rgb))
         .collect();
-        let picker = cx.new(|cx| ColorPicker::new(initial, presets, window, cx));
+        // Backgrounds can be see-through; the colors of borders and icons stay opaque.
+        let with_alpha = matches!(
+            target,
+            PickerTarget::Background
+                | PickerTarget::NodeBackground(_)
+                | PickerTarget::DefaultNodeBackground
+        );
+        let picker = cx.new(|cx| {
+            ColorPicker::new(initial, presets, window, cx).with_alpha(with_alpha, window, cx)
+        });
         let owner = target.clone();
         let subscription = cx.subscribe(&picker, move |view, _, event: &ColorPickerEvent, cx| {
             match event {

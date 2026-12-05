@@ -2045,7 +2045,10 @@ pub(crate) mod tests {
         assert_eq!(background(cx).as_deref(), Some("#0f172a"));
         let cards = view.read_with(cx, |view, _| view.node_cards());
         assert_eq!(cards[0].background, crate::appearance::parse_color("#0f172a"));
-        assert!(cx.debug_bounds("color-picker-alpha").is_none(), "no opacity to choose");
+        assert!(
+            cx.debug_bounds("color-picker-alpha").is_some(),
+            "a background has an opacity to choose"
+        );
         settle_window(cx);
         assert_eq!(
             on_disk(&directory, &id).settings.node_background.as_deref(),
