@@ -1,10 +1,10 @@
 {
   "orchestrator_ui::NewDiagram": {
-    "name": "Tạo quy trình tác tử",
-    "description": "Tạo một quy trình tác tử trống mới và chọn nó trong bảng quy trình tác tử."
+    "name": "Tạo Agent Workflow",
+    "description": "Tạo một Agent Workflow trống mới và chọn nó trong bảng Agent Workflows."
   },
   "orchestrator_ui::ToggleFocus": {
     "name": "Bật/tắt tiêu điểm",
-    "description": "Chuyển tiêu điểm vào hoặc ra khỏi bảng quy trình tác tử."
+    "description": "Chuyển tiêu điểm vào hoặc ra khỏi bảng Agent Workflows."
   }
 }
