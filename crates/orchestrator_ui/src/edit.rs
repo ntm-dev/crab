@@ -153,6 +153,10 @@ pub(crate) struct Editing {
     /// The agents a node can be given, besides the default (none).
     pub(crate) agents: Vec<SharedString>,
     pub(crate) inspector: Option<Inspector>,
+    /// The node the view still has to scroll clear of the inspector, once the panel has been
+    /// laid out (see [`DiagramView::reveal_beside_inspector`]). Set when the selection changes,
+    /// dropped by a drag.
+    pub(crate) reveal: Option<String>,
 }
 
 /// Why [`Diagram::connect`] refused an edge, in words for the user.
@@ -514,6 +518,7 @@ impl DiagramView {
                 // Only drawn while dragging; written once, on release, by `end_gesture`.
                 if let Some(moved) = drag.moved_to(position) {
                     drag.live = Some(moved);
+                    self.editing.reveal = None;
                     cx.notify();
                 }
                 true
@@ -521,6 +526,7 @@ impl DiagramView {
             Some(Gesture::ResizeNode(resize)) => {
                 // Only drawn while dragging; written once, on release, by `end_gesture`.
                 resize.live = Some(resize.resized_to(position));
+                self.editing.reveal = None;
                 cx.notify();
                 true
             }
@@ -531,6 +537,10 @@ impl DiagramView {
     /// A moved node is saved where it was dropped. A connection dropped on an input handle is
     /// added, or refused with a message; dropped anywhere else it is cancelled.
     pub(crate) fn end_gesture(&mut self, position: Option<Point>, cx: &mut Context<Self>) {
+        if self.editing.gesture.is_some() && self.editing.reveal.is_some() {
+            // A press that only selected a node: the panel may now be scrolled clear of it.
+            cx.notify();
+        }
         match self.editing.gesture.take() {
             None => {}
             Some(Gesture::MoveNode(drag)) => {

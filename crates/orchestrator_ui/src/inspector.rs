@@ -9,12 +9,13 @@ use crate::{
         INSPECTOR_PADDING, INSPECTOR_PROMPT_MAX_LINES, INSPECTOR_PROMPT_MIN_LINES, INSPECTOR_WIDTH,
         Palette,
     },
+    geometry::{Point, REVEAL_GAP, REVEAL_MARGIN, Rect, Size, reveal_beside},
     view::DiagramView,
 };
 use editor::{Editor, EditorEvent};
-use gpui::{Context, Entity, Subscription, Window};
+use gpui::{Bounds, Context, Entity, Pixels, Subscription, Window, canvas};
 use i18n::t;
-use orchestrator::Node;
+use orchestrator::{Node, Viewport};
 use ui::prelude::*;
 
 /// The editors of the node the inspector shows.
@@ -115,14 +116,72 @@ impl DiagramView {
             self.editing.icon_grid = None;
         }
         match node {
-            None => self.editing.inspector = None,
+            None => {
+                self.editing.inspector = None;
+                self.editing.reveal = None;
+            }
             Some(node)
                 if self
                     .editing
                     .inspector
                     .as_ref()
                     .is_some_and(|inspector| inspector.node == node.id) => {}
-            Some(node) => self.editing.inspector = Some(Inspector::new(&node, window, cx)),
+            Some(node) => {
+                // A new inspector may cover its node: scroll once its panel is laid out.
+                self.editing.reveal = Some(node.id.clone());
+                self.editing.inspector = Some(Inspector::new(&node, window, cx));
+            }
+        }
+    }
+
+    /// Scrolls the view, once, so the node that `reveal` names is not under the inspector: see
+    /// [`reveal_beside`]. `panel` is the inspector as laid out, in window coordinates. Only the
+    /// viewport changes. Waits (keeps `reveal`) while a gesture is under way, and for a panel
+    /// that has not been measured.
+    pub(crate) fn reveal_beside_inspector(
+        &mut self,
+        node: &str,
+        panel: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let this_one = self.editing.reveal.as_deref() == Some(node)
+            && self
+                .editing
+                .inspector
+                .as_ref()
+                .is_some_and(|inspector| inspector.node == node);
+        if !this_one
+            || self.editing.gesture.is_some()
+            || panel.size.width <= px(0.)
+            || panel.size.height <= px(0.)
+        {
+            return;
+        }
+        self.editing.reveal = None;
+        let Some(card) = self.node_cards().into_iter().find(|card| card.id == node) else {
+            return;
+        };
+        let origin = self.bounds.get().origin;
+        let panel = Rect {
+            origin: Point {
+                x: f32::from(panel.origin.x - origin.x),
+                y: f32::from(panel.origin.y - origin.y),
+            },
+            size: Size {
+                width: f32::from(panel.size.width),
+                height: f32::from(panel.size.height),
+            },
+        };
+        if let Some((dx, dy)) = reveal_beside(card.bounds, panel, REVEAL_GAP, REVEAL_MARGIN) {
+            let view = self.diagram.viewport;
+            self.set_viewport(
+                Viewport {
+                    x: view.x + dx,
+                    y: view.y + dy,
+                    zoom: view.zoom,
+                },
+                cx,
+            );
         }
     }
 
@@ -211,7 +270,33 @@ impl DiagramView {
                 window.focus(&view.focus_handle, cx);
             }));
 
-        Some(
+        // The panel's real place is known only after layout: measure it, and hand it to the view
+        // once the frame is done (the view must not change while it is being painted).
+        let this = cx.entity().downgrade();
+        let revealed = node.id.clone();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                if this
+                    .read_with(cx, |view, _| view.editing.reveal.as_deref() == Some(&revealed))
+                    .unwrap_or(false)
+                {
+                    let (this, revealed) = (this.clone(), revealed.clone());
+                    window.defer(cx, move |_, cx| {
+                        this.update(cx, |view, cx| {
+                            view.reveal_beside_inspector(&revealed, bounds, cx)
+                        })
+                        .ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let panel =
             v_flex()
                 .debug_selector(|| "diagram-inspector".into())
                 .occlude()
@@ -254,8 +339,9 @@ impl DiagramView {
                     div()
                         .debug_selector(|| "diagram-inspector-delete".into())
                         .child(delete),
-                ),
-        )
+                );
+        // The wrapper has no padding or border, so the measured box is the panel's.
+        Some(div().relative().child(panel).child(measure))
     }
 }
 
@@ -268,8 +354,12 @@ mod tests {
             tests::{at, init, saved, two_nodes},
         },
     };
-    use gpui::{Focusable as _, Modifiers, TestAppContext, px};
-    use orchestrator::DiagramStore;
+    use crate::geometry::REVEAL_GAP;
+    use gpui::{
+        Bounds, Entity, Focusable as _, Modifiers, MouseButton, Pixels, TestAppContext,
+        VisualTestContext, px, size,
+    };
+    use orchestrator::{Diagram, DiagramStore, Viewport};
 
     #[gpui::test]
     async fn editing_the_prompt_in_the_inspector_updates_and_saves_the_diagram(
@@ -765,5 +855,134 @@ mod tests {
             focused,
             "the diagram has focus again, so Backspace and undo work"
         );
+    }
+
+    /// Opens a diagram with "far" at the left and "near" with its left edge `x_from_right`
+    /// pixels left of the view's right side, both at world y 300, drawn at `zoom`. Everything is
+    /// saved before it returns; the last value is the diagram as it stands.
+    fn near_the_panel(
+        x_from_right: f32,
+        zoom: f32,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<DiagramView>,
+        &mut VisualTestContext,
+        tempfile::TempDir,
+        Diagram,
+    ) {
+        let mut diagram = Diagram::new("Reveal");
+        diagram.viewport = Viewport { x: 0., y: 0., zoom };
+        diagram.add_node("Far", 20., 300.);
+        diagram.add_node("Near", 0., 300.);
+        let (directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(move |_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let width = view.read_with(cx, |view, _| f32::from(view.bounds.get().size.width));
+        assert!(width > 400., "the view was drawn");
+        view.update(cx, |view, cx| {
+            view.edit(
+                |diagram| {
+                    let near = diagram.nodes.iter_mut().find(|n| n.id == "near").unwrap();
+                    near.x = (width - x_from_right) / zoom;
+                    near.y = 250. / zoom;
+                },
+                cx,
+            )
+        });
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        let diagram = view.read_with(cx, |view, _| view.diagram.clone());
+        (view, cx, directory, diagram)
+    }
+
+    /// Where a node is drawn, in window coordinates.
+    fn screen_rect(
+        view: &Entity<DiagramView>,
+        id: &str,
+        cx: &mut VisualTestContext,
+    ) -> Bounds<Pixels> {
+        let (card, origin) = view.read_with(cx, |view, _| {
+            let card = view.node_cards().into_iter().find(|c| c.id == id).unwrap();
+            (card, view.bounds.get().origin)
+        });
+        Bounds {
+            origin: origin + at(card.bounds.origin.x, card.bounds.origin.y),
+            size: size(px(card.bounds.size.width), px(card.bounds.size.height)),
+        }
+    }
+
+    #[gpui::test]
+    async fn a_node_under_the_inspector_is_scrolled_beside_it_when_selected(
+        cx: &mut TestAppContext,
+    ) {
+        for zoom in [1., 0.5, 2.] {
+            let (view, cx, directory, before) = near_the_panel(150. * zoom, zoom, cx);
+            let click = screen_rect(&view, "near", cx).center();
+            cx.simulate_click(click, Modifiers::none());
+            cx.run_until_parked();
+
+            let panel = cx.debug_bounds("diagram-inspector").expect("the panel");
+            let node = screen_rect(&view, "near", cx);
+            assert!(
+                !node.intersects(&panel),
+                "zoom {zoom}: {node:?} under {panel:?}"
+            );
+            assert!(
+                f32::from(node.right() + px(REVEAL_GAP) - panel.left()).abs() < 1.,
+                "zoom {zoom}: right edge {:?}, panel left {:?}",
+                node.right(),
+                panel.left()
+            );
+            assert!(
+                f32::from(node.center().y - panel.center().y).abs() < 1.,
+                "zoom {zoom}: {node:?} vs {panel:?}"
+            );
+            let after = view.read_with(cx, |view, _| view.diagram.clone());
+            assert_ne!(after.viewport, before.viewport);
+            assert_eq!(after.viewport.zoom, zoom);
+            assert_eq!(after.nodes, before.nodes, "no node moved");
+
+            // Saved like a pan: the viewport only, the nodes as they were.
+            cx.executor().advance_clock(SAVE_DELAY);
+            cx.run_until_parked();
+            let on_disk = DiagramStore::new(directory.path().to_path_buf())
+                .load(&after.id)
+                .unwrap();
+            assert_eq!(on_disk.viewport, after.viewport);
+            assert_eq!(on_disk.nodes, before.nodes);
+        }
+    }
+
+    #[gpui::test]
+    async fn a_node_far_from_the_inspector_leaves_the_viewport_alone(cx: &mut TestAppContext) {
+        let (view, cx, _directory, before) = near_the_panel(150., 1., cx);
+        let click = screen_rect(&view, "far", cx).center();
+        cx.simulate_click(click, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-inspector").is_some());
+        let after = view.read_with(cx, |view, _| view.diagram.clone());
+        assert_eq!(after.viewport, before.viewport);
+
+        // Deselecting does nothing either.
+        cx.simulate_click(at(300., 150.), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-inspector").is_none());
+        let after = view.read_with(cx, |view, _| view.diagram.clone());
+        assert_eq!(after.viewport, before.viewport);
+    }
+
+    #[gpui::test]
+    async fn dragging_a_node_under_the_inspector_does_not_scroll(cx: &mut TestAppContext) {
+        let (view, cx, _directory, before) = near_the_panel(150., 1., cx);
+        let start = screen_rect(&view, "near", cx).center();
+        let none = Modifiers::none();
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_move(start + at(0., 5.), MouseButton::Left, none);
+        cx.simulate_mouse_move(start + at(0., 10.), MouseButton::Left, none);
+        cx.simulate_mouse_up(start + at(0., 10.), MouseButton::Left, none);
+        cx.run_until_parked();
+        let after = view.read_with(cx, |view, _| view.diagram.clone());
+        assert_eq!(after.viewport, before.viewport, "a drag is no selection change");
     }
 }

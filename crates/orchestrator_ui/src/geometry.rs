@@ -729,6 +729,32 @@ pub(crate) fn dashed_outline(
     dashes
 }
 
+/// Free space, in screen pixels, between a node moved out from under the inspector and the panel.
+pub(crate) const REVEAL_GAP: f32 = 16.0;
+/// How close to the left side of the view a node moved out from under the inspector may get.
+pub(crate) const REVEAL_MARGIN: f32 = 8.0;
+
+/// How far to scroll (`(dx, dy)`, screen pixels) so a node that the panel covers, wholly or in
+/// part, ends up just left of the panel (`gap` away) with its vertical center on the panel's.
+/// `None` when the node is clear of the panel. The node never goes past `margin` from the left
+/// side of the view: a node wider than the room shows its left edge. Both rects are on screen,
+/// so the zoom is already in them.
+pub(crate) fn reveal_beside(node: Rect, panel: Rect, gap: f32, margin: f32) -> Option<(f32, f32)> {
+    let covered = node.origin.x < panel.origin.x + panel.size.width
+        && node.origin.x + node.size.width > panel.origin.x
+        && node.origin.y < panel.origin.y + panel.size.height
+        && node.origin.y + node.size.height > panel.origin.y;
+    if !covered {
+        return None;
+    }
+    let right = node.origin.x + node.size.width;
+    let dx = (panel.origin.x - gap - right)
+        .max(margin - node.origin.x)
+        .min(0.0);
+    let dy = (panel.origin.y + panel.size.height / 2.0) - (node.origin.y + node.size.height / 2.0);
+    Some((dx, dy))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,6 +762,52 @@ mod tests {
 
     fn pt(x: f32, y: f32) -> Point {
         Point { x, y }
+    }
+
+    fn placed(x: f32, y: f32, width: f32, height: f32) -> Rect {
+        Rect {
+            origin: pt(x, y),
+            size: Size { width, height },
+        }
+    }
+
+    #[test]
+    fn a_node_clear_of_the_panel_stays() {
+        let panel = placed(700., 10., 280., 400.);
+        for node in [
+            placed(100., 100., 240., 88.),
+            placed(460., 100., 240., 88.), // touches the panel's left side
+            placed(800., 420., 240., 88.), // below it
+            placed(800., -200., 240., 88.), // above it
+        ] {
+            assert_eq!(reveal_beside(node, panel, 16., 8.), None, "{node:?}");
+        }
+    }
+
+    #[test]
+    fn a_covered_node_goes_left_of_the_panel_with_its_center_on_the_panel_s() {
+        let panel = placed(700., 10., 280., 400.);
+        let node = placed(800., 300., 240., 88.);
+        let (dx, dy) = reveal_beside(node, panel, 16., 8.).unwrap();
+        assert_eq!(node.origin.x + node.size.width + dx, 700. - 16.);
+        assert_eq!(node.origin.y + node.size.height / 2. + dy, 10. + 200.);
+        // Only partly covered counts too.
+        let node = placed(600., 100., 240., 88.);
+        let (dx, dy) = reveal_beside(node, panel, 16., 8.).unwrap();
+        assert_eq!(node.origin.x + node.size.width + dx, 684.);
+        assert_eq!(node.origin.y + node.size.height / 2. + dy, 210.);
+    }
+
+    #[test]
+    fn the_node_never_goes_past_the_left_margin() {
+        let panel = placed(300., 0., 280., 400.);
+        let node = placed(350., 100., 500., 88.);
+        let (dx, _) = reveal_beside(node, panel, 16., 8.).unwrap();
+        assert_eq!(node.origin.x + dx, 8., "its left edge stays in view");
+        // A node already left of the margin is not pushed right, under the panel.
+        let node = placed(-50., 100., 400., 88.);
+        let (dx, _) = reveal_beside(node, panel, 16., 8.).unwrap();
+        assert_eq!(dx, 0.);
     }
 
     fn polyline_length(points: &[Point]) -> f32 {
