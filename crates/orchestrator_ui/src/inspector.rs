@@ -3,7 +3,7 @@
 //! Each edit goes through [`DiagramView::edit`], so it is saved like any other change.
 
 use crate::{
-    appearance::{PickerTarget, choice_row, node_icon},
+    appearance::{PickerTarget, inline_choice, node_icon},
     style::{
         CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
         INSPECTOR_PADDING, INSPECTOR_PROMPT_MAX_LINES, INSPECTOR_PROMPT_MIN_LINES, INSPECTOR_WIDTH,
@@ -230,9 +230,9 @@ impl DiagramView {
                 .child(
                     h_flex()
                         .gap(px(INSPECTOR_PADDING))
-                        .child(choice_row(t!("Color"), [color_button]))
-                        .child(choice_row(t!("Background"), [background_button]))
-                        .child(choice_row(t!("Icon"), [icon_button])),
+                        .child(inline_choice(t!("Color"), color_button))
+                        .child(inline_choice(t!("Background"), background_button))
+                        .child(inline_choice(t!("Icon"), icon_button)),
                 )
                 .child(field(t!("Prompt"), &inspector.prompt, palette))
                 .child(chat_buttons)

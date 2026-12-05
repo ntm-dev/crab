@@ -244,6 +244,16 @@ pub(crate) fn choice_row(
         )
 }
 
+/// A choice button with its label right after it, the bottom of the button level with the
+/// bottom of the text.
+pub(crate) fn inline_choice(label: SharedString, choice: impl IntoElement) -> Div {
+    h_flex()
+        .items_end()
+        .gap(px(INSPECTOR_PADDING / 2.))
+        .child(choice)
+        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+}
+
 impl DiagramView {
     /// Applies `change` to the diagram's settings, if it changes them.
     pub(crate) fn change_settings(
