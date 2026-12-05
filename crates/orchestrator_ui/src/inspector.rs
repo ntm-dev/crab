@@ -227,9 +227,13 @@ impl DiagramView {
                                 .children(agent_buttons),
                         ),
                 )
-                .child(choice_row(t!("Color"), [color_button]))
-                .child(choice_row(t!("Background"), [background_button]))
-                .child(choice_row(t!("Icon"), [icon_button]))
+                .child(
+                    h_flex()
+                        .gap(px(INSPECTOR_PADDING))
+                        .child(choice_row(t!("Color"), [color_button]))
+                        .child(choice_row(t!("Background"), [background_button]))
+                        .child(choice_row(t!("Icon"), [icon_button])),
+                )
                 .child(field(t!("Prompt"), &inspector.prompt, palette))
                 .child(chat_buttons)
                 .child(
@@ -469,12 +473,21 @@ mod tests {
                 .unwrap_or_else(|| panic!("{selector} is drawn"))
                 .top()
         };
+        let left = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"))
+                .left()
+        };
+        // One row, from left to right: Color, Background, Icon.
         let (color, background, icon) = (
-            top("diagram-inspector-color", cx),
-            top("diagram-inspector-background", cx),
-            top("diagram-inspector-icon", cx),
+            left("diagram-inspector-color", cx),
+            left("diagram-inspector-background", cx),
+            left("diagram-inspector-icon", cx),
         );
         assert!(color < background && background < icon, "Color, Background, Icon");
+        let row = top("diagram-inspector-color", cx);
+        assert_eq!(row, top("diagram-inspector-background", cx));
+        assert_eq!(row, top("diagram-inspector-icon", cx));
 
         view.update(cx, |view, cx| view.toggle_settings(cx));
         cx.run_until_parked();
