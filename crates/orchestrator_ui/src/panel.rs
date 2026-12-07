@@ -524,7 +524,7 @@ impl DiagramPanel {
                     .w_full()
                     .gap(px(SPACING))
                     .child(
-                        Icon::new(IconName::GitGraph)
+                        Icon::new(IconName::ActivityWorkflow)
                             .size(IconSize::Small)
                             .color(Color::Muted),
                     )
@@ -738,7 +738,7 @@ impl Panel for DiagramPanel {
     }
 
     fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
-        Some(IconName::GitGraph)
+        Some(IconName::ActivityWorkflow)
     }
 
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
@@ -1234,7 +1234,7 @@ mod tests {
                 (panel.enabled(cx), panel.icon(window, cx))
             });
             assert!(enabled, "agent chat enabled: {agent_chat_enabled}");
-            assert_eq!(icon, Some(IconName::GitGraph));
+            assert_eq!(icon, Some(IconName::ActivityWorkflow));
         }
     }
 

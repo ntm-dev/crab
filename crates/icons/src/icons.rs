@@ -100,6 +100,7 @@ pub enum IconName {
     ActivitySearch,
     ActivitySettings,
     ActivitySourceControl,
+    ActivityWorkflow,
     Debug,
     DebugBreakpoint,
     DebugContinue,

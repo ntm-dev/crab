@@ -631,7 +631,7 @@ impl Item for DiagramView {
     }
 
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::GitGraph))
+        Some(Icon::new(IconName::ActivityWorkflow))
     }
 
     fn added_to_workspace(
