@@ -4,6 +4,19 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+## 1.0.7 - 2026-12-07
+
+- Explorer has "Open With..." and the editor tab menu has "Reopen Editor With..." to pick Text Editor or a preview (Markdown, SVG, tabular data) from a quick pick.
+- Worktrees in the title bar picker and the Git panel show open-in-this-window and open-in-new-window buttons on hover. Clicking a worktree in the Git panel asks where to open it.
+- Files opened from a commit appear as italic preview tabs that the next single click replaces; double click keeps the tab. Open-changes actions reuse one tab instead of opening many.
+- Word-level diff highlights match VS Code: new lines fill edge to edge and multi-line changes fill to the right edge.
+- Clicking a gutter change bar no longer scrolls to the cursor.
+- The terminal tab title follows the running program (for example `docker`).
+- Debug "Terminate All Threads" works, and stopping a debug session no longer hangs on an unresponsive adapter.
+- A maximized terminal is restored when a file opens in the editor.
+- Staging a file no longer asks about merge conflicts once all conflict markers are gone.
+- Lines in SVG and other diff views no longer wrap when soft wrap is off.
+
 ## 1.0.6 - 2026-12-04
 
 - Search, Source Control and Chat panel titles match Explorer, and sub-section headers share one style. Explorer hides the root entry when a single folder is open.
