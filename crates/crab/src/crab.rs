@@ -5,6 +5,7 @@ pub(crate) mod mac_only_instance;
 pub(crate) mod move_to_applications;
 mod open_listener;
 mod open_url_modal;
+mod open_with_picker;
 mod quick_action_bar;
 pub mod remote_debug;
 #[cfg(all(target_os = "macos", feature = "visual-tests"))]
@@ -1178,6 +1179,41 @@ fn register_actions(
 
     #[cfg(not(target_os = "windows"))]
     workspace.register_action(install_cli);
+
+    workspace.register_action(|workspace, action: &crab_actions::OpenWithPicker, window, cx| {
+        open_with_picker::OpenWithPicker::toggle(workspace, action.path.clone(), window, cx);
+    });
+
+    workspace.register_action(|workspace, action: &crab_actions::OpenWith, window, cx| {
+        use crab_actions::OpenWithEditor;
+        let editor = action.editor;
+        let open = workspace.open_abs_path(
+            action.path.clone(),
+            workspace::OpenOptions {
+                visible: Some(workspace::OpenVisible::None),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            // Opening activates the text editor for the file; previews then act on it.
+            open.await?;
+            cx.update(|window, cx| match editor {
+                OpenWithEditor::Text => {}
+                OpenWithEditor::Markdown => {
+                    window.dispatch_action(Box::new(markdown_preview::OpenPreview), cx)
+                }
+                OpenWithEditor::Svg => {
+                    window.dispatch_action(Box::new(svg_preview::OpenPreview), cx)
+                }
+                OpenWithEditor::Tabular => {
+                    window.dispatch_action(Box::new(tabular_data_preview::OpenPreview), cx)
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    });
 
     if workspace.project().read(cx).is_via_remote_server() {
         workspace.register_action({

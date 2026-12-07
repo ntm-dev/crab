@@ -465,12 +465,16 @@ impl GitPanel {
                                 )
                                 .on_click({
                                     let path = path.clone();
-                                    move |_, window, cx| {
-                                        CommitView::open_at_file(
+                                    move |event, window, cx| {
+                                        // Single click previews (replaced by the next
+                                        // click); double click keeps the tab.
+                                        CommitView::open_file_in_commit(
                                             sha.clone(),
                                             repo.clone(),
                                             workspace.clone(),
                                             path.clone(),
+                                            true,
+                                            event.click_count() <= 1,
                                             window,
                                             cx,
                                         );

@@ -140,6 +140,8 @@
   "Next Conflict": "Xung đột tiếp theo",
   "Resolve conflicts to continue merging {incoming} into {current}": "Giải quyết xung đột để tiếp tục merge {incoming} vào {current}",
   "Open File": "Mở tệp",
+  "Open in Current Window": "Mở trong cửa sổ hiện tại",
+  "Open in New Window": "Mở trong cửa sổ mới",
   "Open Changes": "Mở các thay đổi",
   "Current changes": "Thay đổi hiện tại",
   "Incoming changes": "Thay đổi đến",

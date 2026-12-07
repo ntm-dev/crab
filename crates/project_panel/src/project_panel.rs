@@ -1352,6 +1352,13 @@ impl ProjectPanel {
                     project.languages(),
                 );
 
+            let open_with_path = worktree.absolutize(&entry.path);
+            let open_with_editors = if is_dir {
+                Vec::new()
+            } else {
+                crab_actions::OpenWithEditor::available_for_path(&open_with_path)
+            };
+
             let settings = ProjectPanelSettings::get_global(cx);
             let visible_worktrees_count = project.visible_worktrees(cx).count();
             let should_hide_rename = is_root
@@ -1393,6 +1400,14 @@ impl ProjectPanel {
                                 menu.action(
                                     ui::utils::reveal_in_file_manager_label(is_remote),
                                     Box::new(RevealInFileManager),
+                                )
+                            })
+                            .when(open_with_editors.len() > 1, |menu| {
+                                menu.action(
+                                    t!("Open With..."),
+                                    Box::new(crab_actions::OpenWithPicker {
+                                        path: open_with_path.clone(),
+                                    }),
                                 )
                             })
                             .when(is_local, |menu| {

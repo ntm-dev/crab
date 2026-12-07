@@ -1150,6 +1150,18 @@ type WorkspaceItemBuilder =
 
 impl Global for ProjectItemRegistry {}
 
+/// Display name of an editor offered by "Open With..." / "Reopen Editor With...".
+pub fn open_with_editor_label(editor: crab_actions::OpenWithEditor) -> SharedString {
+    use crab_actions::OpenWithEditor;
+    match editor {
+        OpenWithEditor::Text => t!("Text Editor"),
+        OpenWithEditor::Markdown => t!("Markdown Preview"),
+        OpenWithEditor::Svg => t!("SVG Preview"),
+        OpenWithEditor::Tabular => t!("Tabular Data Preview"),
+    }
+    .into()
+}
+
 /// Registers a [ProjectItem] for the app. When opening a file, all the registered
 /// items will get a chance to open the file, starting from the project item that
 /// was added last.
@@ -5734,6 +5746,7 @@ impl Workspace {
         let mut serialize_workspace = true;
         match event {
             pane::Event::AddItem { item } => {
+                self.restore_bottom_dock_if_center_pane(&pane, cx);
                 item.added_to_pane(self, pane.clone(), window, cx);
                 cx.emit(Event::ItemAdded {
                     item: item.boxed_clone(),
@@ -5769,6 +5782,7 @@ impl Workspace {
                 focus_changed,
             } => {
                 window.invalidate_character_coordinates();
+                self.restore_bottom_dock_if_center_pane(&pane, cx);
 
                 pane.update(cx, |pane, _| {
                     pane.track_alternate_file_items();
@@ -7535,6 +7549,14 @@ impl Workspace {
 
     pub fn is_bottom_dock_maximized(&self) -> bool {
         self.bottom_dock_maximized
+    }
+
+    /// Opening something in the editor area while the bottom dock is maximized
+    /// would leave it hidden behind the terminal, so restore the dock size.
+    fn restore_bottom_dock_if_center_pane(&mut self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
+        if self.bottom_dock_maximized && self.panes.contains(pane) {
+            self.set_bottom_dock_maximized(false, cx);
+        }
     }
 
     pub fn set_bottom_dock_maximized(&mut self, maximized: bool, cx: &mut Context<Self>) {

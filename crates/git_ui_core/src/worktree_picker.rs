@@ -1249,7 +1249,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                         })
                         .when(!is_deleting && !is_current, |this| {
                             let open_in_new_window_button =
-                                IconButton::new(("open-new-window", ix), IconName::ArrowUpRight)
+                                IconButton::new(("open-new-window", ix), IconName::ExternalLink)
                                     .icon_size(IconSize::Small)
                                     .tooltip(Tooltip::text(t!("Open in New Window")))
                                     .on_click(cx.listener(move |picker, _, window, cx| {
@@ -1270,6 +1270,46 @@ impl PickerDelegate for WorktreePickerDelegate {
                                                 }),
                                                 cx,
                                             );
+                                            cx.emit(DismissEvent);
+                                        }
+                                    }));
+
+                            let open_in_current_window_button =
+                                IconButton::new(("open-current-window", ix), IconName::ExternalLinkIn)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text(t!("Open in Current Window")))
+                                    .on_click(cx.listener(move |picker, _, window, cx| {
+                                        let Some(entry) = picker.delegate.matches.get(ix) else {
+                                            return;
+                                        };
+                                        if let WorktreeEntry::Worktree { worktree, .. } = entry {
+                                            if picker
+                                                .delegate
+                                                .deleting_worktree_paths
+                                                .contains(&worktree.path)
+                                            {
+                                                return;
+                                            }
+                                            let switch = SwitchWorktree {
+                                                path: worktree.path.clone(),
+                                                display_name: worktree.directory_name(
+                                                    picker.delegate.worktree_name_anchor(),
+                                                ),
+                                            };
+                                            if let Some(workspace) =
+                                                picker.delegate.workspace.upgrade()
+                                            {
+                                                let focused_dock = picker.delegate.focused_dock;
+                                                workspace.update(cx, |workspace, cx| {
+                                                    crate::worktree_service::handle_switch_worktree(
+                                                        workspace,
+                                                        &switch,
+                                                        window,
+                                                        focused_dock,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
                                             cx.emit(DismissEvent);
                                         }
                                     }));
@@ -1310,6 +1350,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                             this.end_slot(
                                 h_flex()
                                     .gap_0p5()
+                                    .child(open_in_current_window_button)
                                     .child(open_in_new_window_button)
                                     .when(can_remove_from_window, |this| {
                                         let worktree_path = worktree.path.clone();

@@ -86,7 +86,6 @@ impl GitPanel {
                             .into()
                     };
                     let is_current = worktree.path.as_path() == current_path.as_ref();
-                    let path = worktree.path.clone();
                     h_flex()
                         .id(ElementId::Name(format!("worktree_{index}").into()))
                         .h(self.list_item_height())
@@ -124,14 +123,83 @@ impl GitPanel {
                             ),
                         )
                         .when(!is_current, |row| {
-                            row.on_click(move |_, _, cx| {
-                                let path = path.clone();
-                                cx.defer(move |cx| {
-                                    cx.dispatch_action(&crab_actions::OpenWorktreeInNewWindow {
-                                        path,
+                            let group: SharedString = format!("worktree-row-{index}").into();
+                            let switch_action = crab_actions::SwitchWorktree {
+                                path: worktree.path.clone(),
+                                display_name: worktree.display_name().to_string(),
+                            };
+                            let new_window_action = crab_actions::OpenWorktreeInNewWindow {
+                                path: worktree.path.clone(),
+                            };
+                            let menu_switch = switch_action.clone();
+                            let menu_new_window = new_window_action.clone();
+                            let current_button_action = switch_action;
+                            let new_window_button_action = new_window_action;
+                            row.group(group.clone())
+                                .child(
+                                    h_flex()
+                                        .gap_0p5()
+                                        .invisible()
+                                        .group_hover(group.clone(), |style| style.visible())
+                                        .child(
+                                            IconButton::new(
+                                                ("worktree-open-current", index),
+                                                IconName::ExternalLinkIn,
+                                            )
+                                            .icon_size(IconSize::Small)
+                                            .tooltip(Tooltip::text(t!("Open in Current Window")))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let action = current_button_action.clone();
+                                                cx.defer(move |cx| cx.dispatch_action(&action));
+                                            }),
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                ("worktree-open-new-window", index),
+                                                IconName::ExternalLink,
+                                            )
+                                            .icon_size(IconSize::Small)
+                                            .tooltip(Tooltip::text(t!("Open in New Window")))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let action = new_window_button_action.clone();
+                                                cx.defer(move |cx| cx.dispatch_action(&action));
+                                            }),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                    // Clicking the row asks where to open the worktree.
+                                    let switch = menu_switch.clone();
+                                    let new_window = menu_new_window.clone();
+                                    let focus_handle = this.focus_handle.clone();
+                                    let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+                                        menu.context(focus_handle.clone())
+                                            .entry(t!("Open in Current Window"), None, {
+                                                let switch = switch.clone();
+                                                move |_, cx| {
+                                                    let switch = switch.clone();
+                                                    cx.defer(move |cx| cx.dispatch_action(&switch));
+                                                }
+                                            })
+                                            .entry(t!("Open in New Window"), None, {
+                                                let new_window = new_window.clone();
+                                                move |_, cx| {
+                                                    let new_window = new_window.clone();
+                                                    cx.defer(move |cx| {
+                                                        cx.dispatch_action(&new_window)
+                                                    });
+                                                }
+                                            })
                                     });
-                                });
-                            })
+                                    this.set_context_menu(
+                                        menu,
+                                        event.position(),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }))
                         })
                 }))
         });
