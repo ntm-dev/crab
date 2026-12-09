@@ -228,7 +228,8 @@ pub fn section_sash<T: 'static + Clone + Render>(
             cx.stop_propagation();
             on_start(event, window, cx);
         });
-    deferred(sash).with_priority(1)
+    // Below popover menus (priority 1) so the sash never paints over them.
+    deferred(sash)
 }
 
 pub fn move_section<K: PartialEq + Clone>(order: &mut Vec<K>, dragged: &K, target: &K) -> bool {

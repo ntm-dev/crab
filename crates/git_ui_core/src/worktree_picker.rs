@@ -1250,7 +1250,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                         .when(!is_deleting && !is_current, |this| {
                             let open_in_new_window_button =
                                 IconButton::new(("open-new-window", ix), IconName::ExternalLink)
-                                    .icon_size(IconSize::Small)
+                                    .icon_size(IconSize::Medium)
                                     .tooltip(Tooltip::text(t!("Open in New Window")))
                                     .on_click(cx.listener(move |picker, _, window, cx| {
                                         let Some(entry) = picker.delegate.matches.get(ix) else {
@@ -1276,7 +1276,7 @@ impl PickerDelegate for WorktreePickerDelegate {
 
                             let open_in_current_window_button =
                                 IconButton::new(("open-current-window", ix), IconName::ExternalLinkIn)
-                                    .icon_size(IconSize::Small)
+                                    .icon_size(IconSize::Medium)
                                     .tooltip(Tooltip::text(t!("Open in Current Window")))
                                     .on_click(cx.listener(move |picker, _, window, cx| {
                                         let Some(entry) = picker.delegate.matches.get(ix) else {

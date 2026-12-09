@@ -146,7 +146,7 @@ impl GitPanel {
                 .size(IconSize::XSmall)
                 .color(Color::Muted),
             )
-            .child(Label::section_header(t!("Stashes")))
+            .child(Label::new(t!("Stashes")))
             .child(
                 div().relative().top(px(0.75)).child(
                     Label::new(count.to_string())

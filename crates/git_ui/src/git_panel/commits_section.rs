@@ -45,7 +45,7 @@ impl GitPanel {
                     .color(Color::Muted),
                 ),
             )
-            .child(Label::section_header(t!("Commits")))
+            .child(Label::new(t!("Commits")))
             .children(branch_name.clone().map(|name| {
                 Label::new(name)
                     .size(LabelSize::Small)

@@ -54,7 +54,7 @@ impl GitPanel {
                 .size(IconSize::XSmall)
                 .color(Color::Muted),
             )
-            .child(Label::section_header(t!("Worktrees")))
+            .child(Label::new(t!("Worktrees")))
             .child(
                 div().relative().top(px(0.75)).child(
                     Label::new(self.worktrees.len().to_string())
@@ -146,7 +146,7 @@ impl GitPanel {
                                                 ("worktree-open-current", index),
                                                 IconName::ExternalLinkIn,
                                             )
-                                            .icon_size(IconSize::Small)
+                                            .icon_size(IconSize::Medium)
                                             .tooltip(Tooltip::text(t!("Open in Current Window")))
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
@@ -159,7 +159,7 @@ impl GitPanel {
                                                 ("worktree-open-new-window", index),
                                                 IconName::ExternalLink,
                                             )
-                                            .icon_size(IconSize::Small)
+                                            .icon_size(IconSize::Medium)
                                             .tooltip(Tooltip::text(t!("Open in New Window")))
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
