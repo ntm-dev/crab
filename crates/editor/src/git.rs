@@ -2140,7 +2140,9 @@ impl Editor {
                 }),
                 priority: 0,
             }],
-            Some(Autoscroll::fit()),
+            // Autoscroll here would pull the viewport to the text cursor,
+            // which is unrelated to the hunk that was just clicked.
+            None,
             cx,
         )[0];
         self.git_peek = Some(GitPeek {

@@ -134,6 +134,8 @@ pub enum IconName {
     ExpandDown,
     ExpandUp,
     ExpandVertical,
+    ExternalLink,
+    ExternalLinkIn,
     Eye,
     EyeOff,
     File,

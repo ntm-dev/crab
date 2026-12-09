@@ -1061,6 +1061,7 @@ impl TerminalBuilder {
             init_command_startup_marker: None,
             init_command_startup_tx: None,
             event_loop_task: Task::ready(Ok(())),
+            title_poll_task: Task::ready(()),
             background_executor: background_executor.clone(),
             path_style,
             cwd_history: Vec::new(),
@@ -1395,6 +1396,7 @@ impl TerminalBuilder {
                 init_command_startup_marker: None,
                 init_command_startup_tx: None,
                 event_loop_task: Task::ready(Ok(())),
+                title_poll_task: Task::ready(()),
                 background_executor,
                 path_style,
                 cwd_history: if is_remote_terminal {
@@ -1456,6 +1458,26 @@ impl TerminalBuilder {
     }
 
     pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
+        // Like VS Code, poll the foreground process every 200ms; the title
+        // event only fires when the process name or cwd actually changed.
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            self.terminal.title_poll_task = cx.spawn(async move |terminal, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(200))
+                        .await;
+                    let alive = terminal.update(cx, |terminal, cx| {
+                        if let TerminalType::Pty { info, .. } = &terminal.terminal_type {
+                            info.emit_title_changed_if_changed(cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         //Event loop
         self.terminal.event_loop_task = cx.spawn(async move |terminal, cx| {
             while let Some(event) = self.events_rx.next().await {
@@ -1594,6 +1616,9 @@ pub struct Terminal {
     init_command_startup_marker: Option<String>,
     init_command_startup_tx: Option<Sender<()>>,
     event_loop_task: Task<Result<(), anyhow::Error>>,
+    /// Polls the foreground process so the title follows commands like
+    /// `docker exec -it ...` even when they produce no PTY output right away.
+    title_poll_task: Task<()>,
     background_executor: BackgroundExecutor,
     path_style: PathStyle,
     cwd_history: Vec<CwdHistoryEntry>,

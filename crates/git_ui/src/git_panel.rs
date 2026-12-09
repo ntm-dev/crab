@@ -850,7 +850,7 @@ impl Render for DraggedGitSection {
             .py_1()
             .rounded_md()
             .bg(cx.theme().colors().elevated_surface_background)
-            .child(Label::section_header(self.label.clone()))
+            .child(Label::new(self.label.clone()))
     }
 }
 

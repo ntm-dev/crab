@@ -949,22 +949,47 @@ impl GitPanel {
             .file_name()
             .unwrap_or_default()
             .to_string();
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &t!(
-                "Are you sure you want to stage {file} with merge conflicts?",
-                file = file_name
-            ),
-            None,
-            &[
-                PromptButton::new(t!("Yes")),
-                PromptButton::cancel(t!("Cancel")),
-            ],
-            cx,
-        );
+        let abs_path = active_repository
+            .read(cx)
+            .work_directory_abs_path
+            .join(conflicted.repo_path.as_std_path());
+        let fs = self.fs.clone();
+        let prompt_window = window.window_handle();
         cx.spawn(async move |this, cx| {
-            if answer.await != Ok(0) {
-                return;
+            // Git still reports the file as unmerged until it is staged, even
+            // when every conflict was edited out and saved. Only warn when the
+            // saved file still contains conflict markers.
+            let still_has_markers = match fs.load(&abs_path).await {
+                Ok(text) => text.lines().any(|line| {
+                    line.starts_with("<<<<<<< ")
+                        || line.starts_with(">>>>>>> ")
+                        || line == "<<<<<<<"
+                        || line == ">>>>>>>"
+                        || line == "======="
+                }),
+                Err(_) => true,
+            };
+            if still_has_markers {
+                let Ok(answer) = cx.update_window(prompt_window, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        &t!(
+                            "Are you sure you want to stage {file} with merge conflicts?",
+                            file = file_name
+                        ),
+                        None,
+                        &[
+                            PromptButton::new(t!("Yes")),
+                            PromptButton::cancel(t!("Cancel")),
+                        ],
+                        cx,
+                    )
+                }) else {
+                    return;
+                };
+                if answer.await != Ok(0) {
+                    return;
+                }
             }
             this.update(cx, |this, cx| {
                 this.change_file_stage(stage, repo_paths, cx);

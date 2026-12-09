@@ -261,6 +261,51 @@ pub mod workspace {
     );
 }
 
+/// An editor a file can be opened with via "Open With..." / "Reopen Editor With...".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenWithEditor {
+    Text,
+    Markdown,
+    Svg,
+    Tabular,
+}
+
+impl OpenWithEditor {
+    /// Editors that can open the given path. Always starts with [`Self::Text`].
+    pub fn available_for_path(path: &std::path::Path) -> Vec<Self> {
+        let mut editors = vec![Self::Text];
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        match extension.as_deref() {
+            Some("md" | "markdown" | "mdx") => editors.push(Self::Markdown),
+            Some("svg") => editors.push(Self::Svg),
+            Some("csv" | "tsv" | "psv" | "ssv") => editors.push(Self::Tabular),
+            _ => {}
+        }
+        editors
+    }
+}
+
+/// Shows a picker listing the editors a file can be opened with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Action)]
+#[action(namespace = workspace)]
+#[serde(deny_unknown_fields)]
+pub struct OpenWithPicker {
+    pub path: PathBuf,
+}
+
+/// Opens a file with a specific editor (text editor or a preview).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Action)]
+#[action(namespace = workspace)]
+#[serde(deny_unknown_fields)]
+pub struct OpenWith {
+    pub path: PathBuf,
+    pub editor: OpenWithEditor,
+}
+
 /// Describes which ref to base a new git worktree on. The worktree is
 /// always created in a detached HEAD state; users can opt into creating
 /// a branch afterwards from the worktree itself.

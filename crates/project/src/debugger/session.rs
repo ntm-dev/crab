@@ -2292,7 +2292,19 @@ impl Session {
         cx.emit(SessionStateEvent::Shutdown);
 
         cx.spawn(async move |this, cx| {
-            task.await;
+            // Some adapters never answer terminate/disconnect; don't wait on
+            // them forever, otherwise the session can never be stopped.
+            let timeout = cx.background_executor().timer(Duration::from_secs(3));
+            futures::select_biased! {
+                response = task.fuse() => {
+                    if response.is_none() {
+                        log::warn!("debug adapter did not accept the shutdown request");
+                    }
+                }
+                _ = timeout.fuse() => {
+                    log::warn!("debug adapter did not respond to shutdown in time, killing it");
+                }
+            }
             let _ = this.update(cx, |this, _| {
                 if let Some(adapter_client) = this.adapter_client() {
                     adapter_client.kill();

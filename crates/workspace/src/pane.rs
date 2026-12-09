@@ -3463,8 +3463,18 @@ impl Pane {
 
                             let entry_id = entry.to_proto();
 
+                            let reopen_with = entry_abs_path.clone().filter(|abs_path| {
+                                crab_actions::OpenWithEditor::available_for_path(abs_path).len() > 1
+                            });
+
                             menu = menu
                                 .separator()
+                                .when_some(reopen_with, |menu, abs_path| {
+                                    menu.action(
+                                        t!("Reopen Editor With..."),
+                                        Box::new(crab_actions::OpenWithPicker { path: abs_path }),
+                                    )
+                                })
                                 .when_some(entry_abs_path, |menu, abs_path| {
                                     menu.entry(
                                         t!("Copy Path"),

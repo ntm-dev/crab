@@ -2225,12 +2225,7 @@ impl EditorElement {
             .editor
             .read_with(cx, |editor, _| editor.workspace().map(|w| w.downgrade()));
 
-        let language_settings = self
-            .editor
-            .read(cx)
-            .buffer
-            .read(cx)
-            .language_settings(cx);
+        let language_settings = self.editor.read(cx).buffer.read(cx).language_settings(cx);
 
         let maybe_element = workspace.and_then(|workspace| {
             render_blame_entry_popover(
@@ -4663,16 +4658,20 @@ impl EditorElement {
                         highlighted_ranges.push((range, background_color));
                         continue;
                     }
+                    // First row: like VS Code's `shouldFillLineOnLineBreak`, a range
+                    // that continues on the next row is filled from its start column
+                    // to the right edge.
                     word_diff_full_rows.push((start, background_color));
+                    // Rows in between are entirely inside the range: fill them
+                    // edge to edge, blank rows included.
                     for row in start.row().0 + 1..end.row().0 {
                         word_diff_full_rows
                             .push((DisplayPoint::new(DisplayRow(row), 0), background_color));
                     }
+                    // Last row: from its start up to the end of the range.
                     if end.column() > 0 {
-                        highlighted_ranges.push((
-                            DisplayPoint::new(end.row(), 0)..end,
-                            background_color,
-                        ));
+                        highlighted_ranges
+                            .push((DisplayPoint::new(end.row(), 0)..end, background_color));
                     }
                 }
             }
@@ -4950,7 +4949,9 @@ impl EditorElement {
 
             if matches!(
                 layout.mode,
-                EditorMode::Full { .. } | EditorMode::Minimap { .. } | EditorMode::AutoHeight { .. }
+                EditorMode::Full { .. }
+                    | EditorMode::Minimap { .. }
+                    | EditorMode::AutoHeight { .. }
             ) {
                 let show_active_line_background = match layout.mode {
                     EditorMode::Full {
@@ -5850,9 +5851,9 @@ impl EditorElement {
                 if row < full_row_start || row >= full_row_end {
                     continue;
                 }
-                let x = if position.column() == 0 {
-                    text_bounds.origin.x
-                } else {
+                // Start where the text of the row starts (not at the padding to
+                // its left); when scrolled horizontally keep it inside the editor.
+                let x = {
                     let Some(line_layout) = layout
                         .position_map
                         .line_layouts
@@ -5862,13 +5863,14 @@ impl EditorElement {
                     };
                     let alignment_offset =
                         line_layout.alignment_offset(layout.text_align, layout.content_width);
-                    layout.content_origin.x
+                    (layout.content_origin.x
                         + Pixels::from(
                             ScrollPixelOffset::from(
                                 line_layout.x_for_index(position.column() as usize)
                                     + alignment_offset,
                             ) - layout.position_map.scroll_pixel_position.x,
-                        )
+                        ))
+                    .max(text_bounds.origin.x)
                 };
                 let y = layout.content_origin.y
                     + Pixels::from(
@@ -11186,8 +11188,7 @@ fn calculate_wrap_width(
     let wrap_width_for = |column: u32| (column as f32 * em_width).ceil();
 
     match soft_wrap {
-        SoftWrap::GitDiff => None,
-        SoftWrap::None => Some(wrap_width_for(MAX_LINE_LEN as u32 / 2)),
+        SoftWrap::GitDiff | SoftWrap::None => None,
         SoftWrap::EditorWidth => Some(editor_width),
         SoftWrap::Bounded(column) => Some(editor_width.min(wrap_width_for(column))),
     }
@@ -11230,14 +11231,13 @@ fn compute_auto_height_layout(
     let soft_wrap = editor.soft_wrap_mode(cx);
     let never_wraps_at_viewport =
         matches!(soft_wrap, SoftWrap::None) && editor.soft_wrap_mode_override.is_some();
-    let wrap_width =
-        calculate_wrap_width(soft_wrap, editor_width, em_width).map(|width| {
-            if never_wraps_at_viewport {
-                width
-            } else {
-                width.min(editor_width)
-            }
-        });
+    let wrap_width = calculate_wrap_width(soft_wrap, editor_width, em_width).map(|width| {
+        if never_wraps_at_viewport {
+            width
+        } else {
+            width.min(editor_width)
+        }
+    });
     if wrap_width.is_some() && editor.set_wrap_width(wrap_width, cx) {
         snapshot = editor.snapshot(window, cx);
     }

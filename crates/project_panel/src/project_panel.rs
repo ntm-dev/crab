@@ -265,7 +265,7 @@ impl Render for DraggedExplorerSection {
             .bg(colors.elevated_surface_background)
             .border_1()
             .border_color(colors.border_focused)
-            .child(Label::section_header(self.title.clone()))
+            .child(Label::new(self.title.clone()))
     }
 }
 
@@ -413,6 +413,7 @@ struct EntryDetails {
     is_cut: bool,
     is_empty_folder_row: bool,
     sticky: Option<StickyDetails>,
+    is_active_file: bool,
     filename_text_color: Color,
     diagnostic_severity: Option<DiagnosticSeverity>,
     diagnostic_mark: Option<DiagnosticMark>,
@@ -1352,6 +1353,13 @@ impl ProjectPanel {
                     project.languages(),
                 );
 
+            let open_with_path = worktree.absolutize(&entry.path);
+            let open_with_editors = if is_dir {
+                Vec::new()
+            } else {
+                crab_actions::OpenWithEditor::available_for_path(&open_with_path)
+            };
+
             let settings = ProjectPanelSettings::get_global(cx);
             let visible_worktrees_count = project.visible_worktrees(cx).count();
             let should_hide_rename = is_root
@@ -1393,6 +1401,14 @@ impl ProjectPanel {
                                 menu.action(
                                     ui::utils::reveal_in_file_manager_label(is_remote),
                                     Box::new(RevealInFileManager),
+                                )
+                            })
+                            .when(open_with_editors.len() > 1, |menu| {
+                                menu.action(
+                                    t!("Open With..."),
+                                    Box::new(crab_actions::OpenWithPicker {
+                                        path: open_with_path.clone(),
+                                    }),
                                 )
                             })
                             .when(is_local, |menu| {
@@ -1899,6 +1915,7 @@ impl ProjectPanel {
 
         let expanded = self.open_editors_expanded;
         let colors = cx.theme().colors().clone();
+        let info_color = cx.theme().status().info;
         let mut rows = Vec::new();
         if expanded && let Some(workspace) = self.workspace.upgrade() {
             let mut row_ix = 0usize;
@@ -1982,8 +1999,14 @@ impl ProjectPanel {
                             .h(ui::scaled_px(22.))
                             .items_center()
                             .cursor_pointer()
-                            .when(selected, |row| row.bg(colors.element_selected))
-                            .hover(|row| row.bg(colors.element_hover))
+                            .when(selected, |row| row.bg(info_color.alpha(0.08)))
+                            .hover(|row| {
+                                row.bg(if selected {
+                                    info_color.alpha(0.12)
+                                } else {
+                                    colors.element_hover
+                                })
+                            })
                             .child(
                                 div().w(px(20.)).flex_none().child(
                                     IconButton::new(
@@ -2069,7 +2092,7 @@ impl ProjectPanel {
                         .size(IconSize::Small)
                         .color(Color::Muted),
                     )
-                    .child(Label::section_header(t!("Open Editors")))
+                    .child(Label::new(t!("Open Editors")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_editors_expanded = !this.open_editors_expanded;
                         cx.notify();
@@ -2185,7 +2208,8 @@ impl ProjectPanel {
                     });
                 }),
             );
-        deferred(sash_element).with_priority(1)
+        // Below popover menus (priority 1) so the sash never paints over them.
+        deferred(sash_element)
     }
 
     fn resize_section(&mut self, y: Pixels, cx: &mut Context<Self>) {
@@ -2329,7 +2353,7 @@ impl ProjectPanel {
                             .size(IconSize::Small)
                             .color(Color::Muted),
                         )
-                        .child(Label::section_header(t!("Outline"))),
+                        .child(Label::new(t!("Outline"))),
                     ExplorerSection::Outline,
                     SharedString::from(t!("Outline").to_string()),
                     cx,
@@ -2383,7 +2407,7 @@ impl ProjectPanel {
                 .size(IconSize::Small)
                 .color(Color::Muted),
             )
-            .child(Label::section_header(title).truncate())
+            .child(Label::new(title).truncate())
             .child(div().flex_1())
             .child(
                 IconButton::new("explorer-new-file", IconName::NewFile)
@@ -7136,14 +7160,21 @@ impl ProjectPanel {
         let depth = details.depth;
         let worktree_id = details.worktree_id;
 
+        // The selected row gets the same bluish fill as the selected row in the git panel.
+        let info_color = cx.theme().status().info;
+        let use_selected_fill = (is_active || details.is_active_file) && !is_sticky;
         let bg_color = if is_marked {
             item_colors.marked
+        } else if use_selected_fill {
+            info_color.alpha(0.08)
         } else {
             item_colors.default
         };
 
         let bg_hover_color = if is_marked {
             item_colors.marked
+        } else if use_selected_fill {
+            info_color.alpha(0.12)
         } else {
             item_colors.hover
         };
@@ -8222,6 +8253,7 @@ impl ProjectPanel {
             is_cut,
             is_empty_folder_row: self.state.is_empty_folder_row(entry.id),
             sticky,
+            is_active_file,
             filename_text_color,
             diagnostic_severity,
             diagnostic_mark,

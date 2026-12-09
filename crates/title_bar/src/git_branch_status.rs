@@ -1,4 +1,5 @@
-use gpui::{Entity, Subscription, WeakEntity};
+use git_ui_core::worktree_picker::WorktreePicker;
+use gpui::{Entity, SharedString, Subscription, WeakEntity};
 use i18n::t;
 use project::Project;
 use ui::{PopoverMenu, TintColor, Tooltip, prelude::*};
@@ -38,7 +39,7 @@ impl Render for GitBranchStatus {
             return div().into_any_element();
         };
 
-        let (label, is_detached, is_dirty) = {
+        let (label, is_detached, is_dirty, worktree_name) = {
             let repo = repository.read(cx);
             let status = repo.status_summary();
             let tracked = status.index + status.worktree;
@@ -60,7 +61,25 @@ impl Render for GitBranchStatus {
                             .collect::<String>()
                     })
                 });
-            (name, repo.branch.is_none(), is_dirty)
+            let worktree_name: SharedString = crate::linked_worktree_name_anchor(
+                repo.main_worktree_abs_path(),
+                project::repo_identity_path_if_local(&repo.common_dir_abs_path, repo.path_style),
+                repo.is_linked_worktree(),
+            )
+            .and_then(|anchor| {
+                project::linked_worktree_short_name(anchor, repo.work_directory_abs_path.as_ref())
+            })
+            .or_else(|| {
+                repo.is_linked_worktree()
+                    .then(|| {
+                        repo.work_directory_abs_path
+                            .file_name()
+                            .map(|name| SharedString::from(name.to_string_lossy().into_owned()))
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| "main".into());
+            (name, repo.branch.is_none(), is_dirty, worktree_name)
         };
 
         let Some(label) = label else {
@@ -74,7 +93,37 @@ impl Render for GitBranchStatus {
         };
         let workspace = self.workspace.clone();
 
-        PopoverMenu::new("status-bar-branch-menu")
+        let worktree_tooltip = worktree_name.clone();
+        let picker_project = self.project.clone();
+        let picker_workspace = self.workspace.clone();
+        let worktree_label = PopoverMenu::new("status-bar-worktree-menu")
+            .menu(move |window, cx| {
+                Some(cx.new(|cx| {
+                    WorktreePicker::new(picker_project.clone(), picker_workspace.clone(), window, cx)
+                }))
+            })
+            .trigger_with_tooltip(
+                Button::new("status-bar-worktree-trigger", worktree_name)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                    .label_size(LabelSize::Default)
+                    .color(Color::Default)
+                    .start_icon(
+                        Icon::new(IconName::GitWorktree)
+                            .size(IconSize::Small)
+                            .color(Color::Default),
+                    ),
+                move |_window, cx| {
+                    Tooltip::with_meta(
+                        t!("Worktree"),
+                        Some(&crab_actions::git::Worktree),
+                        t!("Currently In Use: {worktree}", worktree = worktree_tooltip),
+                        cx,
+                    )
+                },
+            )
+            .anchor(gpui::Anchor::BottomLeft);
+
+        let branch_menu = PopoverMenu::new("status-bar-branch-menu")
             .menu(move |window, cx| {
                 git_ui_core::build_branch_picker(
                     workspace.clone(),
@@ -107,7 +156,12 @@ impl Render for GitBranchStatus {
                     )
                 },
             )
-            .anchor(gpui::Anchor::BottomLeft)
+            .anchor(gpui::Anchor::BottomLeft);
+
+        h_flex()
+            .gap_0p5()
+            .child(worktree_label)
+            .child(branch_menu)
             .into_any_element()
     }
 }

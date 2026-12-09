@@ -318,7 +318,9 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) {
         let behavior = Self::entry_click_action(secondary, cx);
-        self.open_history_file_with(commit, file, behavior, window, cx);
+        // A plain click opens a preview tab that the next click replaces; a
+        // double click (secondary) keeps the tab.
+        self.open_history_file_inner(commit, file, behavior, !secondary, window, cx);
     }
 
     pub(super) fn open_history_working_file(
@@ -357,6 +359,18 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_history_file_inner(commit, file, behavior, false, window, cx);
+    }
+
+    fn open_history_file_inner(
+        &self,
+        commit: usize,
+        file: usize,
+        behavior: GitPanelClickBehavior,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(sha) = self
             .commit_history_entries()
             .get(commit)
@@ -373,9 +387,16 @@ impl GitPanel {
         let path = file.path.clone();
         let workspace = self.workspace.clone();
         match behavior {
-            GitPanelClickBehavior::ProjectDiff => {
-                CommitView::open_at_file(sha, repository.downgrade(), workspace, path, window, cx)
-            }
+            GitPanelClickBehavior::ProjectDiff => CommitView::open_file_in_commit(
+                sha,
+                repository.downgrade(),
+                workspace,
+                path,
+                true,
+                preview,
+                window,
+                cx,
+            ),
             GitPanelClickBehavior::ViewFile if file.status != StatusCode::Deleted => {
                 let commit_diff = repository.update(cx, |repository, _| {
                     repository.load_commit_diff(sha.clone(), false)
@@ -406,15 +427,18 @@ impl GitPanel {
                 })
                 .detach_and_log_err(cx);
             }
-            GitPanelClickBehavior::FileDiff | GitPanelClickBehavior::ViewFile => CommitView::open(
-                sha,
-                repository.downgrade(),
-                workspace,
-                None,
-                Some(path),
-                window,
-                cx,
-            ),
+            GitPanelClickBehavior::FileDiff | GitPanelClickBehavior::ViewFile => {
+                CommitView::open_file_in_commit(
+                    sha,
+                    repository.downgrade(),
+                    workspace,
+                    path,
+                    false,
+                    preview,
+                    window,
+                    cx,
+                )
+            }
         }
     }
 

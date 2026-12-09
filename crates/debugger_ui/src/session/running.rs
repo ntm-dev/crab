@@ -1962,9 +1962,10 @@ impl RunningState {
     }
 
     pub fn stop_thread(&self, cx: &mut Context<Self>) {
-        let Some(thread_id) = self.thread_id else {
-            return;
-        };
+        // Without a selected thread (e.g. adapters that never report one) the
+        // button must still work, so terminate every thread instead of
+        // silently doing nothing.
+        let thread_ids = self.thread_id.map(|thread_id| vec![thread_id; 1]);
 
         self.workspace
             .update(cx, |workspace, cx| {
@@ -1979,7 +1980,7 @@ impl RunningState {
             .log_err();
 
         self.session().update(cx, |state, cx| {
-            state.terminate_threads(Some(vec![thread_id; 1]), cx);
+            state.terminate_threads(thread_ids, cx);
         });
     }
 

@@ -221,6 +221,14 @@
     "description": "Mở một terminal mới với thư mục làm việc đã chỉ định.",
     "name": "Mở terminal"
   },
+  "workspace::OpenWith": {
+    "description": "Mở tệp bằng trình soạn thảo đã chọn (văn bản hoặc bản xem trước).",
+    "name": "Mở bằng trình soạn thảo"
+  },
+  "workspace::OpenWithPicker": {
+    "description": "Hiện danh sách trình soạn thảo để mở hoặc mở lại tệp.",
+    "name": "Mở bằng..."
+  },
   "workspace::OpenWithSystem": {
     "description": "Mở tệp đã chọn bằng ứng dụng mặc định của hệ thống.",
     "name": "Mở bằng ứng dụng mặc định của hệ thống"

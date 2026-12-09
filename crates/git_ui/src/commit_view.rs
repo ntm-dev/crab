@@ -331,6 +331,64 @@ impl CommitView {
         window: &mut Window,
         cx: &mut App,
     ) {
+        Self::open_internal(
+            commit_sha,
+            repo,
+            workspace,
+            stash,
+            file_filter,
+            scroll_to,
+            ignore_shallow_boundary,
+            false,
+            window,
+            cx,
+        )
+    }
+
+    /// Opens the diff of a single file of a commit. When `preview` is set the
+    /// view takes the pane's preview tab (replacing the previous preview), just
+    /// like opening a file from the project panel does.
+    pub(crate) fn open_file_in_commit(
+        commit_sha: String,
+        repo: WeakEntity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        path: RepoPath,
+        scroll_only: bool,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (file_filter, scroll_to) = if scroll_only {
+            (None, Some(path))
+        } else {
+            (Some(path), None)
+        };
+        Self::open_internal(
+            commit_sha,
+            repo,
+            workspace,
+            None,
+            file_filter,
+            scroll_to,
+            false,
+            preview,
+            window,
+            cx,
+        )
+    }
+
+    fn open_internal(
+        commit_sha: String,
+        repo: WeakEntity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        stash: Option<usize>,
+        file_filter: Option<RepoPath>,
+        scroll_to: Option<RepoPath>,
+        ignore_shallow_boundary: bool,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let commit_diff = repo
             .update(cx, |repo, _| {
                 repo.load_commit_diff(commit_sha.clone(), ignore_shallow_boundary)
@@ -369,7 +427,7 @@ impl CommitView {
                                 workspace_entity,
                                 workspace_handle,
                                 stash,
-                                file_filter,
+                                file_filter.clone(),
                                 scroll_to,
                                 window,
                                 cx,
@@ -378,18 +436,35 @@ impl CommitView {
 
                         let pane = workspace.active_pane();
                         pane.update(cx, |pane, cx| {
-                            let ix = pane.items().position(|item| {
-                                let commit_view = item.downcast::<CommitView>();
-                                commit_view
-                                    .is_some_and(|view| view.read(cx).commit.sha == commit_sha)
+                            // As a preview, take over the pane's current preview tab
+                            // (closing it) and remember where it was.
+                            let preview_index = if preview {
+                                pane.replace_preview_item_id(commit_view.entity_id(), window, cx)
+                            } else {
+                                None
+                            };
+                            // A per-file revision view replaces any other revision
+                            // view of the same file so stepping through history
+                            // reuses one tab instead of opening a new one each time.
+                            // A preview only ever replaces the pane's preview tab (done
+                            // above); tabs the user kept (double click) are left alone.
+                            let existing = pane.items().enumerate().find_map(|(ix, item)| {
+                                if preview {
+                                    return None;
+                                }
+                                let view = item.downcast::<CommitView>()?;
+                                let matches = {
+                                    let view = view.read(cx);
+                                    let same_commit = view.commit.sha == commit_sha
+                                        && view.file_filter == file_filter;
+                                    let same_file_revision = file_filter.is_some()
+                                        && view.file_filter == file_filter
+                                        && view.stash.is_none();
+                                    same_commit || same_file_revision
+                                };
+                                matches.then_some((ix, view))
                             });
-                            if let Some(ix) = ix {
-                                let existing = pane
-                                    .items()
-                                    .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).commit.sha == commit_sha)
-                                    .unwrap();
-
+                            if let Some((ix, existing)) = existing {
                                 pane.remove_item(existing.item_id(), false, false, window, cx);
                                 pane.add_item(
                                     Box::new(commit_view),
@@ -400,7 +475,14 @@ impl CommitView {
                                     cx,
                                 );
                             } else {
-                                pane.add_item(Box::new(commit_view), true, true, None, window, cx);
+                                pane.add_item(
+                                    Box::new(commit_view),
+                                    true,
+                                    true,
+                                    preview_index,
+                                    window,
+                                    cx,
+                                );
                             }
                         })
                     })
@@ -1338,6 +1420,21 @@ impl Item for CommitView {
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
         Some(Icon::new(IconName::GitCommit).color(Color::Muted))
+    }
+
+    fn tab_content(
+        &self,
+        params: workspace::item::TabContentParams,
+        _window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        // Preview tabs are shown in italics, same as editor tabs.
+        let text = self.tab_content_text(params.detail.unwrap_or_default(), cx);
+        Label::new(text)
+            .single_line()
+            .color(params.text_color())
+            .when(params.preview, |this| this.italic())
+            .into_any_element()
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
