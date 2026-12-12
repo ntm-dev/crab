@@ -329,8 +329,9 @@ impl DiagramView {
         )
     }
 
-    /// The inspector of the selected node while a past run is looked at: what the task was
-    /// asked and what it left, to read only.
+    /// The inspector of the selected node while a past run is looked at, or of a node the run's
+    /// coordinator added: what the task was asked and what it left, to read only. An added node
+    /// can be kept in the workflow.
     pub(crate) fn render_viewed_node(
         &self,
         palette: &Palette,
@@ -338,7 +339,19 @@ impl DiagramView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let id = self.selected()?.to_string();
-        let node = self.drawn().nodes.iter().find(|node| node.id == id)?;
+        let node = self.canvas_nodes().find(|node| node.id == id)?;
+        let keep = self.is_added(&id, cx).then(|| {
+            let kept = id.clone();
+            div().debug_selector(|| "diagram-keep-node".into()).child(
+                Button::new("diagram-keep-node", t!("Keep in workflow"))
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                    .style(ButtonStyle::Filled)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.keep_added(Some(vec![kept.clone()]), cx)
+                    })),
+            )
+        });
         let title = if node.title.trim().is_empty() {
             t!("Untitled")
         } else {
@@ -367,6 +380,7 @@ impl DiagramView {
                         .child(section(t!("Name")))
                         .child(Label::new(title).size(LabelSize::Small)),
                 )
+                .children(keep)
                 .child(
                     v_flex()
                         .gap(px(INSPECTOR_PADDING / 2.))

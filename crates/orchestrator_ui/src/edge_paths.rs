@@ -11,7 +11,9 @@ use crate::{
         distance_to_segment, edge_positions, node_rect, node_size, sided_edge_curve, to_screen,
     },
     layout,
-    style::{EDGE_DASH, EDGE_DASH_GAP, EDGE_LOOP_DASH, EDGE_LOOP_GAP},
+    style::{
+        EDGE_DASH, EDGE_DASH_GAP, EDGE_LOOP_DASH, EDGE_LOOP_GAP, EDGE_ORIGIN_DASH, EDGE_ORIGIN_GAP,
+    },
 };
 use orchestrator::{Diagram, Edge, Viewport};
 use std::rc::Rc;
@@ -202,6 +204,9 @@ pub(crate) struct EdgeShape {
     /// Whether the task the edge leaves failed, so the run won't go along it: drawn dashed in
     /// the error color.
     pub failed: bool,
+    /// Whether the edge only shows where a task the coordinator added came from: drawn light
+    /// and dotted, never active, as the run does not follow it.
+    pub origin: bool,
 }
 
 /// The point `fraction` (0 to 1) of the way along the polyline `points`, measured by length.
@@ -227,33 +232,39 @@ pub(crate) fn point_along(points: &[Point], fraction: f32) -> Option<Point> {
 }
 
 /// The shapes of `paths`. Computed in world units and then mapped to the screen, so the
-/// arrowhead scales with the zoom like the rest of the diagram.
+/// arrowhead scales with the zoom like the rest of the diagram. `is_origin` tells the arrows
+/// that only show where a task the coordinator added came from.
 pub(crate) fn edge_shapes(
     paths: &[(Edge, EdgePath)],
     view: &Viewport,
     selection: Option<&Selection>,
     is_active: &dyn Fn(&Edge) -> bool,
     has_failed: &dyn Fn(&str) -> bool,
+    is_origin: &dyn Fn(&Edge) -> bool,
 ) -> Vec<EdgeShape> {
     paths
         .iter()
         .filter_map(|(edge, path)| {
             let (end, tangent) = path.arrival()?;
+            let origin = is_origin(edge);
             // An arrow "after it ends, even if it failed" still leads on from a failed task.
-            let failed = !matches!(edge.kind, orchestrator::EdgeKind::AfterFinish)
+            let failed = !origin
+                && !matches!(edge.kind, orchestrator::EdgeKind::AfterFinish)
                 && has_failed(&edge.from);
             Some(EdgeShape {
                 path: path.map(|world| to_screen(view, world)),
                 arrow: arrow_head(end, tangent).map(|world| to_screen(view, world)),
                 selected: selection == Some(&Selection::Edge(edge.clone())),
-                active: is_active(edge),
+                active: !origin && is_active(edge),
                 dash: match edge.kind {
+                    _ if origin => Some((EDGE_ORIGIN_DASH, EDGE_ORIGIN_GAP)),
                     _ if failed => Some((EDGE_DASH, EDGE_DASH_GAP)),
                     orchestrator::EdgeKind::AfterSuccess => None,
                     orchestrator::EdgeKind::AfterFinish => Some((EDGE_DASH, EDGE_DASH_GAP)),
                     orchestrator::EdgeKind::Loop { .. } => Some((EDGE_LOOP_DASH, EDGE_LOOP_GAP)),
                 },
                 failed,
+                origin,
             })
         })
         .collect()
@@ -307,6 +318,7 @@ mod tests {
             width: None,
             height: None,
             settings: Default::default(),
+            coordinator: false,
         }
     }
 
@@ -381,7 +393,7 @@ mod tests {
         assert_eq!(points.first(), Some(&Point { x: 240., y: 44. }));
         assert_eq!(points.last(), Some(&Point { x: 800., y: 44. }));
         // The arrow still arrives from the left, at the input handle.
-        let shapes = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false);
+        let shapes = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false, &|_| false);
         assert_eq!(shapes[0].arrow[0], Point { x: 800., y: 44. });
         assert!(shapes[0].arrow[1].x < 800.);
     }
@@ -511,7 +523,7 @@ mod tests {
         assert_eq!((*start, *end), (Point { x: 220., y: 88. }, Point { x: 220., y: 300. }));
         assert_eq!((control_a.x, control_b.x), (220., 220.));
         assert!(control_a.y > start.y && control_b.y < end.y);
-        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false);
+        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false, &|_| false);
         assert_eq!(shapes[0].arrow[0], Point { x: 220., y: 300. });
         assert!(shapes[0].arrow[1].y < 300. && shapes[0].arrow[2].y < 300.);
         // A click on the middle of the line selects it.
@@ -526,7 +538,7 @@ mod tests {
                 vec![node("a", 0., 0.), node("b", 600., 300.)],
                 vec![sided_edge("a", Side::Right, "b", to_side)],
             );
-            let shape = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false);
+            let shape = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false, &|_| false);
             shape[0].arrow
         };
         let [tip, base_a, base_b] = arrow_for(Side::Left);
@@ -552,6 +564,7 @@ mod tests {
             None,
             &|_| false,
             &|id| id == "a",
+            &|_| false,
         );
         let marks: Vec<_> = shapes.iter().map(|s| (s.failed, s.dash)).collect();
         assert_eq!(
@@ -563,6 +576,36 @@ mod tests {
                 (false, None),
             ]
         );
+    }
+
+    #[test]
+    fn the_arrow_into_an_added_task_from_its_coordinator_is_light_and_dotted() {
+        // "lead" coordinates and added "x"; "a" waits for "lead" to end, as the user drew it.
+        let mut d = diagram(
+            vec![node("lead", 0., 0.), node("x", 400., 0.), node("a", 400., 300.)],
+            vec![edge("lead", "x"), edge("lead", "a")],
+        );
+        for edge in &mut d.edges {
+            edge.kind = orchestrator::EdgeKind::AfterFinish;
+        }
+        let shapes = edge_shapes(
+            &edge_paths(&d),
+            &Viewport::default(),
+            None,
+            &|_| true,
+            &|_| false,
+            &|edge| edge.from == "lead" && edge.to == "x",
+        );
+        let marks: Vec<_> = shapes.iter().map(|s| (s.origin, s.active, s.dash)).collect();
+        assert_eq!(
+            marks,
+            [
+                // Not followed by the run: no dots travel along it while "x" runs.
+                (true, false, Some((EDGE_ORIGIN_DASH, EDGE_ORIGIN_GAP))),
+                (false, true, Some((EDGE_DASH, EDGE_DASH_GAP))),
+            ]
+        );
+        assert_ne!((EDGE_ORIGIN_DASH, EDGE_ORIGIN_GAP), (EDGE_DASH, EDGE_DASH_GAP));
     }
 
     #[test]
@@ -585,7 +628,7 @@ mod tests {
                 .all(|piece| !segment_enters(piece[0], piece[1], &middle)),
             "{points:?}"
         );
-        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false);
+        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false, &|_| false);
         assert_eq!(shapes[0].arrow[0], Point { x: 120., y: 600. });
         assert!(shapes[0].arrow[1].y < 600., "arrives from above");
     }

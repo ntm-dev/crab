@@ -1,7 +1,7 @@
 //! The command a coordinator agent runs to look at and change the workflow it belongs to.
 //!
 //!     crab-workflow status  <run.json>
-//!     crab-workflow add-task <run.json> --id ID --prompt TEXT [--depends-on a,b] [--agent claude]
+//!     crab-workflow add-task <run.json> --id ID --prompt TEXT [--depends-on a,b] [--agent claude] [--title TEXT]
 //!     crab-workflow message <run.json> --to TASK --text TEXT
 //!
 //! `status` reads the saved run. The other two leave a request for Crab, which answers within a
@@ -54,7 +54,8 @@ fn run(arguments: Vec<String>) -> Result<()> {
                 coordinator: false,
                 settings: Default::default(),
             };
-            send(&run_file, &Request::AddTask { task })
+            let title = options.get("title");
+            send(&run_file, &Request::AddTask { task, title })
         }
         "message" => {
             let options = Options::parse(rest)?;

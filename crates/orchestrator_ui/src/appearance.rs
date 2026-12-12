@@ -129,6 +129,9 @@ pub(crate) fn tile_background(color: Hsla) -> Hsla {
     }
 }
 
+/// How much of the canvas shows through the background of a node the run's coordinator added.
+const ADDED_NODE_FADE: f32 = 0.6;
+
 /// The colors a card is drawn with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CardColors {
@@ -153,9 +156,16 @@ pub(crate) fn card_colors(card: &NodeCard, palette: &Palette) -> CardColors {
             palette.field_background,
         ),
     };
+    let background = card.background.unwrap_or(palette.node_background);
+    // A node the run's coordinator added fades into the canvas: it belongs to the run only.
+    let background = if card.added {
+        background.blend(palette.background.opacity(ADDED_NODE_FADE))
+    } else {
+        background
+    };
     CardColors {
         border: card.color,
-        background: card.background.unwrap_or(palette.node_background),
+        background,
         icon,
         tile_border,
         tile_background,
@@ -766,6 +776,23 @@ impl DiagramView {
             .ok();
         });
 
+        let this = cx.entity().downgrade();
+        let orchestration = Switch::new(
+            "diagram-setting-orchestration-switch",
+            if self.coordinator_id().is_some() {
+                ToggleState::Selected
+            } else {
+                ToggleState::Unselected
+            },
+        )
+        .label(t!("Orchestration"))
+        .label_position(SwitchLabelPosition::End)
+        .on_click(move |state, window, cx| {
+            let on = *state == ToggleState::Selected;
+            this.update(cx, |view, cx| view.set_orchestration(on, window, cx))
+                .ok();
+        });
+
         Some(
             v_flex()
                 .debug_selector(|| "diagram-settings".into())
@@ -780,6 +807,11 @@ impl DiagramView {
                     div()
                         .debug_selector(|| "diagram-setting-animation".into())
                         .child(animation),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "diagram-settings-orchestration".into())
+                        .child(orchestration),
                 )
                 .child(background)
                 .child(node_color)
@@ -821,6 +853,7 @@ mod tests {
             width: None,
             height: None,
             settings: Default::default(),
+            coordinator: false,
         };
         let mut settings = DiagramSettings::default();
         assert_eq!(node_color(&node, &settings), None);
@@ -846,6 +879,7 @@ mod tests {
             width: None,
             height: None,
             settings: Default::default(),
+            coordinator: false,
         }
     }
 
@@ -902,6 +936,8 @@ mod tests {
             icon: Some(IconName::Chat),
             color,
             background,
+            coordinator: false,
+            added: false,
             bounds: crate::geometry::Rect::default(),
         }
     }

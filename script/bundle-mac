@@ -100,6 +100,7 @@ if [[ "$target_dir" = "release" ]]; then
 else
     cargo --config .cargo/bundle-config.toml build ${build_flag} ${zed_features} --package crab --package cli --target $target_triple
 fi
+cargo --config .cargo/bundle-config.toml build ${build_flag} --package orchestrator --bin crab-workflow --target $target_triple
 # Build remote_server in separate invocation to prevent feature unification from other crates
 # from influencing dynamic libraries required by it.
 cargo --config .cargo/bundle-config.toml build ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
@@ -226,6 +227,7 @@ function sign_app_binaries() {
         echo "Code signing binaries"
         # sequence of codesign commands modeled after this example: https://developer.apple.com/forums/thread/701514
         /usr/bin/codesign --deep --force --timestamp --options runtime --sign "$IDENTITY" "${app_path}/Contents/MacOS/cli" -v
+        /usr/bin/codesign --deep --force --timestamp --options runtime --sign "$IDENTITY" "${app_path}/Contents/MacOS/crab-workflow" -v
         /usr/bin/codesign --deep --force --timestamp --options runtime --sign "$IDENTITY" "${app_path}/Contents/MacOS/git" -v
         /usr/bin/codesign --deep --force --timestamp --options runtime --entitlements crates/crab/resources/zed.entitlements --sign "$IDENTITY" "${app_path}/Contents/MacOS/crab" -v
         /usr/bin/codesign --force --timestamp --options runtime --entitlements crates/crab/resources/zed.entitlements --sign "$IDENTITY" "${app_path}" -v
@@ -233,6 +235,7 @@ function sign_app_binaries() {
         echo "Code signing binaries with a self-signed certificate"
         # Apple's timestamp server and notarization only accept Apple-issued certificates.
         /usr/bin/codesign --force --timestamp=none --sign "$IDENTITY" "${app_path}/Contents/MacOS/cli" -v
+        /usr/bin/codesign --force --timestamp=none --sign "$IDENTITY" "${app_path}/Contents/MacOS/crab-workflow" -v
         /usr/bin/codesign --force --timestamp=none --sign "$IDENTITY" "${app_path}/Contents/MacOS/git" -v
         /usr/bin/codesign --force --timestamp=none --entitlements crates/crab/resources/zed.entitlements --sign "$IDENTITY" "${app_path}/Contents/MacOS/crab" -v
         /usr/bin/codesign --force --timestamp=none --entitlements crates/crab/resources/zed.entitlements --sign "$IDENTITY" "${app_path}" -v
@@ -327,6 +330,7 @@ function sign_binary() {
 
 cp target/${target_triple}/${target_dir}/crab "${app_path}/Contents/MacOS/crab"
 cp target/${target_triple}/${target_dir}/cli "${app_path}/Contents/MacOS/cli"
+cp target/${target_triple}/${target_dir}/crab-workflow "${app_path}/Contents/MacOS/crab-workflow"
 
 if [[ "$target_dir" = "release" && -n "${CI:-}${BUNDLE_DSYM:-}" ]]; then
     dsym_path="target/${target_triple}/${target_dir}/Crab.dSYM"
@@ -342,7 +346,7 @@ if [[ "$target_dir" = "release" && -n "${CI:-}${BUNDLE_DSYM:-}" ]]; then
 fi
 
 if [[ "$target_dir" = "release" && "$local_install" != true ]]; then
-    strip -x "${app_path}/Contents/MacOS/crab" "${app_path}/Contents/MacOS/cli"
+    strip -x "${app_path}/Contents/MacOS/crab" "${app_path}/Contents/MacOS/cli" "${app_path}/Contents/MacOS/crab-workflow"
     strip -x "target/${target_triple}/${target_dir}/remote_server"
 fi
 

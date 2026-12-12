@@ -113,7 +113,7 @@ impl DiagramView {
             return empty(t!("No finished runs yet")).into_any_element();
         }
         let heading = match &task {
-            Some(id) => t!("How long {task} took in the last runs", task = self.task_title(id)),
+            Some(id) => t!("How long {task} took in the last runs", task = self.task_title(id, cx)),
             None => t!("How long the last runs took"),
         };
         let status = cx.theme().status();

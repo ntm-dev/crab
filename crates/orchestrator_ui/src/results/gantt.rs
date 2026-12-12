@@ -109,11 +109,16 @@ pub(crate) fn outcome_color(outcome: Option<Status>, cx: &App) -> Hsla {
 }
 
 impl DiagramView {
-    /// The name of node `id` as the diagram shows it, or the id of a task no node has.
-    pub(crate) fn task_title(&self, id: &str) -> SharedString {
-        self.drawn()
-            .nodes
-            .iter()
+    /// The name of node `id` as the canvas shows it, else as the run shown drew it (a task its
+    /// coordinator added, or a node deleted since), or the id of a task no node has.
+    pub(crate) fn task_title(&self, id: &str, cx: &App) -> SharedString {
+        let ran = self
+            .run_handle()
+            .and_then(|handle| handle.run(cx).diagram.as_ref())
+            .into_iter()
+            .flat_map(|diagram| &diagram.nodes);
+        self.canvas_nodes()
+            .chain(ran)
             .find(|node| node.id == id)
             .map(|node| display_title(&node.title))
             .unwrap_or_else(|| SharedString::from(id.to_string()))
@@ -156,7 +161,7 @@ impl DiagramView {
             );
         let rows = chart.rows.into_iter().map(|row| {
             let id = row.id.clone();
-            let title = self.task_title(&row.id);
+            let title = self.task_title(&row.id, cx);
             let is_selected = selected.as_deref() == Some(row.id.as_str());
             let bars = row.bars.into_iter().enumerate().map(|(index, bar)| {
                 let number = index + 1;

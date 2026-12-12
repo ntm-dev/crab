@@ -4,7 +4,7 @@
 
 use crate::{
     edit::Selection,
-    geometry::{NODE_SIZE, Point, node_at, to_world},
+    geometry::{NODE_SIZE, Point, handle_at, node_at, to_world},
     node_chat::NodeChat,
     view::DiagramView,
 };
@@ -38,7 +38,8 @@ pub(crate) struct OpenContextMenu {
 
 impl DiagramView {
     /// Opens the menu of whatever is under the pointer, closing any popover that was open. A
-    /// past run looked at has no menu: everything in it edits the diagram.
+    /// past run looked at has no menu: everything in it edits the diagram. Nor has a node the run
+    /// added, where no node of the diagram (drawn over it) is.
     pub(crate) fn open_context_menu(
         &mut self,
         event: &MouseDownEvent,
@@ -52,6 +53,11 @@ impl DiagramView {
         let viewport = self.diagram.viewport;
         let target = match node_at(&self.diagram, &viewport, local) {
             Some(id) => MenuTarget::Node(id),
+            None if handle_at(&self.diagram, &viewport, local).is_none()
+                && self.added_at(local).is_some() =>
+            {
+                return;
+            }
             None => MenuTarget::Background(to_world(&viewport, local)),
         };
         self.editing.gesture = None;
@@ -222,8 +228,8 @@ impl DiagramView {
         )
     }
 
-    /// A copy of node `id`, a little right of and below it, with everything but its id; it is
-    /// selected.
+    /// A copy of node `id`, a little right of and below it, with everything but its id and the
+    /// coordinator mark (a diagram has one coordinator at most); it is selected.
     pub(crate) fn duplicate_node(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(original) = self.diagram.nodes.iter().find(|node| node.id == id).cloned() else {
             return;
@@ -240,6 +246,7 @@ impl DiagramView {
                         id: copy.clone(),
                         x: node.x,
                         y: node.y,
+                        coordinator: false,
                         ..original
                     };
                 }
@@ -362,6 +369,28 @@ mod tests {
             assert_eq!(view.diagram.nodes.len(), count + 1);
             let added = view.diagram.nodes.last().unwrap();
             assert_eq!((added.x, added.y), (700., 50.));
+        });
+    }
+
+    #[gpui::test]
+    async fn duplicating_the_coordinator_leaves_one_coordinator(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(cx);
+        view.update(cx, |view, cx| {
+            let lead = view.diagram.nodes[0].id.clone();
+            view.edit(|diagram| diagram.nodes[0].coordinator = true, cx);
+
+            view.duplicate_node(&lead, cx);
+            let copy = view.diagram.nodes.last().cloned().unwrap();
+            assert_ne!(copy.id, lead);
+            assert!(!copy.coordinator, "the copy is a plain task");
+            let coordinators: Vec<&str> = view
+                .diagram
+                .nodes
+                .iter()
+                .filter(|node| node.coordinator)
+                .map(|node| node.id.as_str())
+                .collect();
+            assert_eq!(coordinators, vec![lead.as_str()]);
         });
     }
 }

@@ -241,6 +241,10 @@ pub(crate) struct Editing {
     /// laid out (see [`DiagramView::reveal_beside_inspector`]). Set when the selection changes,
     /// dropped by a drag.
     pub(crate) reveal: Option<String>,
+    /// The "Add a coordinator?" dialog, while it is open (see [`crate::orchestration`]).
+    pub(crate) ask_coordinator: Option<crate::orchestration::AskCoordinator>,
+    /// The node whose inspector gives its prompt the focus once it is made.
+    pub(crate) focus_prompt: Option<String>,
 }
 
 /// Why [`Diagram::connect`] refused an edge, in words for the user.
@@ -312,6 +316,35 @@ impl DiagramView {
 
     pub fn selection(&self) -> Option<&Selection> {
         self.editing.selection.as_ref()
+    }
+
+    /// The id of the node that coordinates a run, if one does.
+    pub fn coordinator_id(&self) -> Option<&str> {
+        self.diagram
+            .nodes
+            .iter()
+            .find(|node| node.coordinator)
+            .map(|node| node.id.as_str())
+    }
+
+    /// Makes `id` the coordinator, or (with `on` false) clears it. Turning it on takes the flag
+    /// from every other node, so a diagram never has two. One undoable edit.
+    pub fn set_coordinator(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        if !self.diagram.nodes.iter().any(|node| node.id == id) {
+            return;
+        }
+        self.edit(
+            |diagram| {
+                for node in &mut diagram.nodes {
+                    if node.id == id {
+                        node.coordinator = on;
+                    } else if on {
+                        node.coordinator = false;
+                    }
+                }
+            },
+            cx,
+        );
     }
 
     /// The id of the selected node, if a node is selected.
@@ -748,9 +781,21 @@ impl DiagramView {
             self.select(Some(Selection::Node(id)), cx);
             return true;
         }
+        // A node the run's coordinator added is drawn beneath the diagram's own, which win
+        // above; where none is, it is only selected: it cannot be moved, resized or connected.
+        if let Some(id) = self.added_at(position) {
+            self.editing.gesture = None;
+            self.select(Some(Selection::Node(id)), cx);
+            return true;
+        }
         // The paths as last drawn: routing them again on every press would search the grid.
-        let paths = self.edge_paths.paths(&self.diagram);
-        if let Some(edge) = edge_at(&paths, &view, position) {
+        // The arrows into nodes the run added are drawn too, but cannot be picked to edit.
+        let mut cache = std::mem::take(&mut self.edge_paths);
+        let paths = cache.paths(&self.shown_diagram());
+        self.edge_paths = cache;
+        if let Some(edge) = edge_at(&paths, &view, position)
+            && !self.is_added(&edge.to, cx)
+        {
             self.editing.gesture = None;
             self.select(Some(Selection::Edge(edge)), cx);
             return true;
@@ -762,7 +807,9 @@ impl DiagramView {
     /// Remembers which edge the pointer is at (`position` in view coordinates), redrawing only
     /// when it changed.
     pub(crate) fn hover_at(&mut self, position: Point, cx: &mut Context<Self>) {
-        // A past run looked at offers no handle to connect from and no grip to resize with.
+        // A past run looked at offers no handle to connect from and no grip to resize with, and
+        // neither does a node the run added: only the diagram's own, drawn over it, are looked
+        // for.
         let (hover, grip) = if self.viewing() {
             (None, None)
         } else {
@@ -847,6 +894,8 @@ impl DiagramView {
                 );
             }
             Some(Gesture::Connect { from, side, .. }) => {
+                // Only on a node of the diagram: a drop on a node the run added, where none of
+                // the diagram's is over it, lands nowhere.
                 let target = position.and_then(|position| {
                     drop_target_at(&self.diagram, &self.diagram.viewport, position)
                 });
@@ -885,11 +934,26 @@ impl DiagramView {
 
     /// The diagram as it is drawn: during a node drag the dragged node stands where the pointer
     /// put it, during a resize it has the size the pointer gave it, everywhere else this is the
-    /// diagram itself. While a past run is looked at it is the diagram that run ran.
+    /// diagram itself. While a past run is looked at it is the diagram that run ran. The nodes
+    /// the coordinator of the run shown added come first, beneath the diagram's own, so they
+    /// never hide one of those (see [`crate::added_nodes`]).
     pub(crate) fn shown_diagram(&self) -> Cow<'_, Diagram> {
         if self.viewing() {
             return Cow::Borrowed(self.drawn());
         }
+        let edited = self.edited_diagram();
+        let added = &self.running.added;
+        if added.nodes.is_empty() {
+            return edited;
+        }
+        let mut shown = edited.into_owned();
+        shown.nodes.splice(0..0, added.nodes.iter().cloned());
+        shown.edges.splice(0..0, added.edges.iter().cloned());
+        Cow::Owned(shown)
+    }
+
+    /// The diagram being edited, with a node being dragged or resized as the pointer has it.
+    fn edited_diagram(&self) -> Cow<'_, Diagram> {
         match &self.editing.gesture {
             Some(Gesture::MoveNode(NodeMove {
                 id,
@@ -948,11 +1012,20 @@ impl DiagramView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        // While "Add a coordinator?" is open, Escape answers "Don't add" (the dialog takes the
+        // focus when it opens, so the keys reach here) and nothing else acts on the diagram.
+        if self.editing.ask_coordinator.is_some() {
+            if keystroke.key == "escape" && !modifiers.modified() {
+                self.dont_add_coordinator(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if !self.focus_handle.is_focused(window) {
             return;
         }
-        let keystroke = &event.keystroke;
-        let modifiers = keystroke.modifiers;
         match keystroke.key.as_str() {
             // The picker closes first; the settings it was opened from stay until the next one.
             "escape" if !modifiers.modified() && self.editing.icon_grid.is_some() => {

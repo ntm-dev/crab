@@ -92,9 +92,7 @@ impl DiagramView {
             return;
         }
         let Some(world) = self
-            .drawn()
-            .nodes
-            .iter()
+            .canvas_nodes()
             .filter(|node| running.contains(&node.id))
             .map(node_rect)
             .reduce(|a, b| bounds_of_rects(&a, &b))

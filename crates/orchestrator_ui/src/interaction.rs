@@ -4,7 +4,7 @@
 //! The arithmetic is in pure functions; the handlers at the end apply it to a [`DiagramView`].
 
 use crate::{
-    geometry::{NODE_SIZE, Point, node_at, resize_grip_at, zoom_at},
+    geometry::{NODE_SIZE, Point, handle_at, node_at, resize_grip_at, zoom_at},
     view::DiagramView,
 };
 use gpui::{
@@ -126,14 +126,22 @@ impl DiagramView {
             return;
         }
         // A double click on a node's resize grip sizes it to its text; on the node itself it
-        // opens its task's chat (see [`crate::run`]). A past run looked at has no grips.
+        // opens its task's chat (see [`crate::run`]). A past run looked at has no grips, and a
+        // node the run added (drawn beneath the diagram's own, which win) has none either.
         let grip = (!self.viewing())
             .then(|| resize_grip_at(&self.diagram, &self.diagram.viewport, position))
             .flatten();
         if let Some(id) = grip {
             self.editing.gesture = None;
             self.fit_node_to_text(&id, window, cx);
-        } else if let Some(id) = node_at(self.drawn(), &self.diagram.viewport, position) {
+        } else if let Some(id) = node_at(self.drawn(), &self.diagram.viewport, position)
+            .or_else(|| {
+                handle_at(&self.diagram, &self.diagram.viewport, position)
+                    .is_none()
+                    .then(|| self.added_at(position))
+                    .flatten()
+            })
+        {
             self.open_node_chat(&id, window, cx);
         }
     }

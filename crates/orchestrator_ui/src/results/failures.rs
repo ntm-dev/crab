@@ -81,7 +81,7 @@ impl DiagramView {
             });
             let mut heading = t!(
                 "{task} · try {number}",
-                task = self.task_title(&failure.task),
+                task = self.task_title(&failure.task, cx),
                 number = failure.number
             )
             .to_string();

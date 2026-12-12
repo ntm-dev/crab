@@ -1,3 +1,4 @@
+mod added_nodes;
 mod appearance;
 mod changed_files;
 mod color_picker;
@@ -14,6 +15,7 @@ mod interaction;
 pub mod layout;
 mod minimap;
 mod node_chat;
+mod orchestration;
 mod panel;
 mod results;
 mod run;

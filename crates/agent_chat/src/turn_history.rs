@@ -112,6 +112,37 @@ pub(crate) async fn snapshot_commit(
     Ok(commit)
 }
 
+/// Like [`snapshot_commit`], but the commit also has the worktree's HEAD as a parent, so it
+/// descends from every result merged into the worktree (see [`merge_into_working`]) as well as
+/// from the chat's earlier snapshots, which stay reachable from its hidden ref.
+pub(crate) async fn snapshot_from_head(
+    worktree: &Path,
+    session_id: &str,
+    message: &str,
+) -> Result<String> {
+    let tree = snapshot_tree(worktree).await?;
+    let head = merged_head(worktree).await?;
+    let reference = history_ref(session_id);
+    let previous = run_git(
+        worktree,
+        None,
+        &["rev-parse", "--verify", "--quiet", &reference],
+    )
+    .await
+    .ok()
+    .map(|output| String::from_utf8_lossy(&output).trim().to_string())
+    .filter(|sha| !sha.is_empty());
+    let mut arguments = vec!["commit-tree", tree.as_str(), "-m", message];
+    if let Some(previous) = previous.as_deref() {
+        arguments.extend(["-p", previous]);
+    }
+    arguments.extend(["-p", head.as_str()]);
+    let commit = run_git(worktree, None, &arguments).await?;
+    let commit = String::from_utf8_lossy(&commit).trim().to_string();
+    run_git(worktree, None, &["update-ref", &reference, &commit]).await?;
+    Ok(commit)
+}
+
 /// Merges `commits` into the worktree's branch, one after the other. A merge that conflicts is
 /// committed as it stands, conflict markers and all, so the worktree is ready for an agent to
 /// resolve them. A chat that starts from the merged HEAD (see [`merged_head`]) leaves results
@@ -164,6 +195,37 @@ pub(crate) async fn merge_keeping_conflicts(
         }
     }
     Ok(conflicted)
+}
+
+/// Merges `commits` into a worktree an agent may still be editing. Whatever the worktree holds,
+/// untracked files included, is committed first so the merge cannot refuse or lose it; a clean
+/// worktree gets no extra commit. Returns the files left with markers, as
+/// [`merge_keeping_conflicts`] does.
+pub(crate) async fn merge_into_working(
+    worktree: &Path,
+    commits: Vec<String>,
+) -> Result<Vec<String>> {
+    run_git(worktree, None, &["add", "--all"]).await?;
+    let dirty = run_git(worktree, None, &["status", "--porcelain"]).await?;
+    if !dirty.iter().all(u8::is_ascii_whitespace) {
+        // The project's hooks must not run here and signing would ask for a passphrase.
+        run_git(
+            worktree,
+            None,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--all",
+                "--no-verify",
+                "--quiet",
+                "-m",
+                "Coordinator's work so far",
+            ],
+        )
+        .await?;
+    }
+    merge_keeping_conflicts(worktree, commits).await
 }
 
 /// The commit the worktree is at, for a chat to count its changes from after merges.
@@ -706,6 +768,95 @@ mod tests {
         .unwrap();
         let theirs = git(&["rev-parse", "theirs"]);
         git(&["merge-base", "--is-ancestor", &theirs, &result]);
+    }
+
+    /// A repository on `task` holding `a.txt`, with a commit on another branch that sets `b.txt`
+    /// and, when given, `a.txt`. Returns the repository, a git runner and that commit.
+    fn task_with_result_commit(
+        result_a: Option<&str>,
+    ) -> (tempfile::TempDir, impl Fn(&[&str]) -> String, String) {
+        let repository = git_repository();
+        let root = repository.path().to_path_buf();
+        let git = move |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .current_dir(&root)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        std::fs::write(repository.path().join("a.txt"), "one\n").unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", "a"]);
+        git(&["checkout", "--quiet", "-B", "result", "main"]);
+        if let Some(result_a) = result_a {
+            std::fs::write(repository.path().join("a.txt"), result_a).unwrap();
+        }
+        std::fs::write(repository.path().join("b.txt"), "result\n").unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", "result"]);
+        let result = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "--quiet", "-B", "task", "main"]);
+        (repository, git, result)
+    }
+
+    #[test]
+    fn merging_into_a_worktree_with_unsaved_edits_keeps_them() {
+        let (repository, git, result) = task_with_result_commit(None);
+        let root = repository.path();
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("new.txt"), "untracked\n").unwrap();
+
+        let conflicted =
+            futures::executor::block_on(merge_into_working(root, vec![result.clone()]))
+                .expect("merges");
+        assert!(conflicted.is_empty());
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\ntwo\n");
+        assert_eq!(std::fs::read_to_string(root.join("new.txt")).unwrap(), "untracked\n");
+        assert!(root.join("b.txt").exists());
+        assert_eq!(git(&["status", "--porcelain"]), "");
+        git(&["merge-base", "--is-ancestor", &result, "HEAD"]);
+    }
+
+    #[test]
+    fn a_snapshot_from_head_keeps_the_chats_turns_and_the_merged_results() {
+        let (repository, git, result) = task_with_result_commit(None);
+        let root = repository.path();
+        let base = futures::executor::block_on(merged_head(root)).unwrap();
+        std::fs::write(root.join("a.txt"), "one\nturn\n").unwrap();
+        let turn =
+            futures::executor::block_on(snapshot_commit(root, "lead", Some(&base), "a turn"))
+                .unwrap();
+        futures::executor::block_on(merge_into_working(root, vec![result.clone()])).unwrap();
+        std::fs::write(root.join("c.txt"), "after the merge\n").unwrap();
+
+        let snapshot =
+            futures::executor::block_on(snapshot_from_head(root, "lead", "result")).unwrap();
+        assert_eq!(git(&["rev-parse", &history_ref("lead")]), snapshot);
+        let head = git(&["rev-parse", "HEAD"]);
+        for ancestor in [&turn, &head, &result] {
+            git(&["merge-base", "--is-ancestor", ancestor, &snapshot]);
+        }
+        assert_eq!(git(&["show", &format!("{snapshot}:c.txt")]), "after the merge");
+
+        // A chat with no snapshot yet: HEAD is the only parent.
+        let first = futures::executor::block_on(snapshot_from_head(root, "fresh", "result")).unwrap();
+        assert_eq!(git(&["rev-parse", &format!("{first}^@")]), head);
+    }
+
+    #[test]
+    fn merging_a_conflicting_result_into_unsaved_edits_leaves_markers() {
+        let (repository, _git, result) = task_with_result_commit(Some("result\n"));
+        let root = repository.path();
+        std::fs::write(root.join("a.txt"), "mine\n").unwrap();
+
+        let conflicted = futures::executor::block_on(merge_into_working(root, vec![result]))
+            .expect("a conflict is not an error");
+        assert_eq!(conflicted, ["a.txt"]);
+        let text = std::fs::read_to_string(root.join("a.txt")).unwrap();
+        assert!(text.contains("<<<<<<< ") && text.contains(">>>>>>> "), "{text}");
     }
 
     #[gpui::test]

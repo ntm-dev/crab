@@ -253,9 +253,7 @@ impl DiagramView {
         });
         let running = self.running_ids(cx);
         let names: Vec<SharedString> = self
-            .drawn()
-            .nodes
-            .iter()
+            .canvas_nodes()
             .filter(|node| running.contains(&node.id))
             .map(|node| display_title(&node.title))
             .collect();

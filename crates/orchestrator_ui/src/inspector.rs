@@ -15,11 +15,16 @@ use crate::{
 };
 use crate::history::SCROLLBAR_ROOM;
 use editor::{Editor, EditorEvent};
-use gpui::{App, Bounds, Context, Entity, EntityId, Pixels, Subscription, Window, canvas};
+use gpui::{
+    App, Bounds, Context, Entity, EntityId, Focusable as _, Pixels, Subscription, Window, canvas,
+};
 use i18n::t;
 use orchestrator::{Node, Viewport};
 use std::{cell::Cell, rc::Rc};
-use ui::{ScrollAxes, ScrollableHandle, Scrollbars, WithScrollbar, prelude::*};
+use ui::{
+    ScrollAxes, ScrollableHandle, Scrollbars, Switch, SwitchLabelPosition, ToggleState,
+    WithScrollbar, prelude::*,
+};
 
 /// The editors of the node the inspector shows.
 pub(crate) struct Inspector {
@@ -122,7 +127,12 @@ impl Inspector {
                 window,
                 cx,
             );
-            editor.set_placeholder_text(&t!("Describe what you want to automate"), window, cx);
+            let placeholder = if node.coordinator {
+                t!("The goal: what the agents should achieve")
+            } else {
+                t!("Describe what you want to automate")
+            };
+            editor.set_placeholder_text(&placeholder, window, cx);
             // A long line wraps at the field's width. Past its tallest the prompt scrolls, with
             // the inspector's own scrollbar (see `PromptScroll`).
             editor.set_soft_wrap();
@@ -289,7 +299,12 @@ impl DiagramView {
             Some(node) => {
                 // A new inspector may cover its node: scroll once its panel is laid out.
                 self.editing.reveal = Some(node.id.clone());
-                self.editing.inspector = Some(Inspector::new(&node, window, cx));
+                let inspector = Inspector::new(&node, window, cx);
+                if self.editing.focus_prompt.as_ref() == Some(&node.id) {
+                    self.editing.focus_prompt = None;
+                    window.focus(&inspector.prompt.focus_handle(cx), cx);
+                }
+                self.editing.inspector = Some(inspector);
             }
         }
     }
@@ -357,7 +372,8 @@ impl DiagramView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if self.viewing() {
+        // A node the run's coordinator added is read only too.
+        if self.viewing() || self.selected().is_some_and(|id| self.is_added(id, cx)) {
             return self.render_viewed_node(palette, window, cx);
         }
         let inspector = self.editing.inspector.as_ref()?;
@@ -393,6 +409,24 @@ impl DiagramView {
             palette,
             cx,
         );
+
+        let this = cx.entity().downgrade();
+        let switch_id = id.clone();
+        let coordinator = Switch::new(
+            "diagram-inspector-coordinator-switch",
+            if node.coordinator {
+                ToggleState::Selected
+            } else {
+                ToggleState::Unselected
+            },
+        )
+        .label(t!("Coordinator"))
+        .label_position(SwitchLabelPosition::End)
+        .on_click(move |state, _, cx| {
+            let on = *state == ToggleState::Selected;
+            this.update(cx, |view, cx| view.set_coordinator(&switch_id, on, cx))
+                .ok();
+        });
 
         let chat_buttons = self.render_node_chat_buttons(&id, cx);
         let result = self.render_node_result(&id, palette, window, cx);
@@ -464,6 +498,11 @@ impl DiagramView {
                     window,
                     cx,
                 ))
+                .child(
+                    div()
+                        .debug_selector(|| "diagram-inspector-coordinator".into())
+                        .child(coordinator),
+                )
                 .children(result)
                 .child(
                     div()
@@ -685,6 +724,49 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("color-picker").is_none());
         assert!(cx.debug_bounds("diagram-inspector").is_some());
+    }
+
+    #[gpui::test]
+    async fn the_coordinator_switch_marks_one_node_at_a_time(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let coordinator = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.coordinator_id().map(str::to_string))
+        };
+        assert_eq!(coordinator(cx), None);
+        assert!(cx.debug_bounds("diagram-coordinator-badge-plan").is_none());
+
+        // Plan is selected: the switch makes it the coordinator, and its card says so.
+        cx.simulate_click(at(120., 30.), Modifiers::none());
+        cx.run_until_parked();
+        let switch = cx.debug_bounds("diagram-inspector-coordinator").expect("switch");
+        cx.simulate_click(switch.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(coordinator(cx).as_deref(), Some("plan"));
+        assert!(cx.debug_bounds("diagram-coordinator-badge-plan").is_some());
+        assert!(cx.debug_bounds("diagram-coordinator-badge-build").is_none());
+
+        // Build takes it over: only one node is the coordinator.
+        view.update(cx, |view, cx| {
+            view.select(Some(crate::Selection::Node("build".into())), cx)
+        });
+        cx.run_until_parked();
+        let switch = cx.debug_bounds("diagram-inspector-coordinator").expect("switch");
+        cx.simulate_click(switch.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(coordinator(cx).as_deref(), Some("build"));
+        let flags =
+            view.read_with(cx, |view, _| view.diagram.nodes.iter().filter(|n| n.coordinator).count());
+        assert_eq!(flags, 1);
+        assert!(cx.debug_bounds("diagram-coordinator-badge-plan").is_none());
+
+        // One undo gives it back to Plan.
+        view.update(cx, |view, cx| view.undo(cx));
+        cx.run_until_parked();
+        assert_eq!(coordinator(cx).as_deref(), Some("plan"));
     }
 
     #[gpui::test]

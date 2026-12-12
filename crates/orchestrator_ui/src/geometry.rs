@@ -954,6 +954,7 @@ mod tests {
             width: None,
             height: None,
             settings: Default::default(),
+            coordinator: false,
         }
     }
 

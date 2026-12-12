@@ -137,6 +137,10 @@ pub(crate) struct Running {
     pub(crate) clock: Option<Task<()>>,
     /// The results drawer under the diagram (see [`crate::results`]).
     pub(crate) drawer: crate::results::Drawer,
+    /// The nodes the coordinator of the run shown added (see [`crate::added_nodes`]).
+    pub(crate) added: crate::added_nodes::AddedNodes,
+    /// The added tasks kept in the diagram, by run (see [`crate::added_nodes::KeptIds`]).
+    pub(crate) kept: crate::added_nodes::KeptIds,
 }
 
 impl Default for Running {
@@ -162,6 +166,8 @@ impl Default for Running {
             feed: Default::default(),
             clock: None,
             drawer: Default::default(),
+            added: Default::default(),
+            kept: Default::default(),
         }
     }
 }
@@ -339,6 +345,7 @@ impl DiagramView {
         let live = handle.is_live();
         self.running._observation = Some(handle.observe(cx));
         self.running.handle = Some(handle);
+        self.sync_added_nodes(cx);
         // A run just started belongs at the top of an open history.
         if live && self.running.history.is_some() {
             self.load_history(cx);
@@ -350,6 +357,7 @@ impl DiagramView {
     pub(crate) fn clear_run(&mut self, cx: &mut Context<Self>) {
         self.running.handle = None;
         self.running._observation = None;
+        self.sync_added_nodes(cx);
         cx.notify();
     }
 
@@ -425,6 +433,8 @@ impl DiagramView {
         // And the run going on may be the one put aside while looking (`Viewing::previous`):
         // it must be shown again before the check below, or a second run would start beside it.
         self.stop_viewing(cx);
+        // A question about the diagram as it was does not outlive a run.
+        self.editing.ask_coordinator = None;
         let still_running = self
             .running
             .handle

@@ -9,7 +9,7 @@ use crate::{
     turn_history,
 };
 use agent_harness::{PermissionMode, ReasoningLevel};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use editor::Editor;
 use gpui::{
     App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
@@ -71,6 +71,8 @@ pub(crate) struct Driver {
     inbox: HashMap<String, Vec<String>>,
     /// How many turns each running task took to read its messages, at most [`MESSAGE_TURNS`].
     message_turns: HashMap<String, u32>,
+    /// What waits for the coordinator between its turns.
+    coordinators: Coordinators,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -230,10 +232,54 @@ fn task_prompt(run: &Run, id: &str, run_path: &Path, command: &Path) -> String {
         prompt.push_str(&format!(
             "You coordinate this workflow. While it runs, use this command in your terminal:\n\
              - `{command} status {run_path}` shows every task, its state and what finished tasks reported.\n\
-             - `{command} add-task {run_path} --id ID --prompt \"...\" [--depends-on a,b] [--agent claude]` \
+             - `{command} add-task {run_path} --id ID --title \"...\" --prompt \"...\" [--depends-on a,b] [--agent claude]` \
              adds a task; it starts by itself once what it depends on is done.\n\
-             - `{command} message {run_path} --to TASK --text \"...\"` sends a message to a running task.\n\n"
+             - `{command} message {run_path} --to TASK --text \"...\"` sends a message to a running task.\n\
+             You are woken with each result of a task you add; end your turn to wait for them. \
+             You are done when you end a turn and none of your tasks is left. End every turn \
+             with your full report so far: you do not know which turn is your last, and the \
+             reply that ends it is your report.\n\n"
         ));
+        let done = added_results(run, id);
+        if !done.is_empty() {
+            prompt.push_str("These tasks you added are already done and merged:\n\n");
+            for (added, result) in done {
+                let title = task_title(run, added);
+                prompt.push_str(&format!("## Task `{title}`\n{}\n\n", result.summary.trim()));
+            }
+        }
+        let failed: Vec<(&str, &str)> = added_tasks(run, id)
+            .filter(|added| run.status(added) == Some(Status::Failed))
+            .map(|added| {
+                let error = run.states.get(added).and_then(|state| state.error.as_deref());
+                (added, error.unwrap_or_default())
+            })
+            .collect();
+        if !failed.is_empty() {
+            prompt.push_str("These tasks you added failed:\n\n");
+            for (added, error) in failed {
+                let title = task_title(run, added);
+                prompt.push_str(&format!("## Task `{title}` failed\n{}\n\n", error.trim()));
+            }
+        }
+        let waiting: Vec<String> = added_tasks(run, id)
+            .filter(|added| !matches!(run.status(added), Some(Status::Done | Status::Failed)))
+            .map(|added| {
+                let title = task_title(run, added);
+                if title == added {
+                    format!("`{added}`")
+                } else {
+                    format!("`{added}` ({title})")
+                }
+            })
+            .collect();
+        if !waiting.is_empty() {
+            prompt.push_str(&format!(
+                "Still running or waiting, tasks you added: {}. You are woken with each of their \
+                 results.\n\n",
+                waiting.join(", ")
+            ));
+        }
     }
     if prompt.is_empty() {
         return task.prompt.clone();
@@ -288,10 +334,9 @@ fn next_message_turn(
 /// What a task whose start merged conflicting results is told first: the files with conflict
 /// markers, and the tasks whose work met there.
 fn conflict_note(run: &Run, id: &str, files: &[String]) -> String {
-    let tasks: Vec<String> = run
-        .dependency_results(id)
+    let tasks: Vec<String> = start_sources(run, id)
         .into_iter()
-        .map(|(dependency, _)| format!("`{dependency}`"))
+        .map(|(task, _)| format!("`{task}`"))
         .collect();
     let files: Vec<String> = files.iter().map(|file| format!("`{file}`")).collect();
     format!(
@@ -302,6 +347,305 @@ fn conflict_note(run: &Run, id: &str, files: &[String]) -> String {
         tasks.join(", "),
         files.join(", ")
     )
+}
+
+/// The most turns a coordinator is woken for, by the results of the tasks it added and by
+/// messages. Past it, results are still merged into its working directory, without a turn.
+const COORDINATOR_TURNS: u32 = 20;
+
+/// Why the tasks a coordinator added fail when it ends for good.
+const COORDINATOR_ENDED: &str = "the coordinator ended";
+
+/// What the driver does next for a coordinator, as [`Coordinators`] decides it.
+#[derive(Debug, PartialEq)]
+enum CoordinatorStep {
+    /// Nothing for now: the coordinator is working, or waits for what it added.
+    Nothing,
+    /// Merge the results of the done ones among `tasks` into the coordinator's working
+    /// directory, then give it a turn with what each of them reported ([`wake_text`]) and
+    /// `messages`.
+    Wake {
+        tasks: Vec<String>,
+        messages: Vec<String>,
+    },
+    /// Merge the results of the done ones among `tasks` without a turn (it had all its turns),
+    /// then ask [`Coordinators::merged`] what comes next.
+    Merge { tasks: Vec<String> },
+    /// The coordinator is done: save its result.
+    Complete,
+}
+
+/// Where each running coordinator is between its turns. It is woken by every result of a task it
+/// added and by messages, and is done only when a turn ends with nothing it added left.
+#[derive(Default)]
+struct Coordinators {
+    /// The added tasks that ended while their coordinator worked, by coordinator, for its next
+    /// turn. Ids, not texts: a report names the files merging left with conflicts, known only
+    /// once the result is merged, which waits until the coordinator's turn has ended.
+    reports: HashMap<String, Vec<String>>,
+    /// How many times each coordinator was woken, at most [`COORDINATOR_TURNS`].
+    wakes: HashMap<String, u32>,
+    /// The coordinators whose turn ended and who wait for what they added.
+    idle: HashSet<String>,
+}
+
+impl Coordinators {
+    /// Added task `task` ended for good, done or failed: its coordinator is woken if it waits,
+    /// else the result waits for its turn to end. A coordinator that is not running hears of it
+    /// when it starts again (see [`Self::launched`]).
+    fn result_arrived(
+        &mut self,
+        run: &Run,
+        task: &str,
+        inbox: &mut HashMap<String, Vec<String>>,
+    ) -> CoordinatorStep {
+        let Some(coordinator) = run.added_by.get(task) else {
+            return CoordinatorStep::Nothing;
+        };
+        if run.status(coordinator) != Some(Status::Running) || run.reported.contains(task) {
+            return CoordinatorStep::Nothing;
+        }
+        let queued = self.reports.entry(coordinator.clone()).or_default();
+        if !queued.iter().any(|id| id == task) {
+            queued.push(task.to_string());
+        }
+        self.wake(run, coordinator, inbox)
+    }
+
+    /// A message for `coordinator` was left in `inbox`: it is woken if it waits.
+    fn message_arrived(
+        &mut self,
+        run: &Run,
+        coordinator: &str,
+        inbox: &mut HashMap<String, Vec<String>>,
+    ) -> CoordinatorStep {
+        self.wake(run, coordinator, inbox)
+    }
+
+    fn wake(
+        &mut self,
+        run: &Run,
+        coordinator: &str,
+        inbox: &mut HashMap<String, Vec<String>>,
+    ) -> CoordinatorStep {
+        if self.idle.remove(coordinator) {
+            self.next(run, coordinator, inbox)
+        } else {
+            CoordinatorStep::Nothing
+        }
+    }
+
+    /// A turn of `coordinator` ended well.
+    fn turn_ended(
+        &mut self,
+        run: &Run,
+        coordinator: &str,
+        inbox: &mut HashMap<String, Vec<String>>,
+    ) -> CoordinatorStep {
+        self.idle.remove(coordinator);
+        self.next(run, coordinator, inbox)
+    }
+
+    /// What a [`CoordinatorStep::Merge`] merged is in the coordinator's working directory.
+    fn merged(
+        &mut self,
+        run: &Run,
+        coordinator: &str,
+        inbox: &mut HashMap<String, Vec<String>>,
+    ) -> CoordinatorStep {
+        self.next(run, coordinator, inbox)
+    }
+
+    /// Whether `coordinator` may still be woken.
+    fn takes_turns(&self, coordinator: &str) -> bool {
+        self.wakes.get(coordinator).copied().unwrap_or(0) < COORDINATOR_TURNS
+    }
+
+    /// The coordinator is between turns: what waits for it goes out in one turn, or is merged
+    /// once it had all its turns (messages it can no longer read are dropped). With nothing
+    /// waiting it waits for what it added, or is done.
+    fn next(
+        &mut self,
+        run: &Run,
+        coordinator: &str,
+        inbox: &mut HashMap<String, Vec<String>>,
+    ) -> CoordinatorStep {
+        let tasks = self.reports.remove(coordinator).unwrap_or_default();
+        let messages = inbox.remove(coordinator).unwrap_or_default();
+        if !self.takes_turns(coordinator) {
+            if !tasks.is_empty() {
+                return CoordinatorStep::Merge { tasks };
+            }
+        } else if !tasks.is_empty() || !messages.is_empty() {
+            *self.wakes.entry(coordinator.to_string()).or_default() += 1;
+            return CoordinatorStep::Wake { tasks, messages };
+        }
+        if run.waits_on_added(coordinator) {
+            self.idle.insert(coordinator.to_string());
+            CoordinatorStep::Nothing
+        } else {
+            CoordinatorStep::Complete
+        }
+    }
+
+    /// Task `id` starts. A coordinator starts afresh: its prompt lists what it added that already
+    /// ended (see [`task_prompt`]), which therefore counts as reported, and its wakes count from 0.
+    fn launched(&mut self, run: &mut Run, id: &str) {
+        if run.workflow.coordinator() != Some(id) {
+            return;
+        }
+        self.forget(id);
+        let ended: Vec<String> = added_tasks(run, id)
+            .filter(|task| matches!(run.status(task), Some(Status::Done | Status::Failed)))
+            .map(str::to_string)
+            .collect();
+        run.reported.extend(ended);
+    }
+
+    fn forget(&mut self, coordinator: &str) {
+        self.reports.remove(coordinator);
+        self.wakes.remove(coordinator);
+        self.idle.remove(coordinator);
+    }
+}
+
+/// The tasks `coordinator` added, in the order it added them.
+fn added_tasks<'a>(run: &'a Run, coordinator: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    run.workflow
+        .tasks
+        .iter()
+        .map(|task| task.id.as_str())
+        .filter(move |id| run.added_by.get(*id).is_some_and(|by| by == coordinator))
+}
+
+/// What the diagram shows for task `id`: the title its node has, else the id.
+fn task_title(run: &Run, id: &str) -> String {
+    run.diagram
+        .as_ref()
+        .and_then(|diagram| diagram.nodes.iter().find(|node| node.id == id))
+        .map(|node| node.title.clone())
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// Adds the task the coordinator asked for to the run, and its box to the run's diagram. A
+/// refused task changes nothing.
+fn add_requested(run: &mut Run, task: TaskSpec, title: Option<String>) -> Result<(), String> {
+    let coordinator = run
+        .workflow
+        .coordinator()
+        .ok_or_else(|| "the workflow has no coordinator".to_string())?
+        .to_string();
+    run.add_task_by(&coordinator, task.clone())
+        .map_err(|error| format!("{error:#}"))?;
+    if let Some(diagram) = &mut run.diagram {
+        let title = title
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| task.id.clone());
+        diagram.place_added(&task, &title, &coordinator);
+    }
+    Ok(())
+}
+
+/// The commits task `id` starts from, merged in this order. A task a loop went back to starts
+/// from what the loop's last task left, which already holds what it builds on. A task the
+/// coordinator added starts from what the coordinator started from, then what it waits for; a
+/// coordinator also starts from the results of the tasks it added that are done.
+fn start_commits(run: &Run, id: &str) -> Vec<String> {
+    start_sources(run, id)
+        .into_iter()
+        .map(|(_, commit)| commit.to_string())
+        .collect()
+}
+
+/// [`start_commits`] with the task that left each commit.
+fn start_sources<'a>(run: &'a Run, id: &'a str) -> Vec<(&'a str, &'a str)> {
+    // A task a loop went back to starts from what the loop's last task left, which already
+    // holds what it builds on: merging those again changes nothing.
+    let mut sources: Vec<(&str, &TaskResult)> = run
+        .loop_feedback(id)
+        .map(|(from, result, _)| (from, result))
+        .into_iter()
+        .collect();
+    if let Some(coordinator) = run.added_by.get(id) {
+        sources.extend(run.dependency_results(coordinator));
+    }
+    sources.extend(run.dependency_results(id));
+    if run.workflow.coordinator() == Some(id) {
+        sources.extend(added_results(run, id));
+    }
+    let mut unique: Vec<(&str, &str)> = Vec::new();
+    for (task, result) in sources {
+        if !unique.iter().any(|(_, commit)| *commit == result.commit) {
+            unique.push((task, result.commit.as_str()));
+        }
+    }
+    unique
+}
+
+/// The results of the tasks `coordinator` added that are done.
+fn added_results<'a>(run: &'a Run, coordinator: &'a str) -> Vec<(&'a str, &'a TaskResult)> {
+    added_tasks(run, coordinator)
+        .filter(|id| run.status(id) == Some(Status::Done))
+        .filter_map(|id| Some((id, run.states.get(id)?.result.as_ref()?)))
+        .collect()
+}
+
+/// What the coordinator is told when task `id` it added ended: done with its report, or failed
+/// with why, and the files merging its result left with conflict markers.
+fn report_text(run: &Run, id: &str, conflicted: &[String]) -> String {
+    let title = task_title(run, id);
+    let state = run.states.get(id);
+    let mut text = if state.is_some_and(|state| state.status == Status::Done) {
+        let summary = state
+            .and_then(|state| state.result.as_ref())
+            .map(|result| result.summary.trim())
+            .unwrap_or_default();
+        format!("Task `{title}` you added is done: {summary}")
+    } else {
+        let error = state
+            .and_then(|state| state.error.as_deref())
+            .map(str::trim)
+            .unwrap_or_default();
+        format!("Task `{title}` you added failed: {error}")
+    };
+    if !conflicted.is_empty() {
+        let files: Vec<String> = conflicted.iter().map(|file| format!("`{file}`")).collect();
+        text.push_str(&format!(
+            "\n\nIts work was merged into your working directory and changed the same lines as \
+             yours, leaving conflict markers (<<<<<<<, =======, >>>>>>>) in {}. Resolve them, \
+             keeping what both sides meant, and remove every marker: your task fails if one is \
+             left.",
+            files.join(", ")
+        ));
+    }
+    text
+}
+
+/// The prompt of a coordinator's wake turn: the report of each task in `merged` (with the files
+/// merging it left with conflicts), then the messages left for it.
+/// Its last turn's reply is the coordinator's report, so every turn ends by asking for it.
+fn wake_text(run: &Run, merged: &[(String, Vec<String>)], messages: &[String]) -> String {
+    merged
+        .iter()
+        .map(|(id, conflicted)| report_text(run, id, conflicted))
+        .chain(messages.iter().cloned())
+        .chain([WAKE_CLOSING.to_string()])
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
+}
+
+/// How every wake turn of a coordinator ends.
+const WAKE_CLOSING: &str = "Take this into account, then end your turn with your full report \
+                            so far: you do not know which turn is your last.";
+
+/// When `id` is the coordinator and failed for good: ends the tasks it added that have not, and
+/// returns the ones that were running, whose agents must be stopped.
+fn end_what_it_added(run: &mut Run, id: &str) -> Vec<String> {
+    if run.workflow.coordinator() != Some(id) || run.status(id) != Some(Status::Failed) {
+        return Vec::new();
+    }
+    run.end_added_by(id, COORDINATOR_ENDED)
 }
 
 /// The command that comes with Crab for coordinators, next to its own executable.
@@ -574,6 +918,7 @@ fn start_driver(
         conflicted: HashMap::default(),
         inbox: HashMap::default(),
         message_turns: HashMap::default(),
+        coordinators: Coordinators::default(),
         _subscriptions: Vec::new(),
     });
     if !cx.has_global::<Drivers>() {
@@ -650,6 +995,7 @@ impl Driver {
         self.active.clear();
         self.inbox.clear();
         self.message_turns.clear();
+        self.coordinators = Coordinators::default();
         for session in running {
             session.update(cx, |session, cx| session.stop(cx));
         }
@@ -685,22 +1031,28 @@ impl Driver {
     /// Does what a coordinator asked for with `crab-workflow`, and answers each request.
     fn answer_requests(&mut self, cx: &mut Context<Self>) {
         let mut added = false;
+        let mut woken = Vec::new();
         for (path, request) in take_requests(&requests_directory(&self.run_path)) {
             let outcome: Result<(), String> = match request {
                 Err(error) => Err(format!("{error:#}")),
-                Ok(Request::AddTask { task }) => {
+                Ok(Request::AddTask { task, title }) => {
                     if agent_for(&task, cx).is_none() {
                         Err(format!("task `{}` names an agent that is not available", task.id))
                     } else {
-                        let outcome = self.run.add_task(task).map_err(|error| format!("{error:#}"));
+                        let outcome = add_requested(&mut self.run, task, title);
                         added |= outcome.is_ok();
                         outcome
                     }
                 }
                 Ok(Request::Message { to, text, from }) => {
-                    if self.chats.contains_key(&to)
-                        && self.run.status(&to) == Some(Status::Running)
+                    let to_coordinator = self.run.workflow.coordinator() == Some(to.as_str());
+                    if !self.chats.contains_key(&to)
+                        || self.run.status(&to) != Some(Status::Running)
                     {
+                        Err(format!("task `{to}` is not running"))
+                    } else if to_coordinator && !self.coordinators.takes_turns(&to) {
+                        Err(format!("task `{to}` has had all its turns"))
+                    } else {
                         let text = match from {
                             Some(from) => format!(
                                 "Message from task `{from}` of the workflow, which works in \
@@ -708,17 +1060,169 @@ impl Driver {
                             ),
                             None => text,
                         };
-                        self.inbox.entry(to).or_default().push(text);
+                        self.inbox.entry(to.clone()).or_default().push(text);
+                        if to_coordinator && !woken.contains(&to) {
+                            woken.push(to);
+                        }
                         Ok(())
-                    } else {
-                        Err(format!("task `{to}` is not running"))
                     }
                 }
             };
             write_result(&path, &outcome);
         }
+        // A coordinator waiting for what it added reads its messages at once, all of this
+        // batch in one turn.
+        for coordinator in woken {
+            self.note_user_turn(&coordinator, cx);
+            let step = self
+                .coordinators
+                .message_arrived(&self.run, &coordinator, &mut self.inbox);
+            self.take_step(&coordinator, step, cx);
+        }
         if added {
             self.advance(cx);
+        }
+    }
+
+    /// Carries out what [`Coordinators`] decided for `coordinator`.
+    fn take_step(&mut self, coordinator: &str, step: CoordinatorStep, cx: &mut Context<Self>) {
+        match step {
+            CoordinatorStep::Nothing => {}
+            CoordinatorStep::Wake { tasks, messages } => {
+                self.merge_for_coordinator(coordinator, tasks, Some(messages), cx)
+            }
+            CoordinatorStep::Merge { tasks } => {
+                self.merge_for_coordinator(coordinator, tasks, None, cx)
+            }
+            CoordinatorStep::Complete => {
+                if let Some(session) = self.chats.get(coordinator).cloned() {
+                    self.complete(coordinator, &session, cx);
+                }
+            }
+        }
+    }
+
+    /// Merges the results of the done ones among `tasks` into the coordinator's working
+    /// directory, one after the other, and counts all of `tasks` as reported to it. With
+    /// `messages`, it then gets a turn with the reports and the messages; without,
+    /// [`Coordinators::merged`] decides what comes next. The coordinator is between turns, so
+    /// nothing else writes there meanwhile.
+    fn merge_for_coordinator(
+        &mut self,
+        coordinator: &str,
+        tasks: Vec<String>,
+        messages: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.chats.get(coordinator).cloned() else {
+            return;
+        };
+        let worktree = session.read(cx).metadata().cwd.clone();
+        let commits: Vec<(String, Option<String>)> = tasks
+            .into_iter()
+            .map(|id| {
+                let commit = self
+                    .run
+                    .states
+                    .get(&id)
+                    .filter(|state| state.status == Status::Done)
+                    .and_then(|state| Some(state.result.as_ref()?.commit.clone()));
+                (id, commit)
+            })
+            .collect();
+        let merging = cx.background_spawn(async move {
+            let mut merged = Vec::new();
+            for (id, commit) in commits {
+                let conflicted = match commit {
+                    Some(commit) => turn_history::merge_into_working(&worktree, vec![commit]).await?,
+                    None => Vec::new(),
+                };
+                merged.push((id, conflicted));
+            }
+            anyhow::Ok(merged)
+        });
+        let coordinator = coordinator.to_string();
+        cx.spawn(async move |this, cx| {
+            let merged = merging.await;
+            this.update(cx, |this, cx| {
+                // It ended, or started again in a new chat, while the results were merged.
+                if this.run.status(&coordinator) != Some(Status::Running)
+                    || this.active.get(&coordinator) != Some(&session.entity_id())
+                {
+                    return;
+                }
+                let merged = match merged {
+                    Ok(merged) => merged,
+                    Err(error) => {
+                        this.fail(&coordinator, format!("{error:#}"), cx);
+                        return;
+                    }
+                };
+                let files = this.conflicted.entry(coordinator.clone()).or_default();
+                for (id, conflicted) in &merged {
+                    for file in conflicted {
+                        if !files.contains(file) {
+                            files.push(file.clone());
+                        }
+                    }
+                    this.run.reported.insert(id.clone());
+                }
+                this.save(cx);
+                match messages {
+                    Some(messages) => {
+                        let text = wake_text(&this.run, &merged, &messages);
+                        session.update(cx, |session, cx| session.send_message(text, cx));
+                    }
+                    None => {
+                        let step =
+                            this.coordinators
+                                .merged(&this.run, &coordinator, &mut this.inbox);
+                        this.take_step(&coordinator, step, cx);
+                    }
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    /// Task `id` ended for good, done or failed. When the coordinator added it, the coordinator
+    /// hears of it.
+    fn added_ended(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(coordinator) = self.run.added_by.get(id).cloned() else {
+            return;
+        };
+        self.note_user_turn(&coordinator, cx);
+        let step = self
+            .coordinators
+            .result_arrived(&self.run, id, &mut self.inbox);
+        self.take_step(&coordinator, step, cx);
+    }
+
+    /// A waiting coordinator whose chat works again was given a turn by the user: it counts as
+    /// mid-turn, so what arrives waits for that turn to end instead of being merged under it.
+    fn note_user_turn(&mut self, coordinator: &str, cx: &App) {
+        if self.coordinators.idle.contains(coordinator)
+            && self
+                .chats
+                .get(coordinator)
+                .is_some_and(|session| session.read(cx).is_working())
+        {
+            self.coordinators.idle.remove(coordinator);
+        }
+    }
+
+    /// When `id` is the coordinator and failed for good: the tasks it added end too, and the
+    /// agents of the running ones are stopped.
+    fn end_what_coordinator_added(&mut self, id: &str, cx: &mut Context<Self>) {
+        for task in end_what_it_added(&mut self.run, id) {
+            // Its chat stopping must not count as a failure of its own.
+            self.active.remove(&task);
+            self.inbox.remove(&task);
+            self.message_turns.remove(&task);
+            if let Some(session) = self.chats.get(&task).cloned() {
+                session.update(cx, |session, cx| session.stop(cx));
+            }
         }
     }
 
@@ -727,19 +1231,8 @@ impl Driver {
             self.fail(&task.id, "the agent is not available".into(), cx);
             return;
         };
-        // A task a loop went back to starts from what the loop's last task left, which already
-        // holds what it builds on: merging those again changes nothing.
-        let mut commits: Vec<String> = self
-            .run
-            .loop_feedback(&task.id)
-            .map(|(_, result, _)| result.commit.clone())
-            .into_iter()
-            .collect();
-        for (_, result) in self.run.dependency_results(&task.id) {
-            if !commits.contains(&result.commit) {
-                commits.push(result.commit.clone());
-            }
-        }
+        let commits = start_commits(&self.run, &task.id);
+        self.coordinators.launched(&mut self.run, &task.id);
         let prompt = task_prompt(&self.run, &task.id, &self.run_path, &workflow_command());
         if self.in_scratch == Some(true) {
             match (self.run.scratch_base.clone(), self.snapshot_error.clone()) {
@@ -971,9 +1464,17 @@ impl Driver {
     }
 
     /// A turn of task `id` ended well. Messages left for it while it worked are given to it in
-    /// one more turn (up to [`MESSAGE_TURNS`]); otherwise the task is done.
+    /// one more turn (up to [`MESSAGE_TURNS`]); otherwise the task is done. A coordinator goes
+    /// on as [`Coordinators::turn_ended`] decides.
     fn turn_ended(&mut self, id: &str, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
         if self.run.status(id) != Some(Status::Running) {
+            return;
+        }
+        if self.run.workflow.coordinator() == Some(id) {
+            let step = self
+                .coordinators
+                .turn_ended(&self.run, id, &mut self.inbox);
+            self.take_step(id, step, cx);
             return;
         }
         match next_message_turn(&mut self.inbox, &mut self.message_turns, id) {
@@ -1003,6 +1504,11 @@ impl Driver {
                 metadata.base_commit.clone(),
             )
         };
+        // A coordinator that was given results of tasks it added has them merged on its HEAD,
+        // which its chat's own snapshots do not descend from.
+        let from_head = self.run.workflow.coordinator() == Some(id)
+            && added_tasks(&self.run, id).any(|task| self.run.reported.contains(task));
+        self.coordinators.forget(id);
         let id = id.to_string();
         let conflicted = self.conflicted.remove(&id).unwrap_or_default();
         let saving = cx.background_spawn(async move {
@@ -1012,13 +1518,13 @@ impl Driver {
                 "conflict markers are left in {}",
                 left.join(", ")
             );
-            let commit = turn_history::snapshot_commit(
-                &worktree,
-                &session_id,
-                base.as_deref(),
-                "Result of a workflow task",
-            )
-            .await?;
+            let message = "Result of a workflow task";
+            let commit = if from_head {
+                turn_history::snapshot_from_head(&worktree, &session_id, message).await?
+            } else {
+                turn_history::snapshot_commit(&worktree, &session_id, base.as_deref(), message)
+                    .await?
+            };
             // Where both commits stay readable once the worktree is gone, for the files the
             // task changed (see `task_file_changes`).
             let repository = turn_history::git_common_directory(&worktree).await.log_err();
@@ -1042,6 +1548,7 @@ impl Driver {
                         .log_err();
                     this.run.finish(&id).log_err();
                     this.report_progress(cx);
+                    this.added_ended(&id, cx);
                     this.advance(cx);
                 }
                 Err(error) => this.fail(&id, format!("{error:#}"), cx),
@@ -1055,8 +1562,16 @@ impl Driver {
         self.active.remove(id);
         self.inbox.remove(id);
         self.message_turns.remove(id);
+        // The files left with conflict markers were those of the worktree it failed in.
+        self.conflicted.remove(id);
+        // A coordinator tried again starts afresh (see `Coordinators::launched`).
+        self.coordinators.forget(id);
         if self.run.fail(id, error.clone()).is_ok() {
             let retrying = self.run.status(id) == Some(Status::Ready);
+            if !retrying {
+                self.end_what_coordinator_added(id, cx);
+                self.added_ended(id, cx);
+            }
             self.toast(
                 if retrying {
                     t!(
@@ -1296,6 +1811,7 @@ impl Render for StatusModal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orchestrator::{Diagram, STOPPED_ERROR};
 
     #[test]
     fn a_task_sets_the_model_effort_permission_and_options_of_its_chat() {
@@ -1558,9 +2074,422 @@ mod tests {
         assert!(worker.ends_with("Your task:\ndo it"));
         let lead = prompt_of("lead");
         assert!(lead.contains("/bin/crab-workflow status /runs/one.json"));
-        assert!(lead.contains("add-task /runs/one.json --id ID"));
+        assert!(lead.contains("add-task /runs/one.json --id ID --title \"...\" --prompt"), "{lead}");
         assert!(lead.contains("message /runs/one.json --to TASK"));
+        assert!(
+            lead.contains(
+                "You are woken with each result of a task you add; end your turn to wait for \
+                 them. You are done when you end a turn and none of your tasks is left."
+            ),
+            "{lead}"
+        );
+        assert!(
+            lead.contains(
+                "End every turn with your full report so far: you do not know which turn is \
+                 your last, and the reply that ends it is your report."
+            ),
+            "{lead}"
+        );
+        assert!(!lead.contains("you added are already done"), "nothing was added yet");
         assert!(lead.ends_with("Your task:\nplan it"));
+    }
+
+    /// `plan`, done, then `lead`, the coordinator, running. `lead` may be tried `retries` more times.
+    fn coordinated_run(retries: u32) -> Run {
+        let mut run = Run::new(
+            Workflow::parse(&format!(
+                "name = \"w\"\n[[task]]\nid = \"plan\"\nprompt = \"plan\"\n\
+                 [[task]]\nid = \"lead\"\nprompt = \"lead it\"\ncoordinator = true\n\
+                 depends_on = [\"plan\"]\nretries = {retries}\n"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        finish(&mut run, "plan", "planned");
+        run.start("lead").unwrap();
+        run
+    }
+
+    fn added(id: &str, depends_on: &[&str]) -> TaskSpec {
+        TaskSpec {
+            id: id.into(),
+            agent: None,
+            prompt: format!("do {id}"),
+            depends_on: depends_on.iter().map(|id| id.to_string()).collect(),
+            after: Vec::new(),
+            retries: 0,
+            coordinator: false,
+            settings: TaskSettings::default(),
+        }
+    }
+
+    /// Starts task `id` if it is ready, and finishes it with a result.
+    fn finish(run: &mut Run, id: &str, summary: &str) {
+        if run.status(id) == Some(Status::Ready) {
+            run.start(id).unwrap();
+        }
+        run.set_result(
+            id,
+            TaskResult {
+                commit: format!("{id}-1"),
+                summary: summary.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        run.finish(id).unwrap();
+    }
+
+    fn fail(run: &mut Run, id: &str, error: &str) {
+        if run.status(id) == Some(Status::Ready) {
+            run.start(id).unwrap();
+        }
+        run.fail(id, error).unwrap();
+    }
+
+    fn wake(tasks: &[&str], messages: &[&str]) -> CoordinatorStep {
+        CoordinatorStep::Wake {
+            tasks: tasks.iter().map(|id| id.to_string()).collect(),
+            messages: messages.iter().map(|text| text.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_coordinator_is_woken_with_each_result_of_a_task_it_added() {
+        let mut run = coordinated_run(0);
+        let mut coordinators = Coordinators::default();
+        let mut inbox: HashMap<String, Vec<String>> = HashMap::default();
+        add_requested(&mut run, added("api", &[]), None).unwrap();
+        add_requested(&mut run, added("ui", &[]), None).unwrap();
+        assert_eq!(
+            coordinators.turn_ended(&run, "lead", &mut inbox),
+            CoordinatorStep::Nothing,
+            "it waits for what it added"
+        );
+        assert!(coordinators.idle.contains("lead"));
+        assert_eq!(run.status("lead"), Some(Status::Running));
+
+        finish(&mut run, "api", "  POST /login works  ");
+        assert_eq!(coordinators.result_arrived(&run, "api", &mut inbox), wake(&["api"], &[]));
+        assert!(!coordinators.idle.contains("lead"), "it works on the result");
+        let text = wake_text(&run, &[("api".into(), Vec::new())], &[]);
+        assert_eq!(
+            text,
+            "Task `api` you added is done: POST /login works\n\n---\n\n\
+             Take this into account, then end your turn with your full report so far: you do \
+             not know which turn is your last."
+        );
+        run.reported.insert("api".into());
+        assert_eq!(coordinators.turn_ended(&run, "lead", &mut inbox), CoordinatorStep::Nothing);
+
+        // A message to it while it waits wakes it the same way; messages left together go out in
+        // one turn.
+        inbox
+            .entry("lead".into())
+            .or_default()
+            .extend(["hello".to_string(), "again".to_string()]);
+        assert_eq!(
+            coordinators.message_arrived(&run, "lead", &mut inbox),
+            wake(&[], &["hello", "again"])
+        );
+        assert_eq!(coordinators.turn_ended(&run, "lead", &mut inbox), CoordinatorStep::Nothing);
+
+        // A failure, once no retry is left, wakes it too.
+        fail(&mut run, "ui", "the form does not build");
+        assert_eq!(coordinators.result_arrived(&run, "ui", &mut inbox), wake(&["ui"], &[]));
+        run.reported.insert("ui".into());
+        assert_eq!(coordinators.wakes.get("lead"), Some(&3));
+        assert_eq!(coordinators.turn_ended(&run, "lead", &mut inbox), CoordinatorStep::Complete);
+
+        // An added task starts from what the coordinator started from, then what it waits for.
+        add_requested(&mut run, added("docs", &["api"]), None).unwrap();
+        assert_eq!(start_commits(&run, "docs"), ["plan-1", "api-1"]);
+    }
+
+    #[test]
+    fn results_that_arrive_while_the_coordinator_works_wait_for_its_next_turn() {
+        let mut run = coordinated_run(0);
+        let mut coordinators = Coordinators::default();
+        let mut inbox: HashMap<String, Vec<String>> = HashMap::default();
+        for id in ["api", "ui", "docs"] {
+            add_requested(&mut run, added(id, &[]), None).unwrap();
+        }
+        finish(&mut run, "api", "api done");
+        fail(&mut run, "ui", "broke");
+        assert_eq!(coordinators.result_arrived(&run, "api", &mut inbox), CoordinatorStep::Nothing);
+        assert_eq!(coordinators.result_arrived(&run, "ui", &mut inbox), CoordinatorStep::Nothing);
+        inbox.entry("lead".into()).or_default().push("from docs".into());
+        assert_eq!(
+            coordinators.turn_ended(&run, "lead", &mut inbox),
+            wake(&["api", "ui"], &["from docs"]),
+            "all of it goes out together in one turn"
+        );
+        assert!(coordinators.reports.is_empty() && inbox.is_empty());
+        let text = wake_text(
+            &run,
+            &[("api".into(), Vec::new()), ("ui".into(), Vec::new())],
+            &["from docs".into()],
+        );
+        assert_eq!(
+            text,
+            "Task `api` you added is done: api done\n\n---\n\n\
+             Task `ui` you added failed: broke\n\n---\n\nfrom docs\n\n---\n\n\
+             Take this into account, then end your turn with your full report so far: you do \
+             not know which turn is your last."
+        );
+        run.reported.extend(["api".to_string(), "ui".to_string()]);
+        // A result it was already given is not given again.
+        assert_eq!(coordinators.result_arrived(&run, "api", &mut inbox), CoordinatorStep::Nothing);
+        assert!(coordinators.reports.is_empty());
+    }
+
+    #[test]
+    fn the_coordinator_is_done_only_when_nothing_it_added_is_left() {
+        let mut coordinators = Coordinators::default();
+        let mut inbox: HashMap<String, Vec<String>> = HashMap::default();
+        let run = coordinated_run(0);
+        assert_eq!(
+            coordinators.turn_ended(&run, "lead", &mut inbox),
+            CoordinatorStep::Complete,
+            "it added nothing"
+        );
+
+        let mut run = coordinated_run(0);
+        add_requested(&mut run, added("api", &[]), None).unwrap();
+        add_requested(&mut run, added("ui", &["api"]), None).unwrap();
+        assert_eq!(coordinators.turn_ended(&run, "lead", &mut inbox), CoordinatorStep::Nothing);
+        finish(&mut run, "api", "api done");
+        assert_eq!(coordinators.result_arrived(&run, "api", &mut inbox), wake(&["api"], &[]));
+        run.reported.insert("api".into());
+        assert_eq!(run.status("ui"), Some(Status::Ready));
+        assert_eq!(
+            coordinators.turn_ended(&run, "lead", &mut inbox),
+            CoordinatorStep::Nothing,
+            "`ui` is not over"
+        );
+        finish(&mut run, "ui", "ui done");
+        assert_eq!(coordinators.result_arrived(&run, "ui", &mut inbox), wake(&["ui"], &[]));
+        run.reported.insert("ui".into());
+        assert_eq!(coordinators.turn_ended(&run, "lead", &mut inbox), CoordinatorStep::Complete);
+        assert!(coordinators.idle.is_empty());
+    }
+
+    #[test]
+    fn after_twenty_wakes_results_are_merged_without_a_turn() {
+        let mut run = coordinated_run(0);
+        let mut coordinators = Coordinators::default();
+        let mut inbox: HashMap<String, Vec<String>> = HashMap::default();
+        // `slow` keeps it waiting throughout.
+        add_requested(&mut run, added("slow", &[]), None).unwrap();
+        assert_eq!(coordinators.turn_ended(&run, "lead", &mut inbox), CoordinatorStep::Nothing);
+        for round in 0..COORDINATOR_TURNS {
+            let id = format!("task-{round}");
+            add_requested(&mut run, added(&id, &[]), None).unwrap();
+            finish(&mut run, &id, "done");
+            assert_eq!(coordinators.result_arrived(&run, &id, &mut inbox), wake(&[&id], &[]));
+            run.reported.insert(id);
+            assert_eq!(coordinators.turn_ended(&run, "lead", &mut inbox), CoordinatorStep::Nothing);
+        }
+        assert!(!coordinators.takes_turns("lead"));
+
+        add_requested(&mut run, added("late", &[]), None).unwrap();
+        finish(&mut run, "late", "done");
+        assert_eq!(
+            coordinators.result_arrived(&run, "late", &mut inbox),
+            CoordinatorStep::Merge {
+                tasks: vec!["late".into()]
+            }
+        );
+        run.reported.insert("late".into());
+        assert_eq!(
+            coordinators.merged(&run, "lead", &mut inbox),
+            CoordinatorStep::Nothing,
+            "`slow` is not over"
+        );
+        assert!(coordinators.idle.contains("lead"));
+        finish(&mut run, "slow", "done");
+        assert_eq!(
+            coordinators.result_arrived(&run, "slow", &mut inbox),
+            CoordinatorStep::Merge {
+                tasks: vec!["slow".into()]
+            }
+        );
+        run.reported.insert("slow".into());
+        assert_eq!(coordinators.merged(&run, "lead", &mut inbox), CoordinatorStep::Complete);
+        assert_eq!(coordinators.wakes.get("lead"), Some(&COORDINATOR_TURNS));
+    }
+
+    #[test]
+    fn stopping_the_coordinator_stops_what_it_added() {
+        let mut run = coordinated_run(0);
+        add_requested(&mut run, added("api", &[]), None).unwrap();
+        add_requested(&mut run, added("ui", &["api"]), None).unwrap();
+        add_requested(&mut run, added("docs", &[]), None).unwrap();
+        run.start("api").unwrap();
+        finish(&mut run, "docs", "docs done");
+        assert!(end_what_it_added(&mut run, "api").is_empty(), "not the coordinator");
+
+        run.fail("lead", STOPPED_ERROR).unwrap();
+        assert_eq!(end_what_it_added(&mut run, "lead"), ["api"], "its agent must be stopped");
+        for id in ["api", "ui"] {
+            assert_eq!(run.status(id), Some(Status::Failed), "{id}");
+            assert_eq!(run.states[id].error.as_deref(), Some(COORDINATOR_ENDED));
+        }
+        assert_eq!(run.status("docs"), Some(Status::Done));
+        assert!(run.is_finished());
+
+        // With a retry left, what it added goes on.
+        let mut run = coordinated_run(1);
+        add_requested(&mut run, added("api", &[]), None).unwrap();
+        run.start("api").unwrap();
+        run.fail("lead", "the agent crashed").unwrap();
+        assert!(end_what_it_added(&mut run, "lead").is_empty());
+        assert_eq!(run.status("api"), Some(Status::Running));
+    }
+
+    #[test]
+    fn a_relaunched_coordinator_starts_with_the_results_it_had() {
+        let mut run = coordinated_run(1);
+        let mut coordinators = Coordinators::default();
+        let mut inbox: HashMap<String, Vec<String>> = HashMap::default();
+        coordinators.launched(&mut run, "lead");
+        assert_eq!(start_commits(&run, "lead"), ["plan-1"]);
+        run.diagram = Some(orchestrator::Diagram::new("w"));
+        for id in ["api", "ui"] {
+            add_requested(&mut run, added(id, &[]), None).unwrap();
+        }
+        add_requested(&mut run, added("slow", &[]), Some("Slow job".into())).unwrap();
+        add_requested(&mut run, added("next", &["slow"]), None).unwrap();
+        run.start("slow").unwrap();
+        finish(&mut run, "api", "api done");
+        fail(&mut run, "ui", "broke");
+        assert_eq!(coordinators.result_arrived(&run, "api", &mut inbox), CoordinatorStep::Nothing);
+        coordinators.wakes.insert("lead".into(), 5);
+
+        run.fail("lead", "the agent crashed").unwrap();
+        assert_eq!(run.status("lead"), Some(Status::Ready));
+        run.start("lead").unwrap();
+        coordinators.launched(&mut run, "lead");
+        assert!(coordinators.reports.is_empty() && coordinators.idle.is_empty());
+        assert_eq!(coordinators.wakes.get("lead"), None, "the wake count restarts");
+        assert_eq!(start_commits(&run, "lead"), ["plan-1", "api-1"]);
+        let prompt =
+            task_prompt(&run, "lead", Path::new("/runs/one.json"), Path::new("/bin/crab-workflow"));
+        assert!(
+            prompt.contains("These tasks you added are already done and merged:\n\n## Task `api`\napi done\n"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("## Task `ui` failed\nbroke\n"), "{prompt}");
+        // The ones still running or waiting are named too, with their titles.
+        assert_eq!(run.status("next"), Some(Status::Blocked));
+        assert!(
+            prompt.contains("Still running or waiting, tasks you added: `slow` (Slow job), `next`."),
+            "{prompt}"
+        );
+        assert!(prompt.ends_with("Your task:\nlead it"));
+        // What its prompt told it is not reported again, and is remembered with the run.
+        assert!(run.reported.contains("api") && run.reported.contains("ui"));
+        assert!(!run.reported.contains("slow") && !run.reported.contains("next"));
+        assert_eq!(coordinators.result_arrived(&run, "api", &mut inbox), CoordinatorStep::Nothing);
+        assert!(coordinators.reports.is_empty());
+    }
+
+    #[test]
+    fn a_conflict_note_names_every_task_whose_work_was_merged() {
+        // Orchestration only: the coordinator waits for nothing.
+        let mut run = Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"lead\"\nprompt = \"lead it\"\n\
+                 coordinator = true\nretries = 1\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        run.start("lead").unwrap();
+        for id in ["api", "ui"] {
+            add_requested(&mut run, added(id, &[]), None).unwrap();
+            finish(&mut run, id, "done");
+        }
+        run.fail("lead", "the agent crashed").unwrap();
+        run.start("lead").unwrap();
+        assert_eq!(start_commits(&run, "lead"), ["api-1", "ui-1"]);
+        let note = conflict_note(&run, "lead", &["src/main.rs".into()]);
+        assert!(note.contains("the tasks `api`, `ui` worked in parallel"), "{note}");
+
+        // A task it adds re-merges what the coordinator started from.
+        let mut run = coordinated_run(0);
+        add_requested(&mut run, added("api", &[]), None).unwrap();
+        finish(&mut run, "api", "done");
+        add_requested(&mut run, added("docs", &["api"]), None).unwrap();
+        let note = conflict_note(&run, "docs", &["README.md".into()]);
+        assert!(note.contains("the tasks `plan`, `api` worked in parallel"), "{note}");
+    }
+
+    #[test]
+    fn an_added_task_lands_on_the_runs_diagram() {
+        let mut run = coordinated_run(0);
+        let mut diagram = Diagram::new("Test");
+        assert_eq!(diagram.add_node("plan", 0., 0.), "plan");
+        assert_eq!(diagram.add_node("lead", 400., 0.), "lead");
+        run.diagram = Some(diagram);
+
+        add_requested(&mut run, added("tests", &[]), Some("Write the tests".into())).unwrap();
+        add_requested(&mut run, added("docs", &[]), None).unwrap();
+        assert_eq!(run.added_by.get("tests").map(String::as_str), Some("lead"));
+        let diagram = run.diagram.as_ref().unwrap();
+        let title = |id: &str| {
+            diagram
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| node.title.clone())
+        };
+        assert_eq!(title("tests").as_deref(), Some("Write the tests"));
+        assert_eq!(title("docs").as_deref(), Some("docs"), "no title: the id");
+        assert!(diagram.edges.iter().any(|edge| edge.from == "lead" && edge.to == "tests"));
+        finish(&mut run, "tests", "they pass");
+        assert_eq!(report_text(&run, "tests", &[]), "Task `Write the tests` you added is done: they pass");
+
+        // A refused task changes neither the run nor its diagram.
+        let before = run.clone();
+        assert!(add_requested(&mut run, added("tests", &[]), None).is_err());
+        assert!(add_requested(&mut run, added("loop", &["lead"]), None).is_err());
+        assert_eq!(run, before);
+
+        let mut plain = Run::new(
+            Workflow::parse("name = \"w\"\n[[task]]\nid = \"a\"\nprompt = \"x\"\n").unwrap(),
+        )
+        .unwrap();
+        plain.start("a").unwrap();
+        assert_eq!(
+            add_requested(&mut plain, added("b", &[]), None),
+            Err("the workflow has no coordinator".to_string())
+        );
+    }
+
+    #[test]
+    fn a_report_says_how_an_added_task_ended() {
+        let mut run = coordinated_run(0);
+        add_requested(&mut run, added("api", &[]), None).unwrap();
+        add_requested(&mut run, added("ui", &[]), None).unwrap();
+        finish(&mut run, "api", "  POST /login is in src/api.rs\n");
+        fail(&mut run, "ui", "tests did not pass");
+        assert_eq!(
+            report_text(&run, "api", &[]),
+            "Task `api` you added is done: POST /login is in src/api.rs"
+        );
+        assert_eq!(report_text(&run, "ui", &[]), "Task `ui` you added failed: tests did not pass");
+        let conflicts = report_text(&run, "api", &["src/main.rs".into(), "Cargo.toml".into()]);
+        assert!(
+            conflicts.starts_with("Task `api` you added is done: POST /login is in src/api.rs\n\n"),
+            "{conflicts}"
+        );
+        assert!(
+            conflicts.contains(
+                "conflict markers (<<<<<<<, =======, >>>>>>>) in `src/main.rs`, `Cargo.toml`"
+            ),
+            "{conflicts}"
+        );
     }
 
     #[test]

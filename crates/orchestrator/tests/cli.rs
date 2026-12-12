@@ -34,7 +34,7 @@ fn pretend_to_be_the_app(run_file: &Path, run: Run, stop: Arc<AtomicBool>) -> th
         while !stop.load(Ordering::Relaxed) {
             for (path, request) in take_requests(&directory) {
                 let outcome = match request {
-                    Ok(Request::AddTask { task }) => {
+                    Ok(Request::AddTask { task, .. }) => {
                         run.add_task(task).map_err(|error| format!("{error:#}"))
                     }
                     Ok(Request::Message { to, .. }) => Err(format!("task `{to}` is not running")),
@@ -88,6 +88,36 @@ fn a_coordinator_can_read_the_status_and_add_tasks() {
     let run = app.join().unwrap();
     assert_eq!(run.workflow.tasks.len(), 2);
     assert_eq!(run.workflow.tasks[1].depends_on, ["api"]);
+}
+
+#[test]
+fn add_task_takes_a_title() {
+    let directory = tempfile::tempdir().unwrap();
+    let run_file = directory.path().join("run.json");
+    let run_path = run_file.to_string_lossy().to_string();
+    let requests = requests_directory(&run_file);
+
+    let waiting = thread::spawn(move || {
+        command(&[
+            "add-task", &run_path, "--id", "docs", "--prompt", "write docs", "--title", "Write docs",
+        ])
+    });
+    let mut taken = Vec::new();
+    for _ in 0..100 {
+        taken = take_requests(&requests);
+        if !taken.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (path, request) = taken.pop().expect("the command left a request");
+    assert!(matches!(
+        request.as_ref().unwrap(),
+        Request::AddTask { task, title } if task.id == "docs" && title.as_deref() == Some("Write docs")
+    ));
+    assert!(serde_json::to_string(&request.unwrap()).unwrap().contains("\"title\":\"Write docs\""));
+    write_result(&path, &Ok(()));
+    assert!(waiting.join().unwrap().status.success());
 }
 
 #[test]

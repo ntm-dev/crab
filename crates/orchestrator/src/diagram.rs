@@ -126,6 +126,9 @@ pub struct Node {
     /// How the task's chat runs on [`Self::agent`]: model, effort, permission, options.
     #[serde(default, skip_serializing_if = "TaskSettings::is_empty")]
     pub settings: TaskSettings,
+    /// The task is the run's coordinator (see [`TaskSpec::coordinator`]). At most one per diagram.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coordinator: bool,
 }
 
 impl Node {
@@ -381,6 +384,7 @@ impl Diagram {
             width: None,
             height: None,
             settings: TaskSettings::default(),
+            coordinator: false,
         });
         id
     }
@@ -565,7 +569,7 @@ impl Diagram {
                     depends_on: self.sources_of(&node.id, EdgeKind::AfterSuccess),
                     after: self.sources_of(&node.id, EdgeKind::AfterFinish),
                     retries: 0,
-                    coordinator: false,
+                    coordinator: node.coordinator,
                     settings: node.settings.clone(),
                 })
                 .collect(),
@@ -642,6 +646,71 @@ impl Diagram {
         Ok(workflow)
     }
 
+    /// Draws a task the coordinator added while the run goes: a node one column right of the
+    /// right-most box it waits for (of `coordinator` when it waits for none), below every box in
+    /// that column, with an arrow from each box it waits for. A task that waits for nothing gets
+    /// a light arrow from `coordinator` instead, which only shows where it came from.
+    pub fn place_added(&mut self, task: &TaskSpec, title: &str, coordinator: &str) {
+        if self.nodes.iter().any(|node| node.id == task.id) {
+            return;
+        }
+        let anchors: Vec<&str> = if task.depends_on.is_empty() {
+            vec![coordinator]
+        } else {
+            task.depends_on.iter().map(String::as_str).collect()
+        };
+        let anchors: Vec<&Node> = self
+            .nodes
+            .iter()
+            .filter(|node| anchors.contains(&node.id.as_str()))
+            .collect();
+        let x = anchors
+            .iter()
+            .map(|node| node.x + node.size().0)
+            .reduce(f32::max)
+            .map_or(MARGIN, |right| right + COLUMN_GAP);
+        let mut y = anchors
+            .iter()
+            .map(|node| node.y)
+            .reduce(f32::min)
+            .unwrap_or(MARGIN);
+        let right = x + NODE_WIDTH;
+        for node in &self.nodes {
+            let (width, height) = node.size();
+            if node.x < right && node.x + width > x {
+                y = y.max(node.y + height + ROW_GAP);
+            }
+        }
+        self.nodes.push(Node {
+            id: task.id.clone(),
+            title: title.to_string(),
+            agent: task.agent.clone(),
+            prompt: task.prompt.clone(),
+            x,
+            y,
+            color: None,
+            background: None,
+            icon: None,
+            width: None,
+            height: None,
+            settings: task.settings.clone(),
+            coordinator: false,
+        });
+        let edge = |from: &str, kind: EdgeKind| Edge {
+            from: from.to_string(),
+            to: task.id.clone(),
+            from_side: None,
+            to_side: None,
+            kind,
+        };
+        if task.depends_on.is_empty() {
+            self.edges.push(edge(coordinator, EdgeKind::AfterFinish));
+        }
+        for dependency in &task.depends_on {
+            self.edges.push(edge(dependency, EdgeKind::AfterSuccess));
+        }
+    }
+
     /// Puts every box in a column by how many boxes it waits for in a row. Boxes keep their order
     /// inside a column. Works while prompts are still empty: only the arrows matter.
     ///
@@ -692,6 +761,102 @@ mod tests {
             .map(|title| diagram.add_node(title, 0., 0.))
             .collect();
         (diagram, ids)
+    }
+
+    #[test]
+    fn a_coordinator_node_becomes_a_coordinator_task() {
+        let (mut diagram, ids) = diagram_with(&["lead", "work"]);
+        for node in &mut diagram.nodes {
+            node.prompt = "p".into();
+        }
+        diagram.nodes[0].coordinator = true;
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        let workflow = diagram.to_workflow().unwrap();
+        assert!(workflow.tasks[0].coordinator);
+        assert!(!workflow.tasks[1].coordinator);
+        assert_eq!(workflow.coordinator(), Some("lead"));
+
+        // Only a coordinator is saved, so old files stay as they were.
+        assert!(serde_json::to_string(&diagram.nodes[0]).unwrap().contains("\"coordinator\":true"));
+        assert!(!serde_json::to_string(&diagram.nodes[1]).unwrap().contains("coordinator"));
+    }
+
+    #[test]
+    fn a_diagram_with_two_coordinators_is_refused() {
+        let (mut diagram, _) = diagram_with(&["a", "b"]);
+        for node in &mut diagram.nodes {
+            node.prompt = "p".into();
+            node.coordinator = true;
+        }
+        let error = diagram.to_workflow().unwrap_err().to_string();
+        assert!(error.contains("only one task can coordinate"), "{error}");
+    }
+
+    #[test]
+    fn a_coordinator_in_a_loop_is_refused() {
+        let (mut diagram, ids) = diagram_with(&["a", "b"]);
+        for node in &mut diagram.nodes {
+            node.prompt = "p".into();
+        }
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        diagram.draw_arrow(&ids[1], None, &ids[0], None).unwrap();
+        assert!(diagram.to_workflow().is_ok());
+        diagram.nodes[1].coordinator = true;
+        let error = diagram.to_workflow().unwrap_err().to_string();
+        assert!(error.contains("the coordinator cannot be inside a loop"), "{error}");
+    }
+
+    #[test]
+    fn an_added_node_goes_right_of_what_it_waits_for_without_overlapping() {
+        let mut diagram = Diagram::new("Test");
+        let lead = diagram.add_node("lead", 0., 0.);
+        let a = diagram.add_node("a", 0., 200.);
+        let b = diagram.add_node("b", 400., 0.);
+        let added = |id: &str, depends_on: &[&str]| TaskSpec {
+            id: id.into(),
+            agent: Some("claude".into()),
+            prompt: "do it".into(),
+            depends_on: depends_on.iter().map(|id| id.to_string()).collect(),
+            after: Vec::new(),
+            retries: 0,
+            coordinator: false,
+            settings: Default::default(),
+        };
+
+        diagram.place_added(&added("one", &[&a, &b]), "One", &lead);
+        diagram.place_added(&added("two", &[&a, &b]), "Two", &lead);
+        diagram.place_added(&added("three", &[]), "Three", &lead);
+
+        let node = |id: &str| diagram.nodes.iter().find(|node| node.id == id).unwrap();
+        let one = node("one");
+        assert!(one.x > 400. + NODE_WIDTH, "right of both: {}", one.x);
+        assert_eq!((one.title.as_str(), one.agent.as_deref(), one.prompt.as_str()), ("One", Some("claude"), "do it"));
+        assert!(node("two").y >= one.y + NODE_HEIGHT + ROW_GAP, "below the first");
+        assert_eq!(node("two").x, one.x);
+        assert!(node("three").x >= NODE_WIDTH, "right of the coordinator");
+        assert!(!node("one").coordinator);
+
+        for (index, first) in diagram.nodes.iter().enumerate() {
+            for second in &diagram.nodes[index + 1..] {
+                let apart = first.x + first.size().0 <= second.x
+                    || second.x + second.size().0 <= first.x
+                    || first.y + first.size().1 <= second.y
+                    || second.y + second.size().1 <= first.y;
+                assert!(apart, "{} overlaps {}", first.id, second.id);
+            }
+        }
+
+        let kind_of = |from: &str, to: &str| {
+            diagram
+                .edges
+                .iter()
+                .find(|edge| edge.from == from && edge.to == to)
+                .map(|edge| edge.kind.clone())
+        };
+        assert_eq!(kind_of(&a, "one"), Some(EdgeKind::AfterSuccess));
+        assert_eq!(kind_of(&b, "one"), Some(EdgeKind::AfterSuccess));
+        assert_eq!(kind_of(&lead, "one"), None);
+        assert_eq!(kind_of(&lead, "three"), Some(EdgeKind::AfterFinish));
     }
 
     #[test]
@@ -991,6 +1156,7 @@ mod tests {
                 width: None,
                 height: None,
                 settings: TaskSettings::default(),
+                coordinator: false,
             })
             .collect();
         diagram.edges = edges

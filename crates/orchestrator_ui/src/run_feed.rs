@@ -318,9 +318,7 @@ impl DiagramView {
             Some(handle) if handle.is_live() && !self.viewing() => {
                 let key = handle.path().map(ToOwned::to_owned);
                 let titles: BTreeMap<String, SharedString> = self
-                    .drawn()
-                    .nodes
-                    .iter()
+                    .canvas_nodes()
                     .map(|node| (node.id.clone(), display_title(&node.title)))
                     .collect();
                 let run = handle.run(cx).clone();

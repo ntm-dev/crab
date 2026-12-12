@@ -124,7 +124,12 @@ impl Loop {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     /// Adds a task to the run.
-    AddTask { task: TaskSpec },
+    AddTask {
+        task: TaskSpec,
+        /// What the diagram shows on the new node; the task id when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     /// Sends a message to the chat of a task, which must be running, from task `from` if given.
     Message {
         to: String,
@@ -250,6 +255,10 @@ impl Workflow {
         if let Some(cycle) = self.find_cycle() {
             bail!("tasks wait for each other in a loop: {}", cycle.join(" → "));
         }
+        ensure!(
+            self.tasks.iter().filter(|task| task.coordinator).count() <= 1,
+            "only one task can coordinate"
+        );
         let mut closing = BTreeSet::new();
         for repeat in &self.loops {
             for end in [&repeat.from, &repeat.to] {
@@ -276,8 +285,25 @@ impl Workflow {
                 "task `{}` loops back twice",
                 repeat.from
             );
+            ensure!(
+                self.loop_body(repeat).into_iter().all(|id| {
+                    self.tasks
+                        .iter()
+                        .find(|task| task.id == id)
+                        .is_none_or(|task| !task.coordinator)
+                }),
+                "the coordinator cannot be inside a loop"
+            );
         }
         Ok(())
+    }
+
+    /// The task that coordinates the run, if the workflow has one.
+    pub fn coordinator(&self) -> Option<&str> {
+        self.tasks
+            .iter()
+            .find(|task| task.coordinator)
+            .map(|task| task.id.as_str())
     }
 
     /// The tasks that may run at the same time as task `id`: those it does not wait for and that
@@ -536,6 +562,12 @@ pub struct Run {
     /// What the user wrote about the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The coordinator that added each task it added, by task id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub added_by: BTreeMap<String, String>,
+    /// The added tasks whose result the coordinator was given.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reported: BTreeSet<String>,
 }
 
 /// Ends the latest try of `state` if it is still open.
@@ -607,6 +639,8 @@ impl Run {
             stopped: false,
             ended_at: None,
             note: None,
+            added_by: BTreeMap::new(),
+            reported: BTreeSet::new(),
         })
     }
 
@@ -796,6 +830,69 @@ impl Run {
         );
         self.workflow = workflow;
         Ok(())
+    }
+
+    /// Adds a task on behalf of the running coordinator `coordinator`, which must not end up
+    /// waiting for it: the coordinator itself and what waits for the coordinator are refused as
+    /// dependencies. A task that is refused leaves the run unchanged.
+    pub fn add_task_by(&mut self, coordinator: &str, task: TaskSpec) -> Result<()> {
+        ensure!(
+            self.status(coordinator) == Some(Status::Running),
+            "the coordinator is not running"
+        );
+        ensure!(!task.coordinator, "a task the coordinator adds cannot coordinate");
+        ensure!(
+            !self.states.contains_key(&task.id),
+            "task id `{}` is used twice",
+            task.id
+        );
+        ensure!(
+            task.waits_for().all(|dependency| {
+                dependency != coordinator && !self.workflow.waits_on(dependency, coordinator)
+            }),
+            "a task the coordinator adds cannot wait for it"
+        );
+        let id = task.id.clone();
+        self.add_task(task)?;
+        self.added_by.insert(id, coordinator.to_string());
+        Ok(())
+    }
+
+    /// Whether a task coordinator `coordinator` added is still blocked, ready or running.
+    pub fn waits_on_added(&self, coordinator: &str) -> bool {
+        self.added_by
+            .iter()
+            .filter(|(_, by)| by.as_str() == coordinator)
+            .any(|(id, _)| {
+                matches!(
+                    self.status(id),
+                    Some(Status::Blocked | Status::Ready | Status::Running)
+                )
+            })
+    }
+
+    /// Fails every task `coordinator` added that has not ended, with `error` and without a retry,
+    /// and returns the ones that were running, whose agents the caller must stop.
+    pub fn end_added_by(&mut self, coordinator: &str, error: &str) -> Vec<String> {
+        let mut running = Vec::new();
+        for (id, _) in self.added_by.iter().filter(|(_, by)| by.as_str() == coordinator) {
+            let Some(state) = self.states.get_mut(id) else {
+                continue;
+            };
+            match state.status {
+                Status::Running => {
+                    close_try(state, Status::Failed, Some(error));
+                    running.push(id.clone());
+                }
+                Status::Blocked | Status::Ready => {}
+                Status::Done | Status::Failed => continue,
+            }
+            state.status = Status::Failed;
+            state.error = Some(error.to_string());
+        }
+        self.free_blocked();
+        self.note_end();
+        running
     }
 
     /// Remembers which chat runs the task's current attempt.
@@ -1445,6 +1542,7 @@ depends_on = ["api", "ui"]
             &requests,
             &Request::AddTask {
                 task: spec("a", &[]),
+                title: None,
             },
         )
         .unwrap();
@@ -1463,7 +1561,7 @@ depends_on = ["api", "ui"]
         assert_eq!(taken.len(), 3);
         assert!(matches!(
             taken[0].1.as_ref().unwrap(),
-            Request::AddTask { task } if task.id == "a"
+            Request::AddTask { task, .. } if task.id == "a"
         ));
         assert!(matches!(taken[1].1.as_ref(), Ok(Request::Message { to, .. }) if to == "a"));
         assert!(taken[2].1.is_err(), "a file that is not a request comes back as an error");
@@ -1702,6 +1800,103 @@ depends_on = ["api", "ui"]
         assert!(found_at.ends_with("newer.json"));
         assert_eq!(found, newer);
         assert!(Run::latest_from(directory.path(), "diagram:three").is_none());
+    }
+
+    /// `lead` coordinates, `build` waits for it, `solo` waits for nothing; `lead` is running.
+    fn coordinated_run() -> Run {
+        let mut lead = spec("lead", &[]);
+        lead.coordinator = true;
+        let mut run = Run::new(Workflow {
+            name: "w".into(),
+            tasks: vec![lead, spec("build", &["lead"]), spec("solo", &[])],
+            loops: Vec::new(),
+        })
+        .unwrap();
+        run.start("lead").unwrap();
+        run
+    }
+
+    #[test]
+    fn a_coordinator_cannot_add_a_task_that_waits_for_itself() {
+        let mut run = coordinated_run();
+        let count = run.states.len();
+        let error = |run: &mut Run, task: TaskSpec| run.add_task_by("lead", task).unwrap_err().to_string();
+
+        assert!(error(&mut run, spec("x", &["lead"])).contains("cannot wait for it"));
+        assert!(error(&mut run, spec("x", &["build"])).contains("cannot wait for it"));
+        assert_eq!(run.states.len(), count);
+        assert!(run.added_by.is_empty());
+
+        run.add_task_by("lead", spec("first", &["solo"])).unwrap();
+        run.add_task_by("lead", spec("second", &["first"])).unwrap();
+        assert_eq!(run.states.len(), count + 2);
+
+        let mut another = spec("another", &[]);
+        another.coordinator = true;
+        assert!(run.add_task_by("lead", another).is_err());
+        assert!(run.add_task_by("lead", spec("solo", &[])).is_err(), "the id is used");
+        run.finish("lead").unwrap();
+        assert!(error(&mut run, spec("late", &[])).contains("the coordinator is not running"));
+    }
+
+    #[test]
+    fn added_tasks_are_remembered_with_their_coordinator() {
+        let mut run = coordinated_run();
+        run.add_task_by("lead", spec("extra", &[])).unwrap();
+        assert_eq!(run.added_by["extra"], "lead");
+        assert_eq!(run.status("extra"), Some(Status::Ready));
+        assert!(!run.added_by.contains_key("solo"));
+    }
+
+    #[test]
+    fn the_coordinator_waits_while_a_task_it_added_is_not_over() {
+        let mut run = coordinated_run();
+        assert!(!run.waits_on_added("lead"));
+        run.add_task_by("lead", spec("extra", &[])).unwrap();
+        assert!(run.waits_on_added("lead"));
+        run.start("extra").unwrap();
+        assert!(run.waits_on_added("lead"));
+        run.finish("extra").unwrap();
+        assert!(!run.waits_on_added("lead"));
+    }
+
+    #[test]
+    fn ending_the_coordinator_ends_what_it_added() {
+        let mut run = coordinated_run();
+        run.add_task_by("lead", spec("running", &[])).unwrap();
+        run.add_task_by("lead", spec("waiting", &["running"])).unwrap();
+        run.add_task_by("lead", spec("done", &[])).unwrap();
+        run.start("done").unwrap();
+        run.finish("done").unwrap();
+        run.start("running").unwrap();
+
+        let stopped = run.end_added_by("lead", "the coordinator ended");
+        assert_eq!(stopped, ["running"]);
+        for id in ["running", "waiting"] {
+            assert_eq!(run.status(id), Some(Status::Failed), "{id}");
+            assert_eq!(run.states[id].error.as_deref(), Some("the coordinator ended"));
+        }
+        assert_eq!(run.states["running"].tries[0].outcome, Some(Status::Failed));
+        assert_eq!(run.status("done"), Some(Status::Done));
+        assert_eq!(run.status("solo"), Some(Status::Ready), "not added by the coordinator");
+        assert!(!run.waits_on_added("lead"));
+    }
+
+    #[test]
+    fn who_added_what_survives_saving_and_old_runs_still_load() {
+        let mut run = coordinated_run();
+        run.add_task_by("lead", spec("extra", &[])).unwrap();
+        run.reported.insert("extra".into());
+        let text = serde_json::to_string(&run).unwrap();
+        let back: Run = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, run);
+        assert_eq!(back.added_by["extra"], "lead");
+        assert!(back.reported.contains("extra"));
+
+        let plain = serde_json::to_string(&self::run()).unwrap();
+        assert!(!plain.contains("added_by") && !plain.contains("reported"), "{plain}");
+        let old: Run = serde_json::from_str(&plain).unwrap();
+        assert!(old.added_by.is_empty() && old.reported.is_empty());
     }
 
     #[test]

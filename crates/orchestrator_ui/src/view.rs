@@ -16,13 +16,15 @@ use crate::{
     geometry::{self, HANDLE_RADIUS, Position, Rect, Size, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
     run::{
-        NODE_BADGE_FONT_SIZE, NODE_BADGE_INSET, NODE_BADGE_LINE_HEIGHT, NODE_MARK_INSET,
+        NODE_BADGE_FONT_SIZE, NODE_BADGE_GAP, NODE_BADGE_INSET, NODE_BADGE_LINE_HEIGHT,
+        NODE_MARK_INSET,
         NODE_MARK_SIZE, NODE_STATUS_BORDER_WIDTH, NodeRun, Running, card_border,
         render_corner_mark, render_run_badges,
     },
     style::{
         CONTROL_BUTTON_SIZE, CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, DOT_DIAMETER, DOT_GAP,
-        EDGE_SELECTED_STROKE_WIDTH, EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH, HANDLE_DIAMETER,
+        EDGE_ORIGIN_OPACITY, EDGE_SELECTED_STROKE_WIDTH, EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH,
+        HANDLE_DIAMETER,
         MIN_DOT_SPACING, NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_ICON_SIZE, NODE_ICON_TILE,
         NODE_ICON_TILE_BORDER_WIDTH, NODE_PADDING, NODE_RUNNING_DASH, NODE_RUNNING_DASH_SPEED,
         NODE_RUNNING_GAP, NODE_SELECTED_BORDER_WIDTH, NODE_SUBTITLE_FONT_SIZE,
@@ -94,6 +96,11 @@ pub(crate) struct NodeCard {
     pub color: Option<Hsla>,
     /// The node's own background, else the diagram's default; `None` is the theme's.
     pub background: Option<Hsla>,
+    /// The node coordinates a run: its card carries a badge.
+    pub coordinator: bool,
+    /// The run's coordinator added the node: its card carries a badge and a muted background.
+    /// Set where the cards are drawn, which can read the run (see [`DiagramView::is_added`]).
+    pub added: bool,
     pub bounds: Rect,
 }
 
@@ -129,6 +136,8 @@ pub(crate) fn node_cards(diagram: &Diagram, view: &Viewport) -> Vec<NodeCard> {
                 icon: node.icon.as_deref().and_then(node_icon),
                 color: node_color(node, &diagram.settings),
                 background: node_background(node, &diagram.settings),
+                coordinator: node.coordinator,
+                added: false,
                 bounds: Rect {
                     origin: to_screen(view, world.origin),
                     size: Size {
@@ -483,9 +492,7 @@ impl DiagramView {
 
     /// The ids of the nodes whose task is running in the run shown.
     pub(crate) fn running_ids(&self, cx: &App) -> Vec<String> {
-        self.drawn()
-            .nodes
-            .iter()
+        self.canvas_nodes()
             .filter(|node| {
                 self.node_run(&node.id, cx)
                     .is_some_and(|run| run.status == NodeStatus::Running)
@@ -523,8 +530,9 @@ impl DiagramView {
     /// been drawn yet, gets a finite viewport too.
     pub fn fit_to_window(&mut self, cx: &mut Context<Self>) {
         let area = self.bounds.get().size;
+        let nodes: Vec<Node> = self.canvas_nodes().cloned().collect();
         let viewport = fit(
-            &self.drawn().nodes,
+            &nodes,
             Size {
                 width: f32::from(area.width),
                 height: f32::from(area.height),
@@ -785,6 +793,8 @@ fn paint_edges(
             (palette.edge_selected, EDGE_SELECTED_STROKE_WIDTH)
         } else if edge.failed {
             (palette.edge_failed, EDGE_STROKE_WIDTH)
+        } else if edge.origin {
+            (palette.edge.opacity(EDGE_ORIGIN_OPACITY), EDGE_STROKE_WIDTH)
         } else {
             (palette.edge, EDGE_STROKE_WIDTH)
         };
@@ -1359,7 +1369,55 @@ pub(crate) fn render_card(
                     .children(subtitle),
             )
     };
+    // The coordinator's badge sits on the top left corner, over the border and outside the
+    // card's flow, so it changes neither the layout nor the running border.
+    let coordinator_badge = card.coordinator.then(|| {
+        let id = card.id.clone();
+        let size = NODE_MARK_SIZE * zoom;
+        div()
+            .debug_selector(move || format!("diagram-coordinator-badge-{id}"))
+            .absolute()
+            .top(px(-size / 2.))
+            .left(px(NODE_MARK_INSET * zoom))
+            .size(px(size))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(palette.controls_background)
+            .border(px(CONTROL_SEPARATOR_WIDTH))
+            .border_color(palette.controls_separator)
+            .child(
+                Icon::new(IconName::Sparkle)
+                    .size(IconSize::Custom(rems_from_px(size * 0.7)))
+                    .color(Color::Accent),
+            )
+    });
+    // A node the run's coordinator added says so in the same place: it is never a coordinator.
+    let added_badge = card.added.then(|| {
+        let id = card.id.clone();
+        let height = NODE_BADGE_FONT_SIZE * NODE_BADGE_LINE_HEIGHT * zoom;
+        div()
+            .debug_selector(move || format!("diagram-added-badge-{id}"))
+            .absolute()
+            .top(px(-height / 2.))
+            .left(px(NODE_MARK_INSET * zoom))
+            .h(px(height))
+            .px(px(NODE_BADGE_GAP * zoom))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .bg(palette.controls_background)
+            .border(px(CONTROL_SEPARATOR_WIDTH))
+            .border_color(palette.controls_separator)
+            .text_size(px(NODE_BADGE_FONT_SIZE * zoom))
+            .text_color(palette.node_muted)
+            .whitespace_nowrap()
+            .child(t!("Added by coordinator"))
+    });
     card_div
+        .children(coordinator_badge)
+        .children(added_badge)
         .children(run.and_then(|run| render_corner_mark(&card.id, run, zoom, cx)))
         .children(run.map(|run| render_run_badges(&card.id, run, zoom, cx)))
 }
@@ -1442,6 +1500,7 @@ impl Render for DiagramView {
     /// The diagram, and under it the results drawer while it is open: the diagram shrinks to
     /// make room, so what floats over it stays in sight.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_added_nodes(cx);
         self.sync_drawer(window, cx);
         let diagram = self.render_diagram(window, cx);
         let palette = palette_with(&self.drawn().settings, Palette::from_theme(cx));
@@ -1471,6 +1530,11 @@ impl DiagramView {
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::open_context_menu))
             .children(self.render_context_menu());
+        if self.viewing() {
+            // Nothing can be added while a past run is looked at.
+            self.editing.ask_coordinator = None;
+        }
+        let ask_coordinator = self.render_ask_coordinator(&palette, cx);
         if self.drawn().nodes.is_empty() {
             // Measured here too, so "Add node" knows where the middle of the view is.
             let drawn_at = self.bounds.clone();
@@ -1501,7 +1565,8 @@ impl DiagramView {
                                 .child(Label::new(empty_hint()).color(Color::Muted)),
                         ),
                 )
-                .child(self.render_side(&palette, window, cx));
+                .child(self.render_side(&palette, window, cx))
+                .children(ask_coordinator);
         }
 
         let view = self.diagram.viewport;
@@ -1510,25 +1575,52 @@ impl DiagramView {
         self.edge_paths = cache;
         let running_ids = self.running_ids(cx);
         let failed_ids: Vec<String> = self
-            .drawn()
-            .nodes
-            .iter()
+            .canvas_nodes()
             .filter(|node| {
                 self.node_run(&node.id, cx)
                     .is_some_and(|run| run.status == NodeStatus::Failed)
             })
             .map(|node| node.id.clone())
             .collect();
+        // The light arrows from the coordinator into the tasks it added, as the run drew them
+        // (see [`orchestrator::Diagram::place_added`]): coordinator, then task.
+        let origins: Vec<(String, String)> = self
+            .run_handle()
+            .map(|handle| {
+                handle
+                    .run(cx)
+                    .added_by
+                    .iter()
+                    .filter(|(task, _)| self.is_added(task, cx))
+                    .map(|(task, coordinator)| (coordinator.clone(), task.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let edges = edge_shapes(
             &paths,
             &view,
             self.selection(),
             &|edge| running_ids.contains(&edge.to),
             &|id| failed_ids.iter().any(|failed| failed == id),
+            &|edge| {
+                matches!(edge.kind, orchestrator::EdgeKind::AfterFinish)
+                    && origins.iter().any(|(from, to)| *from == edge.from && *to == edge.to)
+            },
         );
         let running_cards = self.glowing_cards(cx);
         let animating = self.wants_animation_frames(cx);
-        let dashed_cards = self.running_cards(cx);
+        // The nodes the run added are drawn beneath the diagram's own, their running borders
+        // too (see [`Self::shown_diagram`]).
+        let beneath = |id: &str| self.running.added.nodes.iter().any(|node| node.id == id);
+        let (added_dashes, dashed_cards): (Vec<_>, Vec<_>) = self
+            .node_cards()
+            .into_iter()
+            .filter(|card| running_ids.contains(&card.id))
+            .partition(|card| beneath(&card.id));
+        let (added_dashes, dashed_cards): (Vec<Rect>, Vec<Rect>) = (
+            added_dashes.into_iter().map(|card| card.bounds).collect(),
+            dashed_cards.into_iter().map(|card| card.bounds).collect(),
+        );
         let flow = self.drawn().settings.animation;
         let preview = self.connection_preview();
         let drawn_at = self.bounds.clone();
@@ -1569,25 +1661,43 @@ impl DiagramView {
         )
         .size_full();
         let zoom = view.zoom;
-        let running_borders = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                paint_running_borders(bounds, &dashed_cards, zoom, animating, &palette, window)
-            },
-        )
-        .absolute()
-        .size_full();
+        let borders = |cards: Vec<Rect>| {
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    paint_running_borders(bounds, &cards, zoom, animating, &palette, window)
+                },
+            )
+            .absolute()
+            .size_full()
+        };
+        let added_borders = borders(added_dashes);
+        let running_borders = borders(dashed_cards);
         let card_cursor = self.grab_cursor();
-        let cards: Vec<Div> = self
+        let (added_cards, cards): (Vec<_>, Vec<_>) = self
             .node_cards()
             .iter()
             .map(|card| {
                 let selected = self.selected() == Some(card.id.as_str());
                 let run = self.node_run(&card.id, cx);
-                render_card(card, view.zoom, selected, run.as_ref(), &palette, cx)
-                    .cursor(card_cursor)
+                let card = NodeCard {
+                    added: self.is_added(&card.id, cx),
+                    ..card.clone()
+                };
+                // A node the run added is only picked, as in a past run looked at.
+                let cursor = if card.added && card_cursor != CursorStyle::ClosedHand {
+                    CursorStyle::PointingHand
+                } else {
+                    card_cursor
+                };
+                let rendered =
+                    render_card(&card, view.zoom, selected, run.as_ref(), &palette, cx)
+                        .cursor(cursor);
+                (beneath(&card.id), rendered)
             })
-            .collect();
+            .partition(|(beneath, _)| *beneath);
+        let added_cards: Vec<Div> = added_cards.into_iter().map(|(_, card)| card).collect();
+        let cards: Vec<Div> = cards.into_iter().map(|(_, card)| card).collect();
         // Handles show only where they can be used: at the edge the pointer is at, or, while a
         // connection is dragged, on the node it comes from and on every node it could land on.
         let connecting_from = match &self.editing.gesture {
@@ -1614,7 +1724,7 @@ impl DiagramView {
         let grip_cards = self.node_cards();
         let grips: Vec<_> = grip_cards
             .iter()
-            .filter(|_| !self.viewing())
+            .filter(|card| !self.viewing() && !self.is_added(&card.id, cx))
             .filter(|card| {
                 resizing == Some(card.id.as_str())
                     || (resizing.is_none()
@@ -1626,6 +1736,8 @@ impl DiagramView {
         let all_cards = self.node_cards();
         let handles: Vec<_> = all_cards
             .iter()
+            // Nothing connects to or from a node the run added.
+            .filter(|card| !self.is_added(&card.id, cx))
             .flat_map(|card| {
                 // Which sides of this card show a handle, and which of them is highlighted.
                 let shown: Vec<(Position, bool)> = match connecting_from {
@@ -1669,6 +1781,8 @@ impl DiagramView {
                     .size_full()
                     .child(background),
             )
+            .children(added_cards)
+            .child(added_borders)
             .children(cards)
             .child(running_borders)
             .children(handles)
@@ -1678,6 +1792,7 @@ impl DiagramView {
             .children(self.render_run_status(&palette, cx))
             .children(self.render_minimap(&palette, cx))
             .child(self.render_side(&palette, window, cx))
+            .children(ask_coordinator)
     }
 }
 

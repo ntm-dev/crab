@@ -181,8 +181,39 @@ impl DiagramView {
             ))
             .child(row(t!("Duration"), duration, "diagram-overview-duration"))
             .child(row(t!("Tasks"), tasks, "diagram-overview-tasks"))
+            .children(self.render_added_row(cx))
             .child(div().max_w(px(560.)).pt_1().children(note))
             .into_any_element()
+    }
+
+    /// When the run's coordinator added tasks: how many, and "Keep in workflow", which copies
+    /// them all into the diagram.
+    fn render_added_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let count = self.added_count(cx);
+        if count == 0 {
+            return None;
+        }
+        let label = if count == 1 {
+            t!("{count} task added by the coordinator", count = count)
+        } else {
+            t!("{count} tasks added by the coordinator", count = count)
+        };
+        Some(
+            h_flex()
+                .debug_selector(|| "diagram-overview-added".into())
+                .gap_2()
+                .child(div().w(px(NAME_WIDTH)).flex_none())
+                .child(Label::new(label).size(LabelSize::Small))
+                .child(
+                    div().debug_selector(|| "diagram-keep-added".into()).child(
+                        Button::new("diagram-keep-added", t!("Keep in workflow"))
+                            .label_size(LabelSize::Small)
+                            .size(ButtonSize::Compact)
+                            .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                            .on_click(cx.listener(|view, _, _, cx| view.keep_added(None, cx))),
+                    ),
+                ),
+        )
     }
 }
 

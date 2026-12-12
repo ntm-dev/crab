@@ -41,6 +41,12 @@ pub const EDGE_DASH_GAP: f32 = 4.0;
 /// Dash and gap of a loop arrow, dotted to tell it from the dashes above.
 pub const EDGE_LOOP_DASH: f32 = 2.0;
 pub const EDGE_LOOP_GAP: f32 = 3.0;
+/// Dash and gap of the light arrow from the coordinator into a task it added, which only shows
+/// where the task came from: sparse dots, unlike any arrow the run follows.
+pub const EDGE_ORIGIN_DASH: f32 = 1.5;
+pub const EDGE_ORIGIN_GAP: f32 = 5.0;
+/// How much of the edge color that light arrow keeps.
+pub const EDGE_ORIGIN_OPACITY: f32 = 0.45;
 
 /// Distance between two background dots (`<Background gap={20} />`).
 pub const DOT_GAP: f32 = 20.0;
