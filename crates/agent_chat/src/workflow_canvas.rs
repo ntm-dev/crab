@@ -196,7 +196,7 @@ impl Render for CanvasModal {
             let Some(to) = self.positions.get(&task.id) else {
                 continue;
             };
-            for dependency in &task.depends_on {
+            for dependency in task.waits_for() {
                 if let Some(from) = self.positions.get(dependency) {
                     edges.push((
                         point(from.x + node_size.x, from.y + node_size.y / 2.),

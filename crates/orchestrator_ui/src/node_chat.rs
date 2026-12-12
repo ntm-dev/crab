@@ -153,14 +153,20 @@ impl DiagramView {
     pub(crate) fn render_node_chat_buttons(&self, id: &str, cx: &mut Context<Self>) -> Div {
         let disabled = !self.can_open_node_chats();
         let button = |kind: NodeChat, cx: &mut Context<Self>| {
-            let (name, label) = match kind {
-                NodeChat::Assign => ("diagram-inspector-assign", t!("Assign to agent")),
-                NodeChat::Explain => ("diagram-inspector-explain", t!("Explain")),
+            let (name, label, icon) = match kind {
+                NodeChat::Assign => (
+                    "diagram-inspector-assign",
+                    t!("Assign to agent"),
+                    IconName::AgentBot,
+                ),
+                NodeChat::Explain => ("diagram-inspector-explain", t!("Explain"), IconName::CircleHelp),
             };
             let id = id.to_string();
             div().debug_selector(move || name.into()).child(
                 Button::new(name, label)
                     .label_size(LabelSize::Small)
+                    .size(ButtonSize::Compact)
+                    .start_icon(Icon::new(icon).size(IconSize::Small))
                     .disabled(disabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.open_chat_about_node(&id, kind, window, cx)
@@ -280,6 +286,12 @@ mod tests {
         let opener = Rc::new(FakeOpener::default());
         let (view, _directory, cx) = open_in_workspace(diagram, opener.clone(), cx).await;
         select(&view, "build", cx);
+        // The buttons are beside the "Prompt" label, above its field.
+        let prompt = cx.debug_bounds("diagram-inspector-prompt").unwrap();
+        for button in ["diagram-inspector-assign", "diagram-inspector-explain"] {
+            let bounds = cx.debug_bounds(button).unwrap();
+            assert!(bounds.bottom() <= prompt.top(), "{button} {bounds:?} above {prompt:?}");
+        }
 
         click("diagram-inspector-assign", cx);
 
@@ -338,6 +350,7 @@ mod tests {
             Some(TaskResult {
                 commit: "abc123".into(),
                 summary: summary.into(),
+                ..Default::default()
             })
         };
         let mut run = Run::new(workflow).unwrap();

@@ -1,0 +1,1 @@
+<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><defs><mask id="node-done-mark"><rect width="16" height="16" fill="white"/><path d="M4.75 8.25L7 10.5L11.25 5.75" fill="none" stroke="black" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></mask></defs><circle cx="8" cy="8" r="8" fill="white" mask="url(#node-done-mark)"/></svg>

@@ -1673,6 +1673,21 @@ impl AgentSession {
         }
         self.push_notice(message, true, cx);
         self.run_ended(cx);
+        // The agent never ran (it is not installed, say): whoever waits on the turn, a workflow
+        // task among them, learns it ended with an error rather than waiting for ever.
+        self.metadata.outcome = Some(ChatOutcome::Errored);
+        cx.emit(SessionEvent::Finished { errored: true });
+    }
+
+    /// The text of the latest error shown in the chat, if any.
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.transcript.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Notice {
+                text,
+                is_error: true,
+            } => Some(text.to_string()),
+            _ => None,
+        })
     }
 
     fn native_fork_pending(&self) -> bool {
@@ -1867,12 +1882,13 @@ impl AgentSession {
                         self.run_failed = true;
                         self.metadata.outcome = Some(ChatOutcome::Errored);
                         self.metadata.unseen = true;
-                        cx.emit(SessionEvent::Finished { errored: true });
+                        // The error first, so those told of the end can read it.
                         self.push_notice(
                             error.unwrap_or_else(|| n!("The agent stopped with an error.").into()),
                             true,
                             cx,
-                        )
+                        );
+                        cx.emit(SessionEvent::Finished { errored: true });
                     }
                 }
                 self.touch(cx);
@@ -2541,6 +2557,12 @@ pub(crate) fn reasoning_for_model(
         Some(level),
         &model.reasoning_levels,
     ))
+}
+
+/// The store of every chat, once agent chat has made it.
+pub(crate) fn global_store(cx: &App) -> Option<Entity<AgentStore>> {
+    cx.try_global::<GlobalAgentStore>()
+        .map(|store| store.0.clone())
 }
 
 pub(crate) fn working_agent_count(cx: &App) -> usize {
@@ -5731,6 +5753,32 @@ done
         });
         session.read_with(cx, |session, _| assert_eq!(session.editing_queued(), None));
         assert_eq!(saved_queue(&session, cx), ["being edited"]);
+    }
+
+    #[gpui::test]
+    async fn an_agent_that_never_starts_ends_the_turn_with_its_error(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Codex, directory.path().to_path_buf(), cx)
+        });
+        let ended = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let ended = ended.clone();
+            cx.subscribe(&session, move |_, event: &SessionEvent, _| {
+                if let SessionEvent::Finished { errored } = event {
+                    ended.borrow_mut().push(*errored);
+                }
+            })
+        });
+        session.update(cx, |session, cx| {
+            session.transcript.push_user("go".into(), Vec::new(), Vec::new());
+            session.fail_run("Codex isn't installed.".into(), cx);
+        });
+        assert_eq!(*ended.borrow(), [true], "a workflow waiting on it must not wait for ever");
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.last_error().as_deref(), Some("Codex isn't installed."));
+        });
     }
 
     #[gpui::test]

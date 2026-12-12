@@ -11,6 +11,7 @@ use crate::{
         distance_to_segment, edge_positions, node_rect, node_size, sided_edge_curve, to_screen,
     },
     layout,
+    style::{EDGE_DASH, EDGE_DASH_GAP, EDGE_LOOP_DASH, EDGE_LOOP_GAP},
 };
 use orchestrator::{Diagram, Edge, Viewport};
 use std::rc::Rc;
@@ -196,6 +197,11 @@ pub(crate) struct EdgeShape {
     pub selected: bool,
     /// Whether the task the edge leads to is running: dots travel along it.
     pub active: bool,
+    /// Dash and gap, in world units, of an arrow that is not the default kind; `None`: solid.
+    pub dash: Option<(f32, f32)>,
+    /// Whether the task the edge leaves failed, so the run won't go along it: drawn dashed in
+    /// the error color.
+    pub failed: bool,
 }
 
 /// The point `fraction` (0 to 1) of the way along the polyline `points`, measured by length.
@@ -227,35 +233,55 @@ pub(crate) fn edge_shapes(
     view: &Viewport,
     selection: Option<&Selection>,
     is_active: &dyn Fn(&Edge) -> bool,
+    has_failed: &dyn Fn(&str) -> bool,
 ) -> Vec<EdgeShape> {
     paths
         .iter()
         .filter_map(|(edge, path)| {
             let (end, tangent) = path.arrival()?;
+            // An arrow "after it ends, even if it failed" still leads on from a failed task.
+            let failed = !matches!(edge.kind, orchestrator::EdgeKind::AfterFinish)
+                && has_failed(&edge.from);
             Some(EdgeShape {
                 path: path.map(|world| to_screen(view, world)),
                 arrow: arrow_head(end, tangent).map(|world| to_screen(view, world)),
                 selected: selection == Some(&Selection::Edge(edge.clone())),
                 active: is_active(edge),
+                dash: match edge.kind {
+                    _ if failed => Some((EDGE_DASH, EDGE_DASH_GAP)),
+                    orchestrator::EdgeKind::AfterSuccess => None,
+                    orchestrator::EdgeKind::AfterFinish => Some((EDGE_DASH, EDGE_DASH_GAP)),
+                    orchestrator::EdgeKind::Loop { .. } => Some((EDGE_LOOP_DASH, EDGE_LOOP_GAP)),
+                },
+                failed,
             })
         })
         .collect()
 }
 
 /// Archify's placement of every node, for "Auto layout": columns from left to right, loops
-/// included.
+/// included, nodes lined up as the diagram's settings say. Every edge goes back to the default
+/// sides, out of the right into the left: sides picked for where the nodes were would send the
+/// arrows around the cards in the new columns.
 pub(crate) fn auto_place(diagram: &mut Diagram) {
+    // A loop goes back from right to left: it leaves and arrives by the bottom, under the cards
+    // it runs again, and is left out of the ranking so it does not turn the columns around.
+    for edge in &mut diagram.edges {
+        let back = edge.kind.is_loop().then_some(orchestrator::Side::Bottom);
+        edge.from_side = back;
+        edge.to_side = back;
+    }
     let nodes: Vec<(String, crate::geometry::Size)> = diagram
         .nodes
         .iter()
         .map(|node| (node.id.clone(), node_size(node)))
         .collect();
     let edges: Vec<(String, String)> = diagram
-        .edges
-        .iter()
+        .forward_edges()
         .map(|edge| (edge.from.clone(), edge.to.clone()))
         .collect();
-    for (node, (_, at)) in diagram.nodes.iter_mut().zip(layout::place(&nodes, &edges)) {
+    let placed = layout::place_aligned(&nodes, &edges, diagram.settings.layout_align);
+    for (node, (_, at)) in diagram.nodes.iter_mut().zip(placed) {
         node.x = at.x;
         node.y = at.y;
     }
@@ -280,6 +306,7 @@ mod tests {
             icon: None,
             width: None,
             height: None,
+            settings: Default::default(),
         }
     }
 
@@ -289,6 +316,7 @@ mod tests {
             to: to.into(),
             from_side: None,
             to_side: None,
+            kind: orchestrator::EdgeKind::AfterSuccess,
         }
     }
 
@@ -308,6 +336,7 @@ mod tests {
             edges,
             viewport: Viewport::default(),
             settings: Default::default(),
+            created: None,
         }
     }
 
@@ -352,7 +381,7 @@ mod tests {
         assert_eq!(points.first(), Some(&Point { x: 240., y: 44. }));
         assert_eq!(points.last(), Some(&Point { x: 800., y: 44. }));
         // The arrow still arrives from the left, at the input handle.
-        let shapes = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false);
+        let shapes = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false);
         assert_eq!(shapes[0].arrow[0], Point { x: 800., y: 44. });
         assert!(shapes[0].arrow[1].x < 800.);
     }
@@ -482,7 +511,7 @@ mod tests {
         assert_eq!((*start, *end), (Point { x: 220., y: 88. }, Point { x: 220., y: 300. }));
         assert_eq!((control_a.x, control_b.x), (220., 220.));
         assert!(control_a.y > start.y && control_b.y < end.y);
-        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false);
+        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false);
         assert_eq!(shapes[0].arrow[0], Point { x: 220., y: 300. });
         assert!(shapes[0].arrow[1].y < 300. && shapes[0].arrow[2].y < 300.);
         // A click on the middle of the line selects it.
@@ -497,7 +526,7 @@ mod tests {
                 vec![node("a", 0., 0.), node("b", 600., 300.)],
                 vec![sided_edge("a", Side::Right, "b", to_side)],
             );
-            let shape = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false);
+            let shape = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false);
             shape[0].arrow
         };
         let [tip, base_a, base_b] = arrow_for(Side::Left);
@@ -508,6 +537,32 @@ mod tests {
         assert!(base_a.y < tip.y && base_b.y < tip.y, "from above");
         let [tip, base_a, base_b] = arrow_for(Side::Bottom);
         assert!(base_a.y > tip.y && base_b.y > tip.y, "from below");
+    }
+
+    #[test]
+    fn the_arrows_a_failed_task_blocks_are_dashed_and_failed() {
+        let mut d = diagram(
+            vec![node("a", 0., 0.), node("b", 400., 0.), node("c", 400., 300.)],
+            vec![edge("a", "b"), edge("a", "c"), edge("b", "c")],
+        );
+        d.edges[1].kind = orchestrator::EdgeKind::AfterFinish;
+        let shapes = edge_shapes(
+            &edge_paths(&d),
+            &Viewport::default(),
+            None,
+            &|_| false,
+            &|id| id == "a",
+        );
+        let marks: Vec<_> = shapes.iter().map(|s| (s.failed, s.dash)).collect();
+        assert_eq!(
+            marks,
+            [
+                (true, Some((EDGE_DASH, EDGE_DASH_GAP))),
+                // "Even if it failed": the next task still runs.
+                (false, Some((EDGE_DASH, EDGE_DASH_GAP))),
+                (false, None),
+            ]
+        );
     }
 
     #[test]
@@ -530,7 +585,7 @@ mod tests {
                 .all(|piece| !segment_enters(piece[0], piece[1], &middle)),
             "{points:?}"
         );
-        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false);
+        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false);
         assert_eq!(shapes[0].arrow[0], Point { x: 120., y: 600. });
         assert!(shapes[0].arrow[1].y < 600., "arrives from above");
     }
@@ -565,6 +620,22 @@ mod tests {
     }
 
     #[test]
+    fn auto_place_keeps_a_loop_arrow_out_of_the_columns_and_under_the_cards() {
+        let mut back = edge("c", "a");
+        back.kind = orchestrator::EdgeKind::new_loop();
+        let mut d = diagram(
+            vec![node("c", 9., 9.), node("b", 9., 9.), node("a", 9., 9.)],
+            vec![edge("a", "b"), edge("b", "c"), back],
+        );
+        auto_place(&mut d);
+        let x = |id: &str| d.nodes.iter().find(|node| node.id == id).unwrap().x;
+        assert!(x("a") < x("b") && x("b") < x("c"), "the loop does not rank");
+        assert_eq!(d.edges[2].from_side, Some(orchestrator::Side::Bottom));
+        assert_eq!(d.edges[2].to_side, Some(orchestrator::Side::Bottom));
+        assert_eq!(d.edges[0].from_side, None);
+    }
+
+    #[test]
     fn auto_place_lays_out_a_loop_left_to_right_without_overlap() {
         // Loaded from a file edited by hand: `connect` would refuse the closing edge.
         let mut d = diagram(
@@ -584,6 +655,52 @@ mod tests {
                     "{a:?} {b:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn auto_place_puts_every_edge_back_on_the_default_sides() {
+        let mut d = diagram(
+            vec![node("a", 0., 0.), node("b", 0., 300.), node("c", 0., 600.)],
+            vec![
+                sided_edge("a", Side::Bottom, "b", Side::Top),
+                sided_edge("c", Side::Top, "b", Side::Bottom),
+            ],
+        );
+        auto_place(&mut d);
+        assert_eq!(d.edges, vec![edge("a", "b"), edge("c", "b")]);
+    }
+
+    #[test]
+    fn auto_place_lines_nodes_and_groups_up_by_the_chosen_edge() {
+        use orchestrator::LayoutAlign;
+
+        for (align, anchor) in [
+            (LayoutAlign::Top, 0.),
+            (LayoutAlign::Center, 0.5),
+            (LayoutAlign::Bottom, 1.),
+        ] {
+            let mut tall = node("b", 0., 0.);
+            tall.height = Some(240.);
+            // `c` is a group of its own, placed beside the group of `a` and `b`.
+            let mut d = diagram(
+                vec![node("a", 0., 0.), tall, node("c", 0., 0.)],
+                vec![edge("a", "b")],
+            );
+            d.settings.layout_align = align;
+            auto_place(&mut d);
+            let lines: Vec<f32> = d
+                .nodes
+                .iter()
+                .map(|node| {
+                    let rect = node_rect(node);
+                    rect.origin.y + rect.size.height * anchor
+                })
+                .collect();
+            assert!(
+                lines.iter().all(|line| (line - lines[0]).abs() < 0.01),
+                "{align:?}: {lines:?}"
+            );
         }
     }
 }

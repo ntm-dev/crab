@@ -10,6 +10,7 @@ mod model_picker;
 mod note_blocks;
 mod notifications;
 mod saved_chats;
+mod scratch_repo;
 mod session;
 mod session_worktree;
 mod slash_commands;
@@ -29,8 +30,10 @@ pub use commit_message::{
     commit_message_agent_label, commit_message_menu, generate_commit_message,
 };
 pub use workflow_api::{
-    RunHandle, open_chat_with_prompt, open_task_chat, run_diagram, run_for_diagram,
-    run_loaded_workflow, workflow_agent_ids,
+    ChangedFile, DiagramRuns, PastRun, RunHandle, WorkflowAgent, WorkflowChoice, WorkflowModel,
+    WorkflowOption, load_workflow_models, observe_workflow_agents, open_chat_with_prompt,
+    open_task_chat, open_task_file_diff, run_diagram, run_for_diagram, run_loaded_workflow,
+    runs_of_diagram, runs_of_diagrams, task_changed_files, workflow_agent_ids, workflow_agents,
 };
 
 use command_palette_hooks::CommandPaletteFilter;

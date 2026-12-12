@@ -34,6 +34,13 @@ pub const HANDLE_BORDER_WIDTH: f32 = 1.0;
 
 /// Stroke of an edge (`--xy-edge-stroke-width-default`).
 pub const EDGE_STROKE_WIDTH: f32 = 1.0;
+/// Dash and gap of an arrow that is not the default kind (one that runs after a failure too), in
+/// world units.
+pub const EDGE_DASH: f32 = 6.0;
+pub const EDGE_DASH_GAP: f32 = 4.0;
+/// Dash and gap of a loop arrow, dotted to tell it from the dashes above.
+pub const EDGE_LOOP_DASH: f32 = 2.0;
+pub const EDGE_LOOP_GAP: f32 = 3.0;
 
 /// Distance between two background dots (`<Background gap={20} />`).
 pub const DOT_GAP: f32 = 20.0;
@@ -85,8 +92,17 @@ pub const NODE_ICON_SIZE: f32 = 20.0;
 pub const NODE_ICON_TILE_BORDER_WIDTH: f32 = 1.0;
 /// The tile's background is the node's color with its alpha times this.
 pub const NODE_ICON_TILE_BACKGROUND_FACTOR: f32 = 0.5;
-/// Text size of the line under a node's title, in world units.
+/// Text size of the prompt under a node's title, in world units.
 pub const NODE_SUBTITLE_FONT_SIZE: f32 = 10.0;
+/// Line heights of a node's title and of its prompt, in world units: fixed, so that how many
+/// prompt lines fit in a card can be worked out before layout.
+pub const NODE_TITLE_LINE_HEIGHT: f32 = 22.0;
+pub const NODE_SUBTITLE_LINE_HEIGHT: f32 = 14.0;
+/// Space between a node's title and its prompt, in world units.
+pub const NODE_TEXT_GAP: f32 = 2.0;
+/// A guess at the average width of a title character, as a fraction of [`NODE_FONT_SIZE`]. On
+/// the wide side for a bold font, so a title near the limit counts as two lines.
+pub const NODE_TITLE_CHARACTER_WIDTH: f32 = 0.6;
 /// Side of a color or icon choice in the settings and the inspector, in screen pixels.
 pub const SWATCH_SIZE: f32 = 22.0;
 
@@ -98,6 +114,8 @@ pub struct Palette {
     pub edge: Hsla,
     /// The selected edge and the line of a connection being dragged.
     pub edge_selected: Hsla,
+    /// An edge leaving a task that failed: the run won't go along it.
+    pub edge_failed: Hsla,
     /// The dots flowing into a running task and the glow around its card: the color of the
     /// "Running" status.
     pub flow_dot: Hsla,
@@ -122,6 +140,7 @@ impl Palette {
             dot: colors.border,
             edge: colors.text_muted,
             edge_selected: colors.border_focused,
+            edge_failed: cx.theme().status().error,
             flow_dot: cx.theme().status().info,
             field_background: colors.editor_background,
             field_border: colors.border,

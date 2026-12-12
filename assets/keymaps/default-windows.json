@@ -778,6 +778,14 @@
     },
   },
   {
+    // The prompt of a node in an agent workflow takes several lines.
+    "context": "DiagramView > Editor && mode == auto_height",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "editor::Newline",
+    },
+  },
+  {
     "context": "GitPanel",
     "use_key_equivalents": true,
     "bindings": {

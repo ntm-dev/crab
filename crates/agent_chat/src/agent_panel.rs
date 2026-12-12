@@ -340,20 +340,22 @@ pub(crate) fn create_session_in_worktree(
     kind: AgentKind,
     cx: &mut App,
 ) -> Task<Result<Entity<AgentSession>>> {
-    create_session_in_worktree_from(project, store, kind, Vec::new(), cx)
+    let creating = create_session_in_worktree_from(project, store, kind, Vec::new(), cx);
+    cx.spawn(async move |_| creating.await.map(|(session, _)| session))
 }
 
 /// Like `create_session_in_worktree`, but the new worktree starts from the first of `commits`
-/// (the repository's HEAD when there are none), with the others merged in. A merge that
-/// conflicts fails the whole call and removes nothing: the half-made worktree stays for the
-/// user to look at.
+/// (the repository's HEAD when there are none), with the others merged in. A conflict is
+/// committed with its markers (see [`crate::turn_history::merge_keeping_conflicts`]); the files
+/// it left come back with the chat. A merge that fails otherwise fails the whole call and
+/// removes nothing: the half-made worktree stays for the user to look at.
 pub(crate) fn create_session_in_worktree_from(
     project: Entity<Project>,
     store: Entity<AgentStore>,
     kind: AgentKind,
     commits: Vec<String>,
     cx: &mut App,
-) -> Task<Result<Entity<AgentSession>>> {
+) -> Task<Result<(Entity<AgentSession>, Vec<String>)>> {
     if project.read(cx).is_via_remote_server() {
         return Task::ready(Err(anyhow!(
             t!("Agent chats only work in local projects for now.").to_string()
@@ -376,30 +378,27 @@ pub(crate) fn create_session_in_worktree_from(
             Some(first) => create_session_worktree_at(repository, first, cx).await?,
             None => create_session_worktree(repository, cx).await?,
         };
-        for commit in commits {
-            let merged = crate::turn_history::run_git(
-                &worktree.path,
-                None,
-                &["merge", "--no-edit", "-m", "Merge a finished task", &commit],
-            )
-            .await;
-            if let Err(error) = merged {
-                crate::turn_history::run_git(&worktree.path, None, &["merge", "--abort"])
-                    .await
-                    .ok();
-                return Err(error.context("the results of the tasks this one waits for conflict"));
-            }
-        }
-        Ok(store.update(cx, |store, cx| {
+        let commits: Vec<String> = commits.collect();
+        let merging = !commits.is_empty();
+        let conflicted =
+            crate::turn_history::merge_keeping_conflicts(&worktree.path, commits).await?;
+        // After merges the chat counts from the merge, so what it leaves descends from both.
+        let base_commit = if merging {
+            Some(crate::turn_history::merged_head(&worktree.path).await?)
+        } else {
+            worktree.base_commit
+        };
+        let session = store.update(cx, |store, cx| {
             store.create_session_in(
                 kind,
                 worktree.path,
                 Some(project_root),
                 Some(worktree.branch),
-                worktree.base_commit,
+                base_commit,
                 cx,
             )
-        }))
+        });
+        Ok((session, conflicted))
     })
 }
 
@@ -498,7 +497,9 @@ pub(crate) fn delete_chat(
         .read(cx)
         .sessions_metadata()
         .any(|other| other.cwd == worktree_path);
-    if worktree_path == project_root || shared {
+    // A workflow's scratchpad worktree goes with its scratchpad (see `scratch_repo`).
+    if worktree_path == project_root || shared || crate::scratch_repo::is_scratch_path(&worktree_path)
+    {
         return Task::ready(Ok(None));
     }
     let repository = project

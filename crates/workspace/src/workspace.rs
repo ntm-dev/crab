@@ -6333,7 +6333,7 @@ impl Workspace {
         self.update_window_edited(window, cx);
     }
 
-    fn render_notifications(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Div> {
+    fn render_notifications(&self, _window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         if self.notifications.is_empty()
             || self.notifications.center_visible
             || self.notifications.do_not_disturb
@@ -6360,7 +6360,18 @@ impl Workspace {
                             .collect::<Vec<_>>()
                             .into_iter()
                             .rev()
-                            .map(|(_, notification)| notification.clone().into_any_element()),
+                            .enumerate()
+                            .map(|(index, (id, notification))| {
+                                // A toast under the pointer is being read: it does not hide.
+                                let id = id.clone();
+                                div()
+                                    .id(("workspace-toast", index))
+                                    .on_hover(cx.listener(move |workspace, hovered: &bool, _, _| {
+                                        workspace.notifications.set_toast_hovered(&id, *hovered);
+                                    }))
+                                    .child(notification.clone())
+                                    .into_any_element()
+                            }),
                     ),
             )
         }

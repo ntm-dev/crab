@@ -27,12 +27,40 @@ pub fn diagrams_directory(data: &Path) -> PathBuf {
     data.join("orchestrator").join("diagrams")
 }
 
+/// Where the runs of a project that is not a git repository keep their own repository and
+/// worktrees (a scratchpad), under the app's data directory: one folder per diagram or per
+/// workflow file, named by [`scratch_key`].
+pub fn scratch_root(data: &Path) -> PathBuf {
+    data.join("orchestrator").join("scratch")
+}
+
+/// The scratchpad folder name of the runs started from `source` ([`crate::Run::source`]), or,
+/// for a run with none, of the run saved at `run_path`.
+pub fn scratch_key(source: Option<&str>, run_path: &Path) -> String {
+    match source.and_then(|source| source.strip_prefix("diagram:")) {
+        Some(id) => diagram_scratch_key(id),
+        None => format!(
+            "run-{}",
+            run_path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
+    }
+}
+
+fn diagram_scratch_key(id: &str) -> String {
+    format!("diagram-{id}")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiagramSummary {
     pub id: String,
     pub title: String,
     pub node_count: usize,
     pub modified: SystemTime,
+    /// When the diagram was made, if it says (see [`Diagram::created`]).
+    pub created: Option<SystemTime>,
 }
 
 /// A file in the directory that could not be read as a diagram.
@@ -95,6 +123,9 @@ impl DiagramStore {
                     title: diagram.title,
                     node_count: diagram.nodes.len(),
                     modified,
+                    created: diagram.created.map(|seconds| {
+                        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+                    }),
                 })
             });
             match loaded {
@@ -153,14 +184,45 @@ impl DiagramStore {
         Ok(diagram)
     }
 
+    /// Saves a copy of diagram `id` as a new diagram titled `title` (see [`Diagram::duplicate`]).
+    pub fn duplicate(&self, id: &str, title: &str) -> Result<Diagram> {
+        let copy = self.load(id)?.duplicate(title);
+        self.save_new(copy)
+    }
+
     /// Deleting a diagram that is already gone is fine.
+    /// Deletes the diagram's file, and its scratchpad (see [`scratch_root`]) if its runs made one.
     pub fn delete(&self, id: &str) -> Result<()> {
         let _writing = write_lock();
         match std::fs::remove_file(self.path(id)?) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).with_context(|| format!("cannot delete diagram {id}")),
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot delete diagram {id}"));
+            }
         }
+        if let Some(scratch) = self.scratch(id) {
+            match std::fs::remove_dir_all(&scratch) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("cannot delete the scratchpad {}", scratch.display())
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The scratchpad of diagram `id`: [`scratch_root`] beside the diagrams folder.
+    fn scratch(&self, id: &str) -> Option<PathBuf> {
+        let orchestrator = self.directory.parent()?;
+        Some(
+            orchestrator
+                .join("scratch")
+                .join(diagram_scratch_key(id)),
+        )
     }
 
     /// Reads diagram `id`, applies `change` and writes the result back, with no other write
@@ -214,6 +276,37 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = DiagramStore::new(directory.path().join("diagrams"));
         (directory, store)
+    }
+
+    #[test]
+    fn deleting_a_diagram_deletes_its_scratchpad_and_no_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DiagramStore::new(diagrams_directory(directory.path()));
+        let diagram = Diagram::new("Scratch");
+        store.save(&diagram).unwrap();
+        let other = Diagram::new("Other");
+        store.save(&other).unwrap();
+        let scratch = |id: &str| {
+            scratch_root(directory.path()).join(scratch_key(
+                Some(&crate::diagram::run_source(id)),
+                Path::new("/runs/x.json"),
+            ))
+        };
+        for id in [&diagram.id, &other.id] {
+            std::fs::create_dir_all(scratch(id).join("repo.git")).unwrap();
+        }
+
+        store.delete(&diagram.id).unwrap();
+        assert!(!scratch(&diagram.id).exists());
+        assert!(scratch(&other.id).exists(), "another diagram's scratchpad stays");
+        // A diagram whose runs never needed a scratchpad deletes fine too.
+        store.delete(&other.id).unwrap();
+        store.delete(&other.id).unwrap();
+        assert_eq!(
+            scratch_key(None, Path::new("/runs/1234.json")),
+            "run-1234",
+            "a workflow file's run has its own"
+        );
     }
 
     #[test]
@@ -395,6 +488,44 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(files, vec![format!("{}.json", diagram.id)]);
+    }
+
+    #[test]
+    fn duplicating_saves_a_copy_under_a_new_id_and_title_and_keeps_the_original() {
+        let (_directory, store) = store();
+        let mut diagram = Diagram::new("Release");
+        diagram.add_node("Plan", 0., 0.);
+        diagram.created = Some(1);
+        store.save(&diagram).unwrap();
+
+        let copy = store.duplicate(&diagram.id, "Release copy").unwrap();
+        assert_ne!(copy.id, diagram.id);
+        assert_eq!(copy.title, "Release copy");
+        assert_eq!(copy.nodes, diagram.nodes);
+        assert!(copy.created > diagram.created, "the copy is made now");
+        assert_eq!(store.load(&copy.id).unwrap(), copy);
+        assert_eq!(store.load(&diagram.id).unwrap(), diagram);
+        assert!(store.duplicate("missing", "x").is_err());
+    }
+
+    #[test]
+    fn the_list_says_when_each_diagram_was_made() {
+        let (_directory, store) = store();
+        let mut old = Diagram::new("Old");
+        old.created = None;
+        store.save(&old).unwrap();
+        let made = Diagram::new("Made");
+        store.save(&made).unwrap();
+        let created: Vec<_> = store
+            .list()
+            .into_iter()
+            .map(|entry| {
+                let summary = entry.unwrap();
+                (summary.title, summary.created.is_some())
+            })
+            .collect();
+        assert!(created.contains(&("Old".to_string(), false)), "{created:?}");
+        assert!(created.contains(&("Made".to_string(), true)), "{created:?}");
     }
 
     #[test]

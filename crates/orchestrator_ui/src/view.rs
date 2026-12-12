@@ -15,22 +15,31 @@ use crate::{
     events::{self, ChangeKind, DiagramEvents},
     geometry::{self, HANDLE_RADIUS, Position, Rect, Size, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
-    run::{NODE_STATUS_BORDER_WIDTH, NodeRun, Running, card_border, render_run_badges},
+    run::{
+        NODE_BADGE_FONT_SIZE, NODE_BADGE_INSET, NODE_BADGE_LINE_HEIGHT, NODE_MARK_INSET,
+        NODE_MARK_SIZE, NODE_STATUS_BORDER_WIDTH, NodeRun, Running, card_border,
+        render_corner_mark, render_run_badges,
+    },
     style::{
         CONTROL_BUTTON_SIZE, CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, DOT_DIAMETER, DOT_GAP,
         EDGE_SELECTED_STROKE_WIDTH, EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH, HANDLE_DIAMETER,
         MIN_DOT_SPACING, NODE_CORNER_RADIUS, NODE_FONT_SIZE, NODE_ICON_SIZE, NODE_ICON_TILE,
         NODE_ICON_TILE_BORDER_WIDTH, NODE_PADDING, NODE_RUNNING_DASH, NODE_RUNNING_DASH_SPEED,
-        NODE_RUNNING_GAP, NODE_SUBTITLE_FONT_SIZE, Palette,
+        NODE_RUNNING_GAP, NODE_SELECTED_BORDER_WIDTH, NODE_SUBTITLE_FONT_SIZE,
+        NODE_SUBTITLE_LINE_HEIGHT, NODE_TEXT_GAP, NODE_TITLE_CHARACTER_WIDTH,
+        NODE_TITLE_LINE_HEIGHT, Palette,
     },
 };
 use gpui::{
-    App, BorderStyle, Bounds, Context, DispatchPhase, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
+    App, BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
     MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Render, Subscription, Task,
     WeakEntity, Window, canvas, fill, outline, point, size,
 };
 use i18n::t;
-use orchestrator::{Diagram, DiagramSettings, DiagramStore, Edge, Node, Viewport};
+use orchestrator::{
+    Diagram, DiagramSettings, DiagramStore, Edge, MAX_NODE_HEIGHT, MAX_NODE_WIDTH,
+    MIN_NODE_HEIGHT, MIN_NODE_WIDTH, Node, Viewport,
+};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 use ui::{Tooltip, prelude::*, rems_from_px};
 use util::ResultExt as _;
@@ -78,7 +87,7 @@ pub fn node_status_color(status: NodeStatus, cx: &App) -> Hsla {
 pub(crate) struct NodeCard {
     pub id: String,
     pub title: SharedString,
-    /// The first line of the prompt; empty when there is none.
+    /// The prompt, with its line breaks (see [`prompt_text`]); empty when there is none.
     pub subtitle: SharedString,
     pub icon: Option<IconName>,
     /// The node's own color, else the diagram's default; `None` is the theme's.
@@ -88,16 +97,22 @@ pub(crate) struct NodeCard {
     pub bounds: Rect,
 }
 
-/// The first non-empty line of a prompt, trimmed.
-pub(crate) fn prompt_line(prompt: &str) -> SharedString {
-    SharedString::from(
-        prompt
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or_default()
-            .to_string(),
-    )
+/// A prompt as a card shows it: its lines as written, without the spaces they end in (or the
+/// first one starts with), the blank lines before and after them, or more than one blank line in
+/// a row.
+pub(crate) fn prompt_text(prompt: &str) -> SharedString {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in prompt.lines().map(str::trim_end) {
+        let blank = line.trim_start().is_empty();
+        if blank && lines.last().is_none_or(|last| last.is_empty()) {
+            continue;
+        }
+        lines.push(if blank { "" } else { line });
+    }
+    while lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    SharedString::from(lines.join("\n").trim_start().to_string())
 }
 
 /// The cards of every node, in drawing order (the last one on top).
@@ -110,7 +125,7 @@ pub(crate) fn node_cards(diagram: &Diagram, view: &Viewport) -> Vec<NodeCard> {
             NodeCard {
                 id: node.id.clone(),
                 title: display_title(&node.title),
-                subtitle: prompt_line(&node.prompt),
+                subtitle: prompt_text(&node.prompt),
                 icon: node.icon.as_deref().and_then(node_icon),
                 color: node_color(node, &diagram.settings),
                 background: node_background(node, &diagram.settings),
@@ -430,6 +445,11 @@ impl DiagramView {
         self.diagram.edges = edges.clone();
         self.written.nodes = nodes;
         self.written.edges = edges;
+        if self.viewing() {
+            // The selection is of the past run's diagram, which does not change.
+            cx.notify();
+            return;
+        }
         match self.editing.selection.clone() {
             Some(Selection::Node(id)) => {
                 let now = self.diagram.nodes.iter().find(|node| node.id == id);
@@ -440,7 +460,7 @@ impl DiagramView {
                     self.editing.inspector = None;
                 }
             }
-            Some(Selection::Edge(edge)) if !self.diagram.edges.contains(&edge) => {
+            Some(Selection::Edge(edge)) if !crate::edit::has_edge(&self.diagram, &edge) => {
                 self.select(None, cx);
             }
             Some(Selection::Edge(_)) | None => {}
@@ -463,7 +483,7 @@ impl DiagramView {
 
     /// The ids of the nodes whose task is running in the run shown.
     pub(crate) fn running_ids(&self, cx: &App) -> Vec<String> {
-        self.diagram
+        self.drawn()
             .nodes
             .iter()
             .filter(|node| {
@@ -487,7 +507,7 @@ impl DiagramView {
 
     /// The cards that glow: the running ones, unless the diagram's animation is off.
     pub(crate) fn glowing_cards(&self, cx: &App) -> Vec<Rect> {
-        if !self.diagram.settings.animation {
+        if !self.drawn().settings.animation {
             return Vec::new();
         }
         self.running_cards(cx)
@@ -504,7 +524,7 @@ impl DiagramView {
     pub fn fit_to_window(&mut self, cx: &mut Context<Self>) {
         let area = self.bounds.get().size;
         let viewport = fit(
-            &self.diagram.nodes,
+            &self.drawn().nodes,
             Size {
                 width: f32::from(area.width),
                 height: f32::from(area.height),
@@ -520,6 +540,18 @@ impl DiagramView {
         self.fit_to_window(cx);
     }
 
+    /// Chooses how auto layout lines nodes up and lays them out at once, in one edit.
+    pub(crate) fn line_up(&mut self, align: orchestrator::LayoutAlign, cx: &mut Context<Self>) {
+        self.edit(
+            |diagram| {
+                diagram.settings.layout_align = align;
+                auto_place(diagram);
+            },
+            cx,
+        );
+        self.fit_to_window(cx);
+    }
+
     /// Every viewport change goes through here: it is normalised (a zoom of 0 or NaN would make
     /// [`geometry::to_world`] divide by it), drawn, and saved once it stays still.
     pub(crate) fn set_viewport(&mut self, viewport: Viewport, cx: &mut Context<Self>) {
@@ -528,6 +560,10 @@ impl DiagramView {
             return;
         }
         self.diagram.viewport = viewport;
+        // A past run looked at is drawn through the same viewport.
+        if let Some(viewing) = self.running.viewing.as_mut() {
+            viewing.diagram.viewport = viewport;
+        }
         self.schedule_save(cx);
         cx.notify();
     }
@@ -716,8 +752,15 @@ fn paint_edges(
     window: &mut Window,
 ) {
     let at = |point: geometry::Point| bounds.origin + pixels(point);
-    let stroke = |path: &EdgePath, width: f32, color: Hsla, window: &mut Window| {
+    let stroke = |path: &EdgePath,
+                  width: f32,
+                  color: Hsla,
+                  dash: Option<(f32, f32)>,
+                  window: &mut Window| {
         let mut line = PathBuilder::stroke(px(width * zoom));
+        if let Some((dash, gap)) = dash {
+            line = line.dash_array(&[px(dash * zoom), px(gap * zoom)]);
+        }
         match path {
             EdgePath::Bezier([start, control_a, control_b, end]) => {
                 line.move_to(at(*start));
@@ -740,10 +783,12 @@ fn paint_edges(
     for edge in edges {
         let (color, width) = if edge.selected || edge.active {
             (palette.edge_selected, EDGE_SELECTED_STROKE_WIDTH)
+        } else if edge.failed {
+            (palette.edge_failed, EDGE_STROKE_WIDTH)
         } else {
             (palette.edge, EDGE_STROKE_WIDTH)
         };
-        stroke(&edge.path, width, color, window);
+        stroke(&edge.path, width, color, edge.dash, window);
         let mut arrow = PathBuilder::fill();
         arrow.add_polygon(&edge.arrow.map(at), true);
         if let Ok(path) = arrow.build() {
@@ -792,6 +837,7 @@ fn paint_edges(
             &EdgePath::Bezier(curve),
             EDGE_SELECTED_STROKE_WIDTH,
             palette.edge_selected,
+            None,
             window,
         );
     }
@@ -907,6 +953,239 @@ fn render_handle(
         )
 }
 
+/// Whether `card` was resized taller than a new node. A card of the default height or less
+/// centers its icon and text; a taller one keeps them at the top, the icon level with the title,
+/// and its prompt spans the card's whole width below them.
+fn is_tall(card: &NodeCard, zoom: f32) -> bool {
+    card.bounds.size.height / zoom > geometry::NODE_SIZE.height + 0.5
+}
+
+/// How many lines the title of `card` takes: two when a rough guess at its width is more than
+/// the room beside the icon tile. The guess errs toward two, so the prompt stays inside the card.
+fn title_line_count(card: &NodeCard, zoom: f32) -> f32 {
+    let tile = if card.icon.is_some() {
+        NODE_ICON_TILE + NODE_PADDING
+    } else {
+        0.
+    };
+    let text_width = card.bounds.size.width / zoom - 2. * NODE_PADDING - tile;
+    let title_width =
+        card.title.chars().count() as f32 * NODE_FONT_SIZE * NODE_TITLE_CHARACTER_WIDTH;
+    if title_width > text_width { 2. } else { 1. }
+}
+
+/// The size, in world units, at which a card shows all of its title (up to the two lines a title
+/// gets) and its whole prompt. It grows down before it grows across: it keeps `width` (the
+/// card's width now), or narrows to its longest line, and is as tall as the text wrapped at that
+/// width. Only text too tall for the tallest card widens it, as little as it takes. Kept within
+/// the resize limits, so a long prompt is still cut.
+pub(crate) fn fitting_size(
+    title: &str,
+    prompt: &str,
+    has_icon: bool,
+    width: f32,
+    window: &Window,
+    cx: &App,
+) -> geometry::Size {
+    // The prompt as the card draws it, line breaks and all.
+    let prompt = prompt_text(prompt);
+    let prompt = prompt.as_ref();
+    let settings = theme::theme_settings(cx);
+    let title_font = gpui::Font {
+        weight: FontWeight::BOLD,
+        ..settings.ui_font(cx).clone()
+    };
+    let prompt_font = settings.buffer_font(cx).clone();
+    let text = |font: &gpui::Font, size: f32| (font.clone(), px(size));
+    let (title_style, prompt_style) = (
+        text(&title_font, NODE_FONT_SIZE),
+        text(&prompt_font, NODE_SUBTITLE_FONT_SIZE),
+    );
+    // The width of the longest line, as it would be drawn on one line.
+    let natural_width = |content: &str, (font, size): &(gpui::Font, Pixels)| -> f32 {
+        content
+            .lines()
+            .map(|line| {
+                let run = gpui::TextRun {
+                    len: line.len(),
+                    font: font.clone(),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                f32::from(
+                    window
+                        .text_system()
+                        .shape_line(line.to_string().into(), *size, &[run], None)
+                        .width,
+                )
+            })
+            .fold(0., f32::max)
+    };
+    // How many lines `content` wraps to at `width`.
+    let line_count = |content: &str, (font, size): &(gpui::Font, Pixels), width: f32| -> usize {
+        let mut wrapper = cx.text_system().line_wrapper(font.clone(), *size);
+        content
+            .lines()
+            .map(|line| {
+                let fragments = [gpui::LineFragment::text(line)];
+                wrapper.wrap_line(&fragments, px(width)).count() + 1
+            })
+            .sum()
+    };
+    let border = NODE_SELECTED_BORDER_WIDTH.max(NODE_STATUS_BORDER_WIDTH);
+    let chrome = 2. * (NODE_PADDING + border);
+    let tile = if has_icon {
+        NODE_ICON_TILE + NODE_PADDING
+    } else {
+        0.
+    };
+    // A few pixels of slack: the measure and the layout round differently.
+    const SLACK: f32 = 4.;
+    // As wide as the longest line of the title or the prompt: wider shows nothing more.
+    let widest = ((natural_width(title, &title_style) + tile)
+        .max(natural_width(prompt, &prompt_style))
+        + chrome
+        + SLACK)
+        .clamp(MIN_NODE_WIDTH, MAX_NODE_WIDTH);
+    // The height the text takes at `width`, and whether the title gets by on two lines.
+    let measure = |width: f32| -> (f32, bool) {
+        let text_width = width - chrome - SLACK;
+        let title_lines = line_count(title, &title_style, text_width - tile);
+        let mut above = title_lines.clamp(1, 2) as f32 * NODE_TITLE_LINE_HEIGHT;
+        if has_icon {
+            above = above.max(NODE_ICON_TILE);
+        }
+        let prompt_lines = if prompt.is_empty() {
+            0
+        } else {
+            line_count(prompt, &prompt_style, text_width)
+        };
+        let mut height = chrome + above + SLACK;
+        if prompt_lines > 0 {
+            height += NODE_TEXT_GAP + prompt_lines as f32 * NODE_SUBTITLE_LINE_HEIGHT;
+        }
+        (height, title_lines <= 2)
+    };
+    let fits = |width: f32| {
+        let (height, title_fits) = measure(width);
+        height <= MAX_NODE_HEIGHT && title_fits
+    };
+    let mut width = width.clamp(MIN_NODE_WIDTH, widest);
+    if !fits(width) {
+        // The narrowest width it fits at, between the one it has and the widest it needs.
+        let (mut narrow, mut wide) = (width, widest);
+        while wide - narrow > 1. {
+            let middle = (narrow + wide) / 2.;
+            if fits(middle) {
+                wide = middle;
+            } else {
+                narrow = middle;
+            }
+        }
+        width = wide.ceil().min(widest);
+    }
+    geometry::Size {
+        width,
+        height: measure(width).0.clamp(MIN_NODE_HEIGHT, MAX_NODE_HEIGHT),
+    }
+}
+
+/// How many lines of the prompt fit beside the icon tile, under the title, in a tall card.
+fn prompt_lines_beside_tile(card: &NodeCard, zoom: f32) -> usize {
+    let room = NODE_ICON_TILE - title_line_count(card, zoom) * NODE_TITLE_LINE_HEIGHT
+        - NODE_TEXT_GAP;
+    // A negative count casts to 0.
+    (room / NODE_SUBTITLE_LINE_HEIGHT).floor() as usize
+}
+
+/// `prompt` cut after the first `lines` lines it takes at `wrap_width` in the card's prompt
+/// font, counting each of its own lines and the lines each wraps to: the part beside the icon
+/// tile, and the rest, which goes under the tile. All of it is the first part when it fits.
+fn split_prompt(
+    prompt: &SharedString,
+    wrap_width: Pixels,
+    font_size: Pixels,
+    lines: usize,
+    cx: &App,
+) -> (SharedString, SharedString) {
+    let cut_at = |ix: usize| match (prompt.get(..ix), prompt.get(ix..)) {
+        (Some(beside), Some(below)) => (
+            SharedString::from(beside.trim_end().to_string()),
+            SharedString::from(below.trim_start().to_string()),
+        ),
+        _ => (SharedString::default(), prompt.clone()),
+    };
+    if lines == 0 {
+        return (SharedString::default(), prompt.clone());
+    }
+    let family = theme::theme_settings(cx).buffer_font(cx).family.clone();
+    let mut wrapper = cx.text_system().line_wrapper(gpui::font(family), font_size);
+    // The wrapper does not break at a line break, so each line of the prompt wraps on its own.
+    let (mut taken, mut start) = (0, 0);
+    for line in prompt.split('\n') {
+        let fragments = [gpui::LineFragment::text(line)];
+        let breaks: Vec<usize> = wrapper
+            .wrap_line(&fragments, wrap_width)
+            .map(|boundary| boundary.ix)
+            .collect();
+        let room = lines - taken;
+        if breaks.len() >= room {
+            return cut_at(start + breaks[room - 1]);
+        }
+        taken += breaks.len() + 1;
+        start += line.len() + 1;
+        if taken == lines {
+            return cut_at(start.min(prompt.len()));
+        }
+    }
+    (prompt.clone(), SharedString::default())
+}
+
+/// How many lines of the prompt fit in `card`, at least one: under the title beside the icon
+/// tile, or, in a tall card, under the tile and the title.
+/// `below` is the room, in world units, kept free at the bottom for the run's badges.
+fn prompt_line_count(card: &NodeCard, zoom: f32, below: f32) -> usize {
+    let title_lines = title_line_count(card, zoom);
+    let mut above = title_lines * NODE_TITLE_LINE_HEIGHT;
+    if card.icon.is_some() && is_tall(card, zoom) {
+        above = above.max(NODE_ICON_TILE);
+    }
+    let border = NODE_SELECTED_BORDER_WIDTH.max(NODE_STATUS_BORDER_WIDTH);
+    let room = card.bounds.size.height / zoom
+        - 2. * (NODE_PADDING + border)
+        - below
+        - above
+        - NODE_TEXT_GAP;
+    // A negative or NaN count casts to 0.
+    ((room / NODE_SUBTITLE_LINE_HEIGHT).floor() as usize).max(1)
+}
+
+/// The pointer over a node: an open hand ("you can drag this"), a closed one while a node is
+/// being dragged.
+pub(crate) fn card_cursor(gesture: &Option<Gesture>) -> CursorStyle {
+    match gesture {
+        Some(Gesture::MoveNode(_)) => CursorStyle::ClosedHand,
+        _ => CursorStyle::OpenHand,
+    }
+}
+
+impl DiagramView {
+    /// The pointer over the nodes: a closed hand over the whole view while it is dragged by its
+    /// background, else [`card_cursor`]. A node of a past run looked at cannot move: a click
+    /// only shows it in the inspector, so it shows a pointing hand.
+    pub(crate) fn grab_cursor(&self) -> CursorStyle {
+        if self.pan.is_some_and(|pan| !pan.is_click()) {
+            CursorStyle::ClosedHand
+        } else if self.viewing() {
+            CursorStyle::PointingHand
+        } else {
+            card_cursor(&self.editing.gesture)
+        }
+    }
+}
+
 pub(crate) fn render_card(
     card: &NodeCard,
     zoom: f32,
@@ -942,17 +1221,94 @@ pub(crate) fn render_card(
                     .color(Color::Custom(colors.icon)),
             )
     });
-    let subtitle = (!card.subtitle.is_empty()).then(|| {
-        div()
-            .debug_selector(|| format!("diagram-node-prompt-{}", card.id))
-            .w_full()
-            .truncate()
-            .font_buffer(cx)
-            .text_size(px(NODE_SUBTITLE_FONT_SIZE * zoom))
-            .text_color(palette.node_muted)
-            .child(card.subtitle.clone())
-    });
-    div()
+    let prompt = |text: SharedString, lines: usize, selector: String| {
+        // On a single line the prompt's own lines run on, so the ellipsis says more follows.
+        let text = if lines <= 1 && text.contains('\n') {
+            SharedString::from(
+                text.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        } else {
+            text
+        };
+        (!text.is_empty()).then(|| {
+            div()
+                .debug_selector(move || selector)
+                .w_full()
+                // Shrinks, and clips, should the title take more room than `prompt_line_count`
+                // guessed.
+                .min_h_0()
+                .overflow_hidden()
+                .line_clamp(lines)
+                .text_ellipsis()
+                .font_buffer(cx)
+                .text_size(px(NODE_SUBTITLE_FONT_SIZE * zoom))
+                .line_height(px(NODE_SUBTITLE_LINE_HEIGHT * zoom))
+                .text_color(palette.node_muted)
+                .child(text)
+        })
+    };
+    let tall = is_tall(card, zoom);
+    let beside_lines = prompt_lines_beside_tile(card, zoom);
+    // In a tall card the prompt starts beside the tile, under the title, and goes on under the
+    // tile across the whole card.
+    let (beside, below) = if tall && card.icon.is_some() && beside_lines > 0 {
+        // A little narrower than laid out, so the part beside the tile is never cut short.
+        let width = card.bounds.size.width
+            - 2. * border_width
+            - zoom * (3. * NODE_PADDING + NODE_ICON_TILE + 2.);
+        split_prompt(
+            &card.subtitle,
+            px(width),
+            px(NODE_SUBTITLE_FONT_SIZE * zoom),
+            beside_lines,
+            cx,
+        )
+    } else {
+        (SharedString::default(), card.subtitle.clone())
+    };
+    let beside = prompt(
+        beside,
+        beside_lines.max(1),
+        format!("diagram-node-prompt-beside-{}", card.id),
+    );
+    // The badges sit in the bottom padding; what they need beyond it is kept free of text.
+    let badge_room = if run.is_some_and(|run| !run.badges.is_empty()) {
+        (NODE_BADGE_INSET + NODE_BADGE_FONT_SIZE * NODE_BADGE_LINE_HEIGHT - NODE_PADDING
+            + NODE_TEXT_GAP)
+            .max(0.)
+    } else {
+        0.
+    };
+    let subtitle = prompt(
+        below,
+        prompt_line_count(card, zoom, badge_room),
+        format!("diagram-node-prompt-{}", card.id),
+    );
+    // The title keeps clear of the mark in the top right corner of a finished task.
+    let has_mark =
+        run.is_some_and(|run| matches!(run.status, NodeStatus::Done | NodeStatus::Failed));
+    let mark_room = if has_mark {
+        (NODE_MARK_INSET + NODE_MARK_SIZE + 2. * NODE_TEXT_GAP - NODE_PADDING).max(0.)
+    } else {
+        0.
+    };
+    let title = div()
+        .debug_selector(|| format!("diagram-node-title-{}", card.id))
+        .flex_none()
+        .w_full()
+        .pr(px(mark_room * zoom))
+        .overflow_hidden()
+        .line_clamp(2)
+        .font_weight(FontWeight::BOLD)
+        .text_size(px(NODE_FONT_SIZE * zoom))
+        .line_height(px(NODE_TITLE_LINE_HEIGHT * zoom))
+        .text_color(palette.node_text)
+        .child(card.title.clone());
+    let card_div = div()
         .debug_selector(|| format!("diagram-node-{}", card.id))
         .absolute()
         .left(px(card.bounds.origin.x))
@@ -960,32 +1316,51 @@ pub(crate) fn render_card(
         .w(px(card.bounds.size.width))
         .h(px(card.bounds.size.height))
         .p(px(NODE_PADDING * zoom))
-        .flex()
-        .items_center()
-        .gap(px(NODE_PADDING * zoom))
+        .pb(px((NODE_PADDING + badge_room) * zoom))
         .rounded(px(NODE_CORNER_RADIUS * zoom))
         .border(px(border_width))
         .border_color(border_color)
-        .bg(colors.background)
-        .children(tile)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2. * zoom))
-                .child(
-                    div()
-                        .debug_selector(|| format!("diagram-node-title-{}", card.id))
-                        .w_full()
-                        .overflow_hidden()
-                        .line_clamp(2)
-                        .font_weight(FontWeight::BOLD)
-                        .text_size(px(NODE_FONT_SIZE * zoom))
-                        .text_color(palette.node_text)
-                        .child(card.title.clone()),
-                )
-                .children(subtitle),
-        )
+        .bg(colors.background);
+    let card_div = if tall {
+        card_div
+            .flex()
+            .flex_col()
+            .gap(px(NODE_TEXT_GAP * zoom))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .w_full()
+                    .items_start()
+                    .gap(px(NODE_PADDING * zoom))
+                    .children(tile)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(NODE_TEXT_GAP * zoom))
+                            .child(title)
+                            .children(beside),
+                    ),
+            )
+            .children(subtitle)
+    } else {
+        card_div
+            .flex()
+            .items_center()
+            .gap(px(NODE_PADDING * zoom))
+            .children(tile)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .max_h_full()
+                    .gap(px(NODE_TEXT_GAP * zoom))
+                    .child(title)
+                    .children(subtitle),
+            )
+    };
+    card_div
+        .children(run.and_then(|run| render_corner_mark(&card.id, run, zoom, cx)))
         .children(run.map(|run| render_run_badges(&card.id, run, zoom, cx)))
 }
 
@@ -1064,34 +1439,69 @@ fn render_controls(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
 }
 
 impl Render for DiagramView {
+    /// The diagram, and under it the results drawer while it is open: the diagram shrinks to
+    /// make room, so what floats over it stays in sight.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_drawer(window, cx);
+        let diagram = self.render_diagram(window, cx);
+        let palette = palette_with(&self.drawn().settings, Palette::from_theme(cx));
+        let drawer = self.render_drawer(&palette, window, cx);
+        v_flex().size_full().child(diagram).children(drawer)
+    }
+}
+
+impl DiagramView {
+    fn render_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.sync_inspector(window, cx);
-        let palette = palette_with(&self.diagram.settings, Palette::from_theme(cx));
+        self.sync_loop_field(window, cx);
+        self.sync_follow(cx);
+        self.sync_changed_files(cx);
+        self.sync_feed(window, cx);
+        self.sync_clock(cx);
+        let palette = palette_with(&self.drawn().settings, Palette::from_theme(cx));
         let root = div()
             .key_context("DiagramView")
             .track_focus(&self.focus_handle)
-            .size_full()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .relative()
             .overflow_hidden()
             .bg(palette.background)
-            .on_key_down(cx.listener(Self::key_down));
-        if self.diagram.nodes.is_empty() {
+            .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_context_menu))
+            .children(self.render_context_menu());
+        if self.drawn().nodes.is_empty() {
             // Measured here too, so "Add node" knows where the middle of the view is.
             let drawn_at = self.bounds.clone();
             let measure = canvas(move |bounds, _, _| drawn_at.set(bounds), |_, _, _, _| {})
                 .absolute()
                 .size_full();
+            // "Add node" over the hint, where the eye goes; the toolbar leaves it out.
+            let add_node = (!self.viewing()).then(|| {
+                div().debug_selector(|| "diagram-empty-add-node".into()).child(
+                    Button::new("diagram-empty-add-node", t!("Add node"))
+                        .style(ButtonStyle::Filled)
+                        .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                        .on_click(cx.listener(|view, _, _, cx| view.add_node(cx))),
+                )
+            });
             return root
                 .child(measure)
                 .child(
                     v_flex()
-                        .debug_selector(|| "diagram-empty-hint".into())
                         .size_full()
                         .items_center()
                         .justify_center()
-                        .child(Label::new(empty_hint()).color(Color::Muted)),
+                        .gap_2()
+                        .children(add_node)
+                        .child(
+                            div()
+                                .debug_selector(|| "diagram-empty-hint".into())
+                                .child(Label::new(empty_hint()).color(Color::Muted)),
+                        ),
                 )
-                .child(self.render_side(&palette, cx));
+                .child(self.render_side(&palette, window, cx));
         }
 
         let view = self.diagram.viewport;
@@ -1099,13 +1509,27 @@ impl Render for DiagramView {
         let paths = cache.paths(&self.shown_diagram());
         self.edge_paths = cache;
         let running_ids = self.running_ids(cx);
-        let edges = edge_shapes(&paths, &view, self.selection(), &|edge| {
-            running_ids.contains(&edge.to)
-        });
+        let failed_ids: Vec<String> = self
+            .drawn()
+            .nodes
+            .iter()
+            .filter(|node| {
+                self.node_run(&node.id, cx)
+                    .is_some_and(|run| run.status == NodeStatus::Failed)
+            })
+            .map(|node| node.id.clone())
+            .collect();
+        let edges = edge_shapes(
+            &paths,
+            &view,
+            self.selection(),
+            &|edge| running_ids.contains(&edge.to),
+            &|id| failed_ids.iter().any(|failed| failed == id),
+        );
         let running_cards = self.glowing_cards(cx);
         let animating = self.wants_animation_frames(cx);
         let dashed_cards = self.running_cards(cx);
-        let flow = self.diagram.settings.animation;
+        let flow = self.drawn().settings.animation;
         let preview = self.connection_preview();
         let drawn_at = self.bounds.clone();
         let this = cx.entity().downgrade();
@@ -1153,6 +1577,7 @@ impl Render for DiagramView {
         )
         .absolute()
         .size_full();
+        let card_cursor = self.grab_cursor();
         let cards: Vec<Div> = self
             .node_cards()
             .iter()
@@ -1160,6 +1585,7 @@ impl Render for DiagramView {
                 let selected = self.selected() == Some(card.id.as_str());
                 let run = self.node_run(&card.id, cx);
                 render_card(card, view.zoom, selected, run.as_ref(), &palette, cx)
+                    .cursor(card_cursor)
             })
             .collect();
         // Handles show only where they can be used: at the edge the pointer is at, or, while a
@@ -1188,6 +1614,7 @@ impl Render for DiagramView {
         let grip_cards = self.node_cards();
         let grips: Vec<_> = grip_cards
             .iter()
+            .filter(|_| !self.viewing())
             .filter(|card| {
                 resizing == Some(card.id.as_str())
                     || (resizing.is_none()
@@ -1225,6 +1652,13 @@ impl Render for DiagramView {
             })
             .collect();
 
+        // While a node is dragged the pointer can outrun its card for a frame: the whole view
+        // keeps the closed hand too, as it does while the view itself is dragged.
+        let root = if card_cursor == CursorStyle::ClosedHand {
+            root.cursor(CursorStyle::ClosedHand)
+        } else {
+            root
+        };
         root.on_mouse_down(MouseButton::Left, cx.listener(Self::press))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .on_pinch(cx.listener(|this, event, _, cx| this.pinch(event, cx)))
@@ -1240,7 +1674,10 @@ impl Render for DiagramView {
             .children(handles)
             .children(grips)
             .child(render_controls(&palette, cx))
-            .child(self.render_side(&palette, cx))
+            .children(self.render_feed(&palette, cx))
+            .children(self.render_run_status(&palette, cx))
+            .children(self.render_minimap(&palette, cx))
+            .child(self.render_side(&palette, window, cx))
     }
 }
 
@@ -1287,6 +1724,20 @@ pub(crate) mod tests {
             "no canvas is drawn"
         );
         assert_eq!(empty_hint().as_ref(), "This agent workflow has no tasks yet.");
+
+        // "Add node" sits over the hint; the toolbar has nothing to run, add, fit or lay out.
+        let add = cx.debug_bounds("diagram-empty-add-node").expect("the add button");
+        let hint = cx.debug_bounds("diagram-empty-hint").unwrap();
+        assert!(add.bottom() <= hint.top(), "{add:?} over {hint:?}");
+        for hidden in [
+            "diagram-run",
+            "diagram-add-node",
+            "diagram-fit-view",
+            "diagram-auto-layout",
+        ] {
+            assert!(cx.debug_bounds(hidden).is_none(), "{hidden} is hidden");
+        }
+        assert!(cx.debug_bounds("diagram-settings-button").is_some());
     }
 
     #[gpui::test]
@@ -1844,12 +2295,87 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn a_card_shows_its_title_and_the_first_line_of_its_prompt(cx: &mut TestAppContext) {
+    async fn a_taller_card_shows_more_of_its_prompt(cx: &mut TestAppContext) {
+        let mut diagram = Diagram::new("Cards");
+        diagram.add_node("Short", 0., 0.);
+        diagram.add_node("Tall", 400., 0.);
+        let prompt = "Read every file under the crate and write down what each module does, \
+                      then list the public types, then explain how they fit together.\n\n\
+                      Keep it short.";
+        for node in &mut diagram.nodes {
+            node.prompt = prompt.into();
+        }
+        diagram.nodes[1].height = Some(200.);
+        let (_view, cx) = open(diagram, cx);
+
+        let short_card = cx.debug_bounds("diagram-node-short").unwrap();
+        let short = cx.debug_bounds("diagram-node-prompt-short").unwrap();
+        let tall_card = cx.debug_bounds("diagram-node-tall").unwrap();
+        let tall = cx.debug_bounds("diagram-node-prompt-tall").unwrap();
+        assert!(
+            tall.size.height > short.size.height * 2.,
+            "{tall:?} vs {short:?}"
+        );
+        assert!(short.bottom() <= short_card.bottom(), "{short:?} {short_card:?}");
+        assert!(tall.bottom() <= tall_card.bottom(), "{tall:?} {tall_card:?}");
+    }
+
+    #[gpui::test]
+    async fn the_icon_is_centered_in_a_default_card_and_level_with_the_title_in_a_taller_one(
+        cx: &mut TestAppContext,
+    ) {
+        let mut diagram = Diagram::new("Cards");
+        diagram.add_node("Short", 0., 0.);
+        diagram.add_node("Tall", 400., 0.);
+        for node in &mut diagram.nodes {
+            node.icon = Some("chat".into());
+            node.prompt = "Write the plan".into();
+        }
+        diagram.nodes[1].height = Some(240.);
+        diagram.nodes[1].prompt = "Read every file under the crate and write down what each \
+                                   module does, then list the public types, then explain how \
+                                   they fit together."
+            .into();
+        let (_view, cx) = open(diagram, cx);
+
+        let card = cx.debug_bounds("diagram-node-short").unwrap();
+        let icon = cx.debug_bounds("diagram-node-icon-short").unwrap();
+        assert!(
+            f32::from(icon.center().y - card.center().y).abs() < 1.,
+            "{icon:?} centered in {card:?}"
+        );
+
+        let card = cx.debug_bounds("diagram-node-tall").unwrap();
+        let icon = cx.debug_bounds("diagram-node-icon-tall").unwrap();
+        let title = cx.debug_bounds("diagram-node-title-tall").unwrap();
+        assert!(
+            f32::from(icon.top() - title.top()).abs() < 1.,
+            "{icon:?} level with {title:?}"
+        );
+        assert!(
+            icon.top() < card.center().y - icon.size.height,
+            "{icon:?} at the top of {card:?}"
+        );
+        let beside = cx.debug_bounds("diagram-node-prompt-beside-tall").unwrap();
+        assert!(beside.left() >= icon.right(), "{beside:?} beside {icon:?}");
+        assert!(beside.top() >= title.bottom(), "{beside:?} under {title:?}");
+        assert!(beside.bottom() <= icon.bottom() + px(1.), "{beside:?} next to {icon:?}");
+        let prompt = cx.debug_bounds("diagram-node-prompt-tall").unwrap();
+        assert!(prompt.top() >= icon.bottom(), "{prompt:?} below {icon:?}");
+        assert!(
+            f32::from(prompt.left() - icon.left()).abs() < 1.,
+            "{prompt:?} spans the width under {icon:?}"
+        );
+        assert!(prompt.bottom() <= card.bottom(), "{prompt:?} inside {card:?}");
+    }
+
+    #[gpui::test]
+    async fn a_card_shows_its_title_and_its_prompt(cx: &mut TestAppContext) {
         let mut diagram = Diagram::new("Cards");
         diagram.add_node("Plan", 0., 0.);
         diagram.add_node("Build", 400., 0.);
         diagram.add_node("Ship", 800., 0.);
-        diagram.nodes[0].prompt = "\n  Write the plan  \nsecond line".into();
+        diagram.nodes[0].prompt = "\n  Write the plan  \n\n\n  second line\n\n".into();
         diagram.nodes[0].icon = Some("chat".into());
         diagram.nodes[0].color = Some("#ff0072".into());
         diagram.nodes[1].icon = Some("no-such-icon".into());
@@ -1858,7 +2384,8 @@ pub(crate) mod tests {
 
         let cards = view.read_with(cx, |view, _| view.node_cards());
         assert_eq!(cards[0].title.as_ref(), "Plan");
-        assert_eq!(cards[0].subtitle.as_ref(), "Write the plan");
+        // Its line breaks stay, one blank line at most; an indent past the first line stays.
+        assert_eq!(cards[0].subtitle.as_ref(), "Write the plan\n\n  second line");
         assert_eq!(cards[0].icon, Some(IconName::Chat));
         assert_eq!(cards[0].color, crate::appearance::parse_color("#ff0072"));
         assert_eq!(cards[1].subtitle.as_ref(), "", "no prompt, no line");
@@ -1895,6 +2422,126 @@ pub(crate) mod tests {
         });
         let cards = view.read_with(cx, |view, _| view.node_cards());
         assert_eq!(cards[1].background, None, "the theme's");
+    }
+
+    #[gpui::test]
+    async fn a_line_up_button_lays_the_nodes_out_at_once(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = two_nodes();
+        let before = diagram.clone();
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.toggle_settings(cx));
+        cx.run_until_parked();
+
+        let bottom = cx
+            .debug_bounds("diagram-setting-layout-align-bottom")
+            .expect("the Bottom button");
+        cx.simulate_click(bottom.center(), Modifiers::none());
+        cx.run_until_parked();
+        let mut expected = before.clone();
+        expected.settings.layout_align = orchestrator::LayoutAlign::Bottom;
+        auto_place(&mut expected);
+        let after = view.read_with(cx, |view, _| view.diagram.clone());
+        assert_eq!(after.settings.layout_align, orchestrator::LayoutAlign::Bottom);
+        assert_eq!(after.nodes, expected.nodes, "laid out right away");
+        assert_ne!(after.nodes, before.nodes, "the nodes moved");
+
+        // One undo takes back both the choice and the layout.
+        view.update(cx, |view, cx| view.undo(cx));
+        let undone = view.read_with(cx, |view, _| view.diagram.clone());
+        assert_eq!(undone.settings, before.settings);
+        assert_eq!(undone.nodes, before.nodes);
+    }
+
+    #[gpui::test]
+    async fn the_settings_show_animation_first_and_their_labels_open_the_pickers(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = two_nodes();
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (_view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let settings = cx
+            .debug_bounds("diagram-settings-button")
+            .expect("the gear");
+        cx.simulate_click(settings.center(), Modifiers::none());
+        cx.run_until_parked();
+
+        let top = |name: &'static str, cx: &mut VisualTestContext| {
+            cx.debug_bounds(name).expect(name).top()
+        };
+        let order = [
+            "diagram-setting-animation",
+            "diagram-setting-background",
+            "diagram-setting-node-color",
+            "diagram-setting-node-background",
+            "diagram-setting-layout-align",
+        ];
+        for pair in order.windows(2) {
+            assert!(top(pair[0], cx) < top(pair[1], cx), "{} above {}", pair[0], pair[1]);
+        }
+
+        for label in [
+            "diagram-setting-background-label",
+            "diagram-setting-node-color-label",
+            "diagram-setting-node-background-label",
+        ] {
+            let bounds = cx.debug_bounds(label).expect(label);
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("color-picker").is_some(), "{label} opens");
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("color-picker").is_none(), "{label} closes");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_node_shows_an_open_hand_and_a_closed_one_while_it_is_dragged(
+        cx: &mut TestAppContext,
+    ) {
+        let diagram = two_nodes();
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let cursor = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| card_cursor(&view.editing.gesture))
+        };
+        assert_eq!(cursor(cx), CursorStyle::OpenHand);
+        cx.simulate_mouse_down(at(120., 30.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cursor(cx), CursorStyle::ClosedHand, "pressed on a node");
+        cx.simulate_mouse_up(at(120., 30.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cursor(cx), CursorStyle::OpenHand, "dropped");
+    }
+
+    #[gpui::test]
+    async fn dragging_the_background_shows_a_closed_hand(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let cursor = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |view, _| view.grab_cursor());
+        let none = Modifiers::none();
+        let (x, y) = BACKGROUND;
+
+        cx.simulate_mouse_down(at(x, y), MouseButton::Left, none);
+        cx.run_until_parked();
+        assert_eq!(cursor(cx), CursorStyle::OpenHand, "a press alone is a click");
+        cx.simulate_mouse_move(at(x + 60., y + 30.), MouseButton::Left, none);
+        cx.run_until_parked();
+        assert_eq!(cursor(cx), CursorStyle::ClosedHand, "the view is dragged");
+        cx.simulate_mouse_up(at(x + 60., y + 30.), MouseButton::Left, none);
+        cx.run_until_parked();
+        assert_eq!(cursor(cx), CursorStyle::OpenHand, "let go");
     }
 
     #[gpui::test]

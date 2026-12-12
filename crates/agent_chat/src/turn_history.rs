@@ -1,4 +1,5 @@
 use anyhow::{Context as _, Result, ensure};
+#[cfg(test)]
 use language::BufferEvent;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -52,6 +53,20 @@ pub(crate) async fn run_git(
     Ok(output.stdout)
 }
 
+/// The git directory a worktree's commits are kept in: its repository's, shared by all of its
+/// worktrees, so it is still there once the worktree is removed.
+pub(crate) async fn git_common_directory(worktree: &Path) -> Result<PathBuf> {
+    let output = run_git(
+        worktree,
+        None,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    let directory = String::from_utf8_lossy(&output).trim().to_string();
+    ensure!(!directory.is_empty(), "git gave no directory for {worktree:?}");
+    Ok(PathBuf::from(directory))
+}
+
 /// Writes a tree object for everything in the worktree that git does not ignore, using a
 /// throwaway index so the worktree's own index (what the user staged) is untouched.
 pub(crate) async fn snapshot_tree(worktree: &Path) -> Result<String> {
@@ -95,6 +110,80 @@ pub(crate) async fn snapshot_commit(
     let commit = String::from_utf8_lossy(&commit).trim().to_string();
     run_git(worktree, None, &["update-ref", &reference, &commit]).await?;
     Ok(commit)
+}
+
+/// Merges `commits` into the worktree's branch, one after the other. A merge that conflicts is
+/// committed as it stands, conflict markers and all, so the worktree is ready for an agent to
+/// resolve them. A chat that starts from the merged HEAD (see [`merged_head`]) leaves results
+/// descending from both sides, so later merges of the same results do not conflict again.
+/// Returns the files left with markers. A merge that fails for another reason is undone and is
+/// an error.
+pub(crate) async fn merge_keeping_conflicts(
+    worktree: &Path,
+    commits: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>> {
+    let mut conflicted: Vec<String> = Vec::new();
+    for commit in commits {
+        let merged = run_git(
+            worktree,
+            None,
+            &["merge", "--no-edit", "-m", "Merge a finished task", &commit],
+        )
+        .await;
+        let Err(error) = merged else {
+            continue;
+        };
+        let files = run_git(worktree, None, &["diff", "--name-only", "--diff-filter=U"])
+            .await
+            .map(|output| String::from_utf8_lossy(&output).into_owned())
+            .unwrap_or_default();
+        let files: Vec<String> = files.lines().map(str::to_string).collect();
+        if files.is_empty() {
+            run_git(worktree, None, &["merge", "--abort"]).await.ok();
+            return Err(error.context("the results of the tasks this one waits for do not merge"));
+        }
+        run_git(worktree, None, &["add", "--all"]).await?;
+        // The project's hooks would refuse the markers; signing would ask for a passphrase.
+        run_git(
+            worktree,
+            None,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-edit",
+                "--no-verify",
+                "--quiet",
+            ],
+        )
+        .await?;
+        for file in files {
+            if !conflicted.contains(&file) {
+                conflicted.push(file);
+            }
+        }
+    }
+    Ok(conflicted)
+}
+
+/// The commit the worktree is at, for a chat to count its changes from after merges.
+pub(crate) async fn merged_head(worktree: &Path) -> Result<String> {
+    let head = run_git(worktree, None, &["rev-parse", "HEAD"]).await?;
+    Ok(String::from_utf8_lossy(&head).trim().to_string())
+}
+
+/// The files among `files` that still hold a conflict marker.
+pub(crate) fn still_conflicted(worktree: &Path, files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|file| {
+            std::fs::read_to_string(worktree.join(file)).is_ok_and(|text| {
+                text.lines()
+                    .any(|line| line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> "))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Removes the chat's hidden ref; the commits become ordinary garbage for `git gc`.
@@ -474,6 +563,7 @@ pub(crate) async fn line_origin(
 
 /// Turns that changed `path` (relative to the worktree), oldest first: the data behind
 /// "which conversation turn wrote this file".
+#[cfg(test)]
 pub(crate) fn turns_touching_file(
     directory: &Path,
     session_id: &str,
@@ -493,6 +583,7 @@ pub(crate) fn load_turns(directory: &Path, session_id: &str) -> Result<Vec<TurnR
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EditOrigin {
     Disk,
@@ -501,6 +592,7 @@ pub(crate) enum EditOrigin {
 
 /// A buffer reports edits applied from a changed file on disk as `User` edits, so the origin
 /// is taken from what follows the edit: a `Reloaded` before the next edit means it came from disk.
+#[cfg(test)]
 pub(crate) fn classify_edits(events: &[BufferEvent]) -> Vec<EditOrigin> {
     events
         .iter()
@@ -556,6 +648,64 @@ mod tests {
             assert!(output.status.success(), "{output:?}");
         }
         directory
+    }
+
+    #[test]
+    fn a_conflicting_merge_is_kept_with_its_markers_for_an_agent_to_resolve() {
+        let repository = git_repository();
+        let root = repository.path();
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .current_dir(root)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let commit_on = |branch: &str, app: Option<&str>| {
+            git(&["checkout", "--quiet", "-B", branch, "main"]);
+            if let Some(app) = app {
+                std::fs::write(root.join("app.txt"), app).expect("write");
+            }
+            std::fs::write(root.join(format!("{branch}.txt")), branch).expect("write");
+            git(&["add", "--all"]);
+            git(&["commit", "--quiet", "-m", branch]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let ours = commit_on("ours", Some("fn run() { ours() }\n"));
+        let theirs = commit_on("theirs", Some("fn run() { theirs() }\n"));
+        let clean = commit_on("clean", None);
+        git(&["checkout", "--quiet", "-B", "task", &ours]);
+
+        let conflicted =
+            futures::executor::block_on(merge_keeping_conflicts(root, [theirs, clean]))
+                .expect("a conflict is not an error");
+        assert_eq!(conflicted, ["app.txt"]);
+        let text = std::fs::read_to_string(root.join("app.txt")).unwrap();
+        assert!(text.contains("<<<<<<< ") && text.contains(">>>>>>> "), "{text}");
+        assert!(root.join("theirs.txt").exists() && root.join("clean.txt").exists());
+        assert_eq!(git(&["status", "--porcelain"]), "", "every merge is committed");
+        let merge = git(&["log", "--merges", "--format=%P", "-1", "HEAD~1"]);
+        assert_eq!(merge.split(' ').count(), 2, "the conflicted merge has both parents");
+
+        assert_eq!(still_conflicted(root, &conflicted), ["app.txt"]);
+        std::fs::write(root.join("app.txt"), "fn run() { ours(); theirs() }\n").unwrap();
+        assert!(still_conflicted(root, &conflicted).is_empty());
+
+        // What the task leaves, counted from the merge, holds both sides: merging `theirs`
+        // into it later has nothing to do.
+        let base = futures::executor::block_on(merged_head(root)).unwrap();
+        let result = futures::executor::block_on(snapshot_commit(
+            root,
+            "merge-test",
+            Some(&base),
+            "result",
+        ))
+        .unwrap();
+        let theirs = git(&["rev-parse", "theirs"]);
+        git(&["merge-base", "--is-ancestor", &theirs, &result]);
     }
 
     #[gpui::test]
@@ -829,6 +979,43 @@ mod tests {
                 .files,
             [change("z", 1)]
         );
+    }
+
+    #[gpui::test]
+    async fn a_task_s_changes_can_be_read_from_the_git_directory_once_its_worktree_is_gone(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let repository = git_repository();
+        let root = repository.path();
+        std::fs::write(root.join("a.txt"), "one\n").expect("write");
+        let before = snapshot_commit(root, "chat", None, "before")
+            .await
+            .expect("before");
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").expect("write");
+        let after = snapshot_commit(root, "chat", None, "after")
+            .await
+            .expect("after");
+
+        let directory = git_common_directory(root).await.expect("git directory");
+        assert!(directory.is_absolute(), "{directory:?}");
+        assert_eq!(
+            directory.canonicalize().unwrap(),
+            root.join(".git").canonicalize().unwrap()
+        );
+        let changes = diff_trees(&directory, &before, &after).await.expect("diff");
+        assert_eq!(
+            changes,
+            vec![FileChange {
+                path: "a.txt".into(),
+                added: Some(1),
+                removed: Some(0),
+            }]
+        );
+        let (old, new) = file_before_after(&directory, &before, &after, "a.txt")
+            .await
+            .expect("both sides");
+        assert_eq!((old.as_deref(), new.as_str()), (Some("one\n"), "one\ntwo\n"));
     }
 
     #[gpui::test]

@@ -14,11 +14,36 @@ pub mod diagram_store;
 mod node_task;
 
 pub use diagram::{
-    Diagram, DiagramError, DiagramSettings, Edge, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT,
+    Diagram, DiagramError, DiagramSettings, Edge, EdgeKind, LayoutAlign, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT,
     MIN_NODE_WIDTH, Node, Side, Viewport, is_valid_color,
 };
-pub use diagram_store::{DiagramStore, DiagramSummary, LoadError, diagrams_directory};
+pub use diagram_store::{
+    DiagramStore, DiagramSummary, LoadError, diagrams_directory, scratch_key, scratch_root,
+};
 pub use node_task::{NodeBrief, brief_for_node, explain_prompt, render_task};
+
+/// How a task's chat runs: its model, effort, permission and the agent's own options, each
+/// spelled as the agent spells it. What is not set is the chat's default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// A reasoning level: "low", "medium", "high", …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// A permission mode: "ask", "accept_edits", "auto", "full_access", …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+    /// Option id to choice id, such as opencode's "agent".
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
+}
+
+impl TaskSettings {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// One job for one agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,12 +57,66 @@ pub struct TaskSpec {
     /// Tasks that must be done before this one starts.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Tasks that must have ended, done or failed, before this one starts. A failure here does
+    /// not stop this task: it is told about it instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
     /// How many times a failed attempt is tried again.
     #[serde(default)]
     pub retries: u32,
     /// A coordinator is told how to add tasks and message other tasks while the workflow runs.
     #[serde(default)]
     pub coordinator: bool,
+    /// How the task's chat runs.
+    #[serde(default, skip_serializing_if = "TaskSettings::is_empty")]
+    pub settings: TaskSettings,
+}
+
+impl TaskSpec {
+    /// Every task this one waits for, in [`Self::depends_on`] then [`Self::after`].
+    pub fn waits_for(&self) -> impl Iterator<Item = &String> {
+        self.depends_on.iter().chain(&self.after)
+    }
+}
+
+/// The fewest and most rounds a loop may have, the first pass included.
+pub const LOOP_ROUNDS: std::ops::RangeInclusive<u32> = 2..=10;
+/// The rounds of a loop that does not say.
+pub const DEFAULT_LOOP_ROUNDS: u32 = 3;
+
+pub(crate) fn default_loop_rounds() -> u32 {
+    DEFAULT_LOOP_ROUNDS
+}
+
+/// A way back: when task `from` is done, the tasks from `to` through `from` run again, with what
+/// `from` said given to `to`, until `from` says `stop_when` or the loop has run `rounds` times.
+/// `from` must wait for `to`, directly or through other tasks. A loop is not something a task
+/// waits for, so the tasks still wait for each other without a cycle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loop {
+    pub from: String,
+    pub to: String,
+    /// How many times the loop runs, the first pass included; kept within [`LOOP_ROUNDS`].
+    #[serde(default = "default_loop_rounds")]
+    pub rounds: u32,
+    /// Words that end the loop early when `from`'s final reply contains them, ignoring case.
+    /// Empty: the loop always runs `rounds` times.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stop_when: String,
+}
+
+impl Loop {
+    /// [`Self::rounds`] kept within [`LOOP_ROUNDS`].
+    pub fn rounds(&self) -> u32 {
+        self.rounds
+            .clamp(*LOOP_ROUNDS.start(), *LOOP_ROUNDS.end())
+    }
+
+    /// Whether `reply` asks to end the loop.
+    pub fn says_stop(&self, reply: &str) -> bool {
+        let stop_when = self.stop_when.trim();
+        !stop_when.is_empty() && reply.to_lowercase().contains(&stop_when.to_lowercase())
+    }
 }
 
 /// Something a running task asks of the workflow it belongs to.
@@ -46,8 +125,13 @@ pub struct TaskSpec {
 pub enum Request {
     /// Adds a task to the run.
     AddTask { task: TaskSpec },
-    /// Sends a message to the chat of a task, which must be running.
-    Message { to: String, text: String },
+    /// Sends a message to the chat of a task, which must be running, from task `from` if given.
+    Message {
+        to: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 /// Where the requests for the run saved at `run_path` are left for the app to pick up.
@@ -114,6 +198,8 @@ pub struct Workflow {
     pub name: String,
     #[serde(rename = "task", default)]
     pub tasks: Vec<TaskSpec>,
+    #[serde(rename = "loop", default, skip_serializing_if = "Vec::is_empty")]
+    pub loops: Vec<Loop>,
 }
 
 impl Workflow {
@@ -148,7 +234,7 @@ impl Workflow {
             ensure!(ids.insert(task.id.as_str()), "task id `{}` is used twice", task.id);
         }
         for task in &self.tasks {
-            for dependency in &task.depends_on {
+            for dependency in task.waits_for() {
                 ensure!(
                     dependency != &task.id,
                     "task `{}` depends on itself",
@@ -164,7 +250,83 @@ impl Workflow {
         if let Some(cycle) = self.find_cycle() {
             bail!("tasks wait for each other in a loop: {}", cycle.join(" → "));
         }
+        let mut closing = BTreeSet::new();
+        for repeat in &self.loops {
+            for end in [&repeat.from, &repeat.to] {
+                ensure!(
+                    ids.contains(end.as_str()),
+                    "a loop goes through `{end}`, which does not exist"
+                );
+            }
+            ensure!(
+                repeat.from != repeat.to,
+                "task `{}` loops back to itself",
+                repeat.from
+            );
+            ensure!(
+                self.waits_on(&repeat.from, &repeat.to),
+                "the loop from `{}` back to `{}` goes nowhere: `{}` does not run after `{}`",
+                repeat.from,
+                repeat.to,
+                repeat.from,
+                repeat.to
+            );
+            ensure!(
+                closing.insert(repeat.from.as_str()),
+                "task `{}` loops back twice",
+                repeat.from
+            );
+        }
         Ok(())
+    }
+
+    /// The tasks that may run at the same time as task `id`: those it does not wait for and that
+    /// do not wait for it, in the order the workflow lists them.
+    pub fn siblings(&self, id: &str) -> Vec<&str> {
+        self.tasks
+            .iter()
+            .map(|task| task.id.as_str())
+            .filter(|other| *other != id && !self.waits_on(id, other) && !self.waits_on(other, id))
+            .collect()
+    }
+
+    /// Whether task `id` waits for task `earlier`, directly or through other tasks.
+    pub fn waits_on(&self, id: &str, earlier: &str) -> bool {
+        let mut seen = vec![id];
+        let mut index = 0;
+        while let Some(&current) = seen.get(index) {
+            index += 1;
+            let Some(task) = self.tasks.iter().find(|task| task.id == current) else {
+                continue;
+            };
+            for dependency in task.waits_for() {
+                if dependency == earlier {
+                    return true;
+                }
+                if !seen.contains(&dependency.as_str()) {
+                    seen.push(dependency);
+                }
+            }
+        }
+        false
+    }
+
+    /// The tasks a loop runs again: `to`, `from`, and every task between them (waiting for
+    /// `to` and waited for by `from`), in the order the workflow lists them.
+    pub fn loop_body(&self, repeat: &Loop) -> Vec<&str> {
+        self.tasks
+            .iter()
+            .map(|task| task.id.as_str())
+            .filter(|id| {
+                (*id == repeat.to || self.waits_on(id, &repeat.to))
+                    && (*id == repeat.from || self.waits_on(&repeat.from, id))
+            })
+            .collect()
+    }
+
+    /// The loop that goes back from task `id`, if any.
+    pub fn loop_from(&self, id: &str) -> Option<&Loop> {
+        self.loops.iter().find(|repeat| repeat.from == id)
     }
 
     /// The ids of one dependency loop, if there is any.
@@ -198,7 +360,7 @@ impl Workflow {
             }
             marks.insert(id, Mark::Visiting);
             path.push(id);
-            for dependency in &tasks[id].depends_on {
+            for dependency in tasks[id].waits_for() {
                 if let Some(cycle) = visit(dependency, tasks, marks, path) {
                     return Some(cycle);
                 }
@@ -231,8 +393,7 @@ impl Workflow {
             let value = tasks
                 .get(id)
                 .map(|task| {
-                    task.depends_on
-                        .iter()
+                    task.waits_for()
                         .map(|dependency| depth(dependency, tasks, known) + 1)
                         .max()
                         .unwrap_or(0)
@@ -286,19 +447,62 @@ pub struct TaskState {
     /// What a finished task left behind.
     #[serde(default)]
     pub result: Option<TaskResult>,
+    /// Every start of the task, the first one first: retries and loop rounds each add one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tries: Vec<Try>,
+}
+
+/// One start of a task, for showing when and how it ran.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Try {
+    /// When it started, in milliseconds since the Unix epoch.
+    pub started_at: u64,
+    /// When it ended, in milliseconds since the Unix epoch; `None` while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    /// [`Status::Done`] or [`Status::Failed`] once it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The chat that ran it, by the caller's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    /// The whole prompt the agent was sent, with what the caller added to the task's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+/// Now, in milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 /// What a finished task left behind for the tasks after it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskResult {
     /// The code as the task left it, as a commit the caller can start from.
     pub commit: String,
     /// What the agent said at the end.
     pub summary: String,
+    /// The task closes a loop and its whole final reply asked to end the loop
+    /// ([`Loop::says_stop`]); the summary may be too short to tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop: bool,
+    /// The commit the task started from: what `commit` changed is the difference from it.
+    /// Results saved before this was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The git directory both commits are in (the project's, or the scratchpad's), which
+    /// outlives the task's worktree. Results saved before this was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<std::path::PathBuf>,
 }
 
-/// A workflow being carried out.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A workflow being carried out. Not `Eq`: the diagram it keeps has `f32` positions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     pub workflow: Workflow,
     pub states: BTreeMap<String, TaskState>,
@@ -306,6 +510,65 @@ pub struct Run {
     /// before this field existed, and runs of a TOML file, have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// For a project that is not a git repository: the commit of the scratchpad repository the
+    /// run snapshotted the project into, which the tasks start from. Kept so a resumed run starts
+    /// its tasks from the same files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_base: Option<String>,
+    /// How many times each loop went back, by the task it goes back from ([`Loop::from`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub looped: BTreeMap<String, u32>,
+    /// When the run was started, in seconds since the Unix epoch. Runs saved before this field
+    /// existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    /// The diagram the run was started from, as it was then, so the run history can draw the
+    /// run on the nodes it had even after the diagram changed. Runs of a TOML file, and runs
+    /// saved before this field existed, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagram: Option<Diagram>,
+    /// The user stopped the run (see [`Run::stop`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// When the run finished or was stopped, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    /// What the user wrote about the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Ends the latest try of `state` if it is still open.
+fn close_try(state: &mut TaskState, outcome: Status, error: Option<&str>) {
+    if let Some(latest) = state.tries.last_mut()
+        && latest.ended_at.is_none()
+    {
+        latest.ended_at = Some(now_ms());
+        latest.outcome = Some(outcome);
+        latest.error = error.map(str::to_string);
+    }
+}
+
+/// Why the tasks a stopped run cut short failed.
+pub const STOPPED_ERROR: &str = "stopped by the user";
+
+/// A run read back from disk, by [`Run::all_from`].
+#[derive(Clone, Debug)]
+pub struct SavedRun {
+    pub path: std::path::PathBuf,
+    /// When the file was last written.
+    pub modified: std::time::SystemTime,
+    pub run: Run,
+}
+
+impl SavedRun {
+    /// When the run was started, or, for a run that doesn't say, when it was last saved.
+    pub fn started(&self) -> std::time::SystemTime {
+        self.run
+            .started_at
+            .map(|seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap_or(self.modified)
+    }
 }
 
 impl Run {
@@ -315,7 +578,7 @@ impl Run {
             .tasks
             .iter()
             .map(|task| {
-                let status = if task.depends_on.is_empty() {
+                let status = if task.waits_for().next().is_none() {
                     Status::Ready
                 } else {
                     Status::Blocked
@@ -328,6 +591,7 @@ impl Run {
                         error: None,
                         chat: None,
                         result: None,
+                        tries: Vec::new(),
                     },
                 )
             })
@@ -336,7 +600,109 @@ impl Run {
             workflow,
             states,
             source: None,
+            scratch_base: None,
+            looped: BTreeMap::new(),
+            started_at: None,
+            diagram: None,
+            stopped: false,
+            ended_at: None,
+            note: None,
         })
+    }
+
+    /// Ends the run: the tasks running or about to start fail with [`STOPPED_ERROR`], and no
+    /// other task starts, not even one that runs whatever the outcome of those.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+        for state in self.states.values_mut() {
+            if matches!(state.status, Status::Running | Status::Ready) {
+                if state.status == Status::Running {
+                    close_try(state, Status::Failed, Some(STOPPED_ERROR));
+                }
+                state.status = Status::Failed;
+                state.error = Some(STOPPED_ERROR.to_string());
+            }
+        }
+        self.note_end();
+    }
+
+    /// Remembers when the run ended, once it has.
+    fn note_end(&mut self) {
+        if self.ended_at.is_none() && self.is_finished() {
+            self.ended_at = Some(now_ms());
+        }
+    }
+
+    /// Remembers the whole prompt the latest try of running task `id` was sent.
+    pub fn set_prompt(&mut self, id: &str, prompt: impl Into<String>) -> Result<()> {
+        self.expect_running(id)?;
+        let state = self.states.get_mut(id).context("unknown task")?;
+        if let Some(latest) = state.tries.last_mut() {
+            latest.prompt = Some(prompt.into());
+        }
+        Ok(())
+    }
+
+    /// The round of the loop going back from `id` that the task is in, counting from 1, with
+    /// the loop; `None` when no loop goes back from it.
+    pub fn closing_round(&self, id: &str) -> Option<(&Loop, u32)> {
+        let repeat = self.workflow.loop_from(id)?;
+        Some((repeat, self.looped.get(id).copied().unwrap_or(0) + 1))
+    }
+
+    /// For a task a loop went back to: the task the loop came from, with what it left, and the
+    /// round about to run (2 or more).
+    pub fn loop_feedback(&self, id: &str) -> Option<(&str, &TaskResult, u32)> {
+        self.workflow
+            .loops
+            .iter()
+            .filter(|repeat| repeat.to == id)
+            .find_map(|repeat| {
+                let looped = *self.looped.get(&repeat.from)?;
+                let result = self.states.get(&repeat.from)?.result.as_ref()?;
+                (looped > 0).then(|| (repeat.from.as_str(), result, looped + 1))
+            })
+    }
+
+    /// Sends the run back through the loop leaving `id` when it has rounds left and `id` did not
+    /// ask to stop: the tasks of the loop wait again as if they never ran, keeping what they last
+    /// left until they leave something new. Loops lying wholly inside start counting afresh.
+    fn go_round(&mut self, id: &str) {
+        let Some((repeat, round)) = self.closing_round(id) else {
+            return;
+        };
+        let stop = self
+            .states
+            .get(id)
+            .and_then(|state| state.result.as_ref())
+            .is_some_and(|result| result.stop);
+        if stop || round >= repeat.rounds() {
+            return;
+        }
+        let body: Vec<String> = self
+            .workflow
+            .loop_body(repeat)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        for task in &body {
+            if let Some(state) = self.states.get_mut(task) {
+                state.status = Status::Blocked;
+                state.attempts = 0;
+                state.error = None;
+            }
+        }
+        let inner: Vec<String> = self
+            .workflow
+            .loops
+            .iter()
+            .filter(|inner| inner.from != id && body.contains(&inner.from) && body.contains(&inner.to))
+            .map(|inner| inner.from.clone())
+            .collect();
+        for from in inner {
+            self.looped.remove(&from);
+        }
+        self.looped.insert(id.to_string(), round);
     }
 
     fn spec(&self, id: &str) -> Result<&TaskSpec> {
@@ -349,6 +715,33 @@ impl Run {
 
     pub fn status(&self, id: &str) -> Option<Status> {
         self.states.get(id).map(|state| state.status)
+    }
+
+    /// Whether what `task` waits for lets it start: every [`TaskSpec::depends_on`] done, every
+    /// [`TaskSpec::after`] done or failed.
+    fn may_start(&self, task: &TaskSpec) -> bool {
+        task.depends_on
+            .iter()
+            .all(|dependency| self.status(dependency) == Some(Status::Done))
+            && task.after.iter().all(|earlier| {
+                matches!(self.status(earlier), Some(Status::Done | Status::Failed))
+            })
+    }
+
+    /// Makes ready the blocked tasks that may start now.
+    fn free_blocked(&mut self) {
+        let freed: Vec<String> = self
+            .workflow
+            .tasks
+            .iter()
+            .filter(|task| self.status(&task.id) == Some(Status::Blocked) && self.may_start(task))
+            .map(|task| task.id.clone())
+            .collect();
+        for id in freed {
+            if let Some(state) = self.states.get_mut(&id) {
+                state.status = Status::Ready;
+            }
+        }
     }
 
     /// The tasks that may start now, in the order the workflow lists them.
@@ -371,19 +764,25 @@ impl Run {
         );
         state.status = Status::Running;
         state.attempts += 1;
+        state.tries.push(Try {
+            started_at: now_ms(),
+            ended_at: None,
+            outcome: None,
+            error: None,
+            chat: None,
+            prompt: None,
+        });
         Ok(())
     }
 
     /// Adds a task while the run is going. It waits for its dependencies like any other task and
     /// starts at once when they are all done. A task that is refused leaves the run unchanged.
     pub fn add_task(&mut self, task: TaskSpec) -> Result<()> {
+        ensure!(!self.stopped, "the run was stopped");
         let mut workflow = self.workflow.clone();
         workflow.tasks.push(task.clone());
         workflow.validate()?;
-        let ready = task
-            .depends_on
-            .iter()
-            .all(|dependency| self.status(dependency) == Some(Status::Done));
+        let ready = self.may_start(&task);
         self.states.insert(
             task.id,
             TaskState {
@@ -392,6 +791,7 @@ impl Run {
                 error: None,
                 chat: None,
                 result: None,
+                tries: Vec::new(),
             },
         );
         self.workflow = workflow;
@@ -401,7 +801,14 @@ impl Run {
     /// Remembers which chat runs the task's current attempt.
     pub fn set_chat(&mut self, id: &str, chat: impl Into<String>) -> Result<()> {
         self.spec(id)?;
-        self.states.get_mut(id).context("unknown task")?.chat = Some(chat.into());
+        let state = self.states.get_mut(id).context("unknown task")?;
+        let chat = chat.into();
+        if state.status == Status::Running
+            && let Some(latest) = state.tries.last_mut()
+        {
+            latest.chat = Some(chat.clone());
+        }
+        state.chat = Some(chat);
         Ok(())
     }
 
@@ -418,8 +825,7 @@ impl Run {
         let Ok(spec) = self.spec(id) else {
             return Vec::new();
         };
-        spec.depends_on
-            .iter()
+        spec.waits_for()
             .filter_map(|dependency| {
                 let result = self.states.get(dependency)?.result.as_ref()?;
                 Some((dependency.as_str(), result))
@@ -427,27 +833,56 @@ impl Run {
             .collect()
     }
 
+    /// The tasks `id` runs after that failed, with why, in the order it lists them.
+    pub fn failed_before(&self, id: &str) -> Vec<(&str, &str)> {
+        let Ok(spec) = self.spec(id) else {
+            return Vec::new();
+        };
+        spec.after
+            .iter()
+            .filter_map(|earlier| {
+                let state = self.states.get(earlier)?;
+                (state.status == Status::Failed)
+                    .then(|| (earlier.as_str(), state.error.as_deref().unwrap_or_default()))
+            })
+            .collect()
+    }
+
     /// The most recent run saved in `directory`, if any; damaged files are skipped.
     pub fn latest(directory: &Path) -> Option<(std::path::PathBuf, Run)> {
-        Self::saved_runs(directory).into_iter().next()
+        Self::saved_runs(directory)
+            .into_iter()
+            .next()
+            .map(|saved| (saved.path, saved.run))
     }
 
     /// The most recent run in `directory` that is not finished, if any.
     pub fn latest_unfinished(directory: &Path) -> Option<(std::path::PathBuf, Run)> {
         Self::saved_runs(directory)
             .into_iter()
-            .find(|(_, run)| !run.is_finished())
+            .find(|saved| !saved.run.is_finished())
+            .map(|saved| (saved.path, saved.run))
     }
 
     /// The most recent run in `directory` whose [`Run::source`] is `source`, if any.
     pub fn latest_from(directory: &Path, source: &str) -> Option<(std::path::PathBuf, Run)> {
-        Self::saved_runs(directory)
+        Self::all_from(directory, source)
             .into_iter()
-            .find(|(_, run)| run.source.as_deref() == Some(source))
+            .next()
+            .map(|saved| (saved.path, saved.run))
     }
 
-    /// Every readable run in `directory`, newest first.
-    fn saved_runs(directory: &Path) -> Vec<(std::path::PathBuf, Run)> {
+    /// Every readable run in `directory` whose [`Run::source`] is `source`, the most recently
+    /// saved first.
+    pub fn all_from(directory: &Path, source: &str) -> Vec<SavedRun> {
+        Self::saved_runs(directory)
+            .into_iter()
+            .filter(|saved| saved.run.source.as_deref() == Some(source))
+            .collect()
+    }
+
+    /// Every readable run in `directory`, the most recently saved first.
+    pub fn saved_runs(directory: &Path) -> Vec<SavedRun> {
         let Ok(entries) = std::fs::read_dir(directory) else {
             return Vec::new();
         };
@@ -459,48 +894,49 @@ impl Run {
         files.sort_by_key(|b| std::cmp::Reverse(b.0));
         files
             .into_iter()
-            .filter_map(|(_, path)| Some((path.clone(), Run::load(&path).ok()?)))
+            .filter_map(|(modified, path)| {
+                Some(SavedRun {
+                    run: Run::load(&path).ok()?,
+                    path,
+                    modified,
+                })
+            })
             .collect()
     }
 
-    /// Marks a running task as done and frees the tasks that were only waiting for it.
+    /// Marks a running task as done and frees the tasks that were only waiting for it. When a
+    /// loop goes back from it with rounds left, the loop runs again first (see [`Loop`]).
     pub fn finish(&mut self, id: &str) -> Result<()> {
         self.expect_running(id)?;
         let state = self.states.get_mut(id).context("unknown task")?;
+        close_try(state, Status::Done, None);
         state.status = Status::Done;
         state.error = None;
-        let freed: Vec<String> = self
-            .workflow
-            .tasks
-            .iter()
-            .filter(|task| self.status(&task.id) == Some(Status::Blocked))
-            .filter(|task| {
-                task.depends_on
-                    .iter()
-                    .all(|dependency| self.status(dependency) == Some(Status::Done))
-            })
-            .map(|task| task.id.clone())
-            .collect();
-        for id in freed {
-            if let Some(state) = self.states.get_mut(&id) {
-                state.status = Status::Ready;
-            }
-        }
+        self.go_round(id);
+        self.free_blocked();
+        self.note_end();
         Ok(())
     }
 
     /// Records a failed attempt. The task becomes ready again while it has retries left,
-    /// otherwise it is failed and what depends on it stays blocked.
+    /// otherwise it is failed: what depends on it stays blocked, and what runs after it whatever
+    /// its outcome may start.
     pub fn fail(&mut self, id: &str, error: impl Into<String>) -> Result<()> {
         self.expect_running(id)?;
         let retries = self.spec(id)?.retries;
         let state = self.states.get_mut(id).context("unknown task")?;
-        state.error = Some(error.into());
+        let error = error.into();
+        close_try(state, Status::Failed, Some(&error));
+        state.error = Some(error);
         state.status = if state.attempts <= retries {
             Status::Ready
         } else {
             Status::Failed
         };
+        if state.status == Status::Failed {
+            self.free_blocked();
+        }
+        self.note_end();
         Ok(())
     }
 
@@ -525,7 +961,9 @@ impl Run {
         }
     }
 
-    /// Blocked tasks that can never start because something they need failed.
+    /// Blocked tasks that can never start: something they need to succeed failed or never
+    /// starts, or something they run after never starts. A failure alone does not hold back a
+    /// task that runs after it.
     pub fn stuck(&self) -> Vec<&str> {
         let failed: BTreeSet<&str> = self
             .states
@@ -533,20 +971,20 @@ impl Run {
             .filter(|(_, state)| state.status == Status::Failed)
             .map(|(id, _)| id.as_str())
             .collect();
-        let mut doomed = failed.clone();
+        let mut never: BTreeSet<&str> = BTreeSet::new();
         loop {
-            let before = doomed.len();
+            let before = never.len();
             for task in &self.workflow.tasks {
+                let doomed = |id: &String| never.contains(id.as_str());
                 if self.status(&task.id) == Some(Status::Blocked)
-                    && task
-                        .depends_on
-                        .iter()
-                        .any(|dependency| doomed.contains(dependency.as_str()))
+                    && (task.depends_on.iter().any(|dependency| {
+                        failed.contains(dependency.as_str()) || doomed(dependency)
+                    }) || task.after.iter().any(doomed))
                 {
-                    doomed.insert(task.id.as_str());
+                    never.insert(task.id.as_str());
                 }
             }
-            if doomed.len() == before {
+            if never.len() == before {
                 break;
             }
         }
@@ -554,7 +992,7 @@ impl Run {
             .tasks
             .iter()
             .map(|task| task.id.as_str())
-            .filter(|id| doomed.contains(id) && !failed.contains(id))
+            .filter(|id| never.contains(id))
             .collect()
     }
 
@@ -714,9 +1152,263 @@ depends_on = ["api", "ui"]
             agent: None,
             prompt: "p".into(),
             depends_on: depends_on.iter().map(|id| id.to_string()).collect(),
+            after: Vec::new(),
             retries: 0,
             coordinator: false,
+            settings: TaskSettings::default(),
         }
+    }
+
+    /// `a`, then `b` after `a` whatever its outcome, then `c` only if `b` succeeds.
+    fn after_run() -> Run {
+        let mut b = spec("b", &[]);
+        b.after = vec!["a".into()];
+        Run::new(Workflow {
+            name: "w".into(),
+            tasks: vec![spec("a", &[]), b, spec("c", &["b"])],
+            loops: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    /// `plan` then `write` then `review`, then `ship`; `review` loops back to `write`.
+    fn loop_run(rounds: u32, stop_when: &str) -> Run {
+        Run::new(Workflow {
+            name: "w".into(),
+            tasks: vec![
+                spec("plan", &[]),
+                spec("write", &["plan"]),
+                spec("review", &["write"]),
+                spec("ship", &["review"]),
+            ],
+            loops: vec![Loop {
+                from: "review".into(),
+                to: "write".into(),
+                rounds,
+                stop_when: stop_when.into(),
+            }],
+        })
+        .unwrap()
+    }
+
+    fn complete(run: &mut Run, id: &str, reply: &str) {
+        run.start(id).unwrap();
+        let stop = run
+            .closing_round(id)
+            .is_some_and(|(repeat, _)| repeat.says_stop(reply));
+        run.set_result(
+            id,
+            TaskResult {
+                commit: format!("{id}-commit"),
+                summary: reply.into(),
+                stop,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        run.finish(id).unwrap();
+    }
+
+    #[test]
+    fn a_loop_runs_its_tasks_again_until_its_rounds_are_used() {
+        let mut run = loop_run(3, "");
+        complete(&mut run, "plan", "planned");
+        for round in 1..=3 {
+            assert_eq!(ready_ids(&run), ["write"], "round {round}");
+            if round > 1 {
+                let (from, result, about_to_run) = run.loop_feedback("write").unwrap();
+                assert_eq!((from, about_to_run), ("review", round));
+                assert_eq!(result.summary, "needs work");
+            } else {
+                assert!(run.loop_feedback("write").is_none());
+            }
+            complete(&mut run, "write", "written");
+            assert_eq!(run.closing_round("review").unwrap().1, round);
+            complete(&mut run, "review", "needs work");
+        }
+        assert_eq!(ready_ids(&run), ["ship"], "the third round was the last");
+        assert_eq!(run.status("plan"), Some(Status::Done), "outside the loop, runs once");
+        complete(&mut run, "ship", "shipped");
+        assert!(run.is_finished());
+        assert_eq!(run.progress(), (4, 4));
+
+        // Two rounds is one repeat; one round or none counts as two.
+        for (asked, repeats) in [(2, 1), (1, 1), (0, 1), (99, 9)] {
+            let mut run = loop_run(asked, "");
+            complete(&mut run, "plan", "");
+            let mut written = 0;
+            while run.status("ship") != Some(Status::Ready) {
+                complete(&mut run, "write", "");
+                complete(&mut run, "review", "");
+                written += 1;
+            }
+            assert_eq!(written, repeats + 1, "{asked} rounds asked");
+        }
+    }
+
+    #[test]
+    fn a_loop_ends_early_when_its_last_task_says_the_stop_words() {
+        let mut run = loop_run(5, "LGTM");
+        complete(&mut run, "plan", "");
+        complete(&mut run, "write", "");
+        complete(&mut run, "review", "please fix the tests");
+        assert_eq!(ready_ids(&run), ["write"]);
+        complete(&mut run, "write", "");
+        complete(&mut run, "review", "All good now. lgtm!");
+        assert_eq!(ready_ids(&run), ["ship"], "case does not matter");
+
+        let mut run = loop_run(5, "LGTM");
+        complete(&mut run, "plan", "");
+        complete(&mut run, "write", "");
+        complete(&mut run, "review", "LGTM");
+        assert_eq!(ready_ids(&run), ["ship"], "stopping in round 1 means no repeat");
+    }
+
+    #[test]
+    fn a_loop_inside_another_counts_afresh_each_outer_round() {
+        // a → b → c → d; d loops back to a (2 rounds), c back to b (2 rounds).
+        let mut run = Run::new(Workflow {
+            name: "w".into(),
+            tasks: vec![
+                spec("a", &[]),
+                spec("b", &["a"]),
+                spec("c", &["b"]),
+                spec("d", &["c"]),
+            ],
+            loops: vec![
+                Loop { from: "d".into(), to: "a".into(), rounds: 2, stop_when: String::new() },
+                Loop { from: "c".into(), to: "b".into(), rounds: 2, stop_when: String::new() },
+            ],
+        })
+        .unwrap();
+        let mut order = Vec::new();
+        while let Some(id) = ready_ids(&run).first().map(|id| id.to_string()) {
+            complete(&mut run, &id, "");
+            order.push(id);
+        }
+        assert_eq!(
+            order,
+            ["a", "b", "c", "b", "c", "d", "a", "b", "c", "b", "c", "d"]
+        );
+        assert!(run.is_finished());
+    }
+
+    #[test]
+    fn a_loop_must_go_back_along_the_arrows_once_per_task() {
+        let check = |loops: Vec<Loop>| {
+            Workflow {
+                name: "w".into(),
+                tasks: vec![spec("a", &[]), spec("b", &["a"]), spec("c", &[])],
+                loops,
+            }
+            .validate()
+        };
+        let back = |from: &str, to: &str| Loop {
+            from: from.into(),
+            to: to.into(),
+            rounds: 3,
+            stop_when: String::new(),
+        };
+        assert!(check(vec![back("b", "a")]).is_ok());
+        assert!(check(vec![back("a", "b")]).is_err(), "`a` does not run after `b`");
+        assert!(check(vec![back("c", "a")]).is_err(), "`c` is not after `a`");
+        assert!(check(vec![back("b", "b")]).is_err());
+        assert!(check(vec![back("b", "ghost")]).is_err());
+        assert!(check(vec![back("b", "a"), back("b", "a")]).is_err());
+
+        // Files written before loops existed load, and save, as before.
+        let run = after_run();
+        let text = serde_json::to_string(&run).unwrap();
+        assert!(!text.contains("loop") && !text.contains("stop"), "{text}");
+        let toml = "name = \"w\"\n[[task]]\nid = \"a\"\nprompt = \"p\"\n[[task]]\nid = \"b\"\n\
+                    prompt = \"p\"\ndepends_on = [\"a\"]\n[[loop]]\nfrom = \"b\"\nto = \"a\"\n";
+        let workflow = Workflow::parse(toml).unwrap();
+        assert_eq!(workflow.loops[0].rounds(), DEFAULT_LOOP_ROUNDS);
+    }
+
+    #[test]
+    fn a_run_keeps_the_diagram_it_ran_and_older_runs_load_without_one() {
+        let mut run = run();
+        let older = serde_json::to_string(&run).unwrap();
+        assert!(!older.contains("\"diagram\""), "{older}");
+        assert_eq!(serde_json::from_str::<Run>(&older).unwrap().diagram, None);
+
+        let mut diagram = Diagram::new("Release");
+        diagram.add_node("Plan", 10., 20.);
+        run.diagram = Some(diagram.clone());
+        let text = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<Run>(&text).unwrap().diagram, Some(diagram));
+    }
+
+    #[test]
+    fn a_task_after_another_starts_when_it_ends_even_failed() {
+        let mut run = after_run();
+        assert_eq!(ready_ids(&run), ["a"]);
+        run.start("a").unwrap();
+        run.fail("a", "broke").unwrap();
+        assert_eq!(run.status("b"), Some(Status::Ready), "a failure frees it");
+        assert!(run.stuck().is_empty());
+        assert!(!run.is_finished());
+        run.start("b").unwrap();
+        run.finish("b").unwrap();
+        assert_eq!(run.status("c"), Some(Status::Ready));
+
+        // Ended well, it frees it too.
+        let mut run = after_run();
+        run.start("a").unwrap();
+        run.finish("a").unwrap();
+        assert_eq!(run.status("b"), Some(Status::Ready));
+
+        // A retry is not an end: it waits.
+        let mut retried = after_run();
+        retried.workflow.tasks[0].retries = 1;
+        retried.start("a").unwrap();
+        retried.fail("a", "once").unwrap();
+        assert_eq!(retried.status("b"), Some(Status::Blocked));
+    }
+
+    #[test]
+    fn a_task_after_one_that_never_starts_never_starts_either() {
+        // x fails; y waits for x to succeed, so it never starts; z runs after y ends.
+        let mut y = spec("y", &["x"]);
+        y.retries = 0;
+        let mut z = spec("z", &[]);
+        z.after = vec!["y".into()];
+        let mut run = Run::new(Workflow {
+            name: "w".into(),
+            tasks: vec![spec("x", &[]), y, z],
+            loops: Vec::new(),
+        })
+        .unwrap();
+        run.start("x").unwrap();
+        run.fail("x", "no").unwrap();
+        assert_eq!(run.stuck(), ["y", "z"]);
+        assert!(run.is_finished());
+    }
+
+    #[test]
+    fn after_counts_for_loops_layers_and_unknown_tasks() {
+        let mut a = spec("a", &[]);
+        a.after = vec!["b".into()];
+        let looped = Workflow {
+            name: "w".into(),
+            tasks: vec![a, spec("b", &["a"])],
+            loops: Vec::new(),
+        };
+        assert!(looped.validate().is_err());
+
+        let mut ghost = spec("a", &[]);
+        ghost.after = vec!["ghost".into()];
+        assert!(
+            Workflow { name: "w".into(), tasks: vec![ghost], loops: Vec::new() }
+                .validate()
+                .is_err()
+        );
+
+        assert_eq!(after_run().workflow.layers(), vec![vec!["a"], vec!["b"], vec!["c"]]);
+        // Written without `after`, a task saves as before.
+        let text = toml::to_string(&spec("a", &[])).unwrap();
+        assert!(!text.contains("after"), "{text}");
     }
 
     #[test]
@@ -761,6 +1453,7 @@ depends_on = ["api", "ui"]
             &Request::Message {
                 to: "a".into(),
                 text: "hello".into(),
+                from: None,
             },
         )
         .unwrap();
@@ -816,6 +1509,61 @@ depends_on = ["api", "ui"]
     }
 
     #[test]
+    fn a_task_keeps_each_try_with_its_times_and_outcome() {
+        let mut run = run();
+        run.start("api").unwrap();
+        run.set_chat("api", "chat-1").unwrap();
+        run.set_prompt("api", "the whole prompt").unwrap();
+        run.fail("api", "tests did not pass").unwrap();
+        run.start("api").unwrap();
+        run.set_chat("api", "chat-2").unwrap();
+        assert!(run.states["api"].tries[1].ended_at.is_none(), "running");
+        run.finish("api").unwrap();
+
+        let tries = &run.states["api"].tries;
+        assert_eq!(tries.len(), 2);
+        assert_eq!(tries[0].outcome, Some(Status::Failed));
+        assert_eq!(tries[0].error.as_deref(), Some("tests did not pass"));
+        assert_eq!(tries[0].chat.as_deref(), Some("chat-1"));
+        assert_eq!(tries[0].prompt.as_deref(), Some("the whole prompt"));
+        assert_eq!(tries[1].outcome, Some(Status::Done));
+        assert_eq!(tries[1].chat.as_deref(), Some("chat-2"));
+        assert!(tries.iter().all(|t| t.ended_at.is_some_and(|end| end >= t.started_at)));
+        assert!(run.ended_at.is_none(), "ui and docs still to go");
+
+        run.start("ui").unwrap();
+        run.finish("ui").unwrap();
+        run.start("docs").unwrap();
+        run.finish("docs").unwrap();
+        assert!(run.ended_at.is_some());
+        // Saved and read back.
+        let read: Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert_eq!(read, run);
+    }
+
+    #[test]
+    fn a_stopped_run_fails_what_runs_and_starts_nothing_more() {
+        let mut run = run();
+        run.start("api").unwrap();
+        run.stop();
+        assert!(run.stopped);
+        let latest = run.states["api"].tries.last().unwrap();
+        assert_eq!(latest.outcome, Some(Status::Failed));
+        assert_eq!(latest.error.as_deref(), Some(STOPPED_ERROR));
+        assert!(run.ended_at.is_some());
+        assert_eq!(run.status("api"), Some(Status::Failed));
+        assert_eq!(run.states["api"].error.as_deref(), Some(STOPPED_ERROR));
+        // Retries left do not bring it back, and what waits for it never starts.
+        assert!(ready_ids(&run).is_empty());
+        assert!(run.is_finished());
+        assert!(run.fail("api", "late").is_err());
+        assert!(run.finish("api").is_err());
+        let late = run.workflow.tasks[0].clone();
+        assert!(run.add_task(TaskSpec { id: "late".into(), ..late }).is_err());
+        assert!(!run.states.contains_key("late"));
+    }
+
+    #[test]
     fn calls_in_the_wrong_order_are_refused() {
         let mut run = run();
         assert!(run.start("ui").is_err());
@@ -829,7 +1577,13 @@ depends_on = ["api", "ui"]
     #[test]
     fn a_finished_task_hands_its_result_to_the_tasks_after_it() {
         let mut run = run();
-        assert!(run.set_result("api", TaskResult { commit: "c".into(), summary: "s".into() }).is_err());
+        assert!(
+            run.set_result(
+                "api",
+                TaskResult { commit: "c".into(), summary: "s".into(), ..Default::default() }
+            )
+            .is_err()
+        );
         run.start("api").unwrap();
         run.set_chat("api", "chat-1").unwrap();
         run.set_result(
@@ -837,6 +1591,7 @@ depends_on = ["api", "ui"]
             TaskResult {
                 commit: "abc".into(),
                 summary: "endpoint written".into(),
+                ..Default::default()
             },
         )
         .unwrap();

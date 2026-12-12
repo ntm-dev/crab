@@ -67,6 +67,30 @@ enum Visit {
     Finished,
 }
 
+/// Which point of a card's height, and of an island's, lines up: 0 for the top edge, 0.5 for the
+/// middle, 1 for the bottom edge.
+#[derive(Clone, Copy)]
+pub struct Anchors {
+    /// Cards along the spine of an island, and a card against its predecessors.
+    pub cards: f64,
+    /// Islands in one row.
+    pub islands: f64,
+    /// Whether the cards of a column that want the same height as the spine (siblings fanning
+    /// out of one card) line up as one stack, by `cards`: with 0.5 the middle sibling sits on the
+    /// spine, with 1 the last one. Archify puts the spine card on the line and the others below.
+    pub stack_siblings: bool,
+}
+
+/// Archify's own: cards by their middle, islands by their top.
+pub const ARCHIFY_ANCHORS: Anchors = Anchors {
+    cards: 0.5,
+    islands: 0.,
+    stack_siblings: false,
+};
+
+/// How close two preferred heights are to count as the same, in world units.
+const SAME_LEVEL: f64 = 0.5;
+
 /// The cards of one island and the extent of their layout.
 struct IslandLayout {
     items: Vec<usize>,
@@ -78,7 +102,12 @@ struct IslandLayout {
 /// `[width, height]`; `links` holds pairs of ids. A link to an unknown id or from a card to itself
 /// is ignored. An id that repeats takes the size and position of its last copy, as a JavaScript
 /// `Map` keyed by id would. Sizes go through [`extent`], so any input gives finite positions.
-pub fn component_positions(cards: &[(&str, [f64; 2])], links: &[(&str, &str)]) -> Vec<[f64; 2]> {
+/// With [`ARCHIFY_ANCHORS`] the cards go where Archify puts them.
+pub fn component_positions(
+    cards: &[(&str, [f64; 2])],
+    links: &[(&str, &str)],
+    anchors: Anchors,
+) -> Vec<[f64; 2]> {
     let mut slots: Vec<Card> = Vec::new();
     let mut slot_of: HashMap<&str, usize> = HashMap::new();
     for (index, (id, [width, height])) in cards.iter().enumerate() {
@@ -112,7 +141,7 @@ pub fn component_positions(cards: &[(&str, [f64; 2])], links: &[(&str, &str)]) -
         })
         .collect();
 
-    lay_out_siblings(&mut slots, &items, &edges);
+    lay_out_siblings(&mut slots, &items, &edges, anchors);
     for card in &mut slots {
         card.x += CANVAS_MARGIN;
         card.y += CANVAS_MARGIN;
@@ -129,7 +158,7 @@ pub fn component_positions(cards: &[(&str, [f64; 2])], links: &[(&str, &str)]) -
 }
 
 /// `layOutSiblings` for a horizontal layout: each island in columns, then the islands in rows.
-fn lay_out_siblings(cards: &mut [Card], items: &[usize], edges: &[Link]) {
+fn lay_out_siblings(cards: &mut [Card], items: &[usize], edges: &[Link], anchors: Anchors) {
     // `directedRelationships`: the first link between two cards, in either direction, ranks them.
     let mut pairs: Vec<usize> = Vec::new();
     let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
@@ -153,7 +182,8 @@ fn lay_out_siblings(cards: &mut [Card], items: &[usize], edges: &[Link]) {
     let mut layouts: Vec<IslandLayout> = members_of(items, &neighbors, cards.len())
         .into_iter()
         .map(|group| {
-            let (layout, top) = lay_out_island(cards, group, edges, &incoming, &outgoing);
+            let (layout, top) =
+                lay_out_island(cards, group, edges, &incoming, &outgoing, anchors);
             for &item in &layout.items {
                 cards[item].y -= top;
             }
@@ -166,19 +196,33 @@ fn lay_out_siblings(cards: &mut [Card], items: &[usize], edges: &[Link]) {
     let row_limit = layouts
         .first()
         .map_or(ROW_LIMIT, |first| ROW_LIMIT.max(first.width));
-    let (mut x, mut y, mut row_height) = (0., 0., 0_f64);
+    // An island's place in its row depends on the row's height, known once the row is full.
+    let mut origins: Vec<(f64, usize)> = Vec::with_capacity(layouts.len());
+    let mut row_heights: Vec<f64> = Vec::new();
+    let (mut x, mut row_height) = (0., 0_f64);
     for layout in &layouts {
         if x > 0. && x + layout.width > row_limit {
+            row_heights.push(row_height);
             x = 0.;
-            y += row_height + ISLAND_GAP;
             row_height = 0.;
         }
+        origins.push((x, row_heights.len()));
+        row_height = row_height.max(layout.height);
+        x += layout.width + ISLAND_GAP;
+    }
+    row_heights.push(row_height);
+    let mut row_tops = Vec::with_capacity(row_heights.len());
+    let mut y = 0.;
+    for height in &row_heights {
+        row_tops.push(y);
+        y += height + ISLAND_GAP;
+    }
+    for (layout, (x, row)) in layouts.iter().zip(origins) {
+        let y = row_tops[row] + (row_heights[row] - layout.height) * anchors.islands;
         for &item in &layout.items {
             cards[item].x += x;
             cards[item].y += y;
         }
-        row_height = row_height.max(layout.height);
-        x += layout.width + ISLAND_GAP;
     }
 }
 
@@ -254,14 +298,18 @@ fn forward_order(
 /// `layOutIsland` for a horizontal island: each card goes one column right of its furthest
 /// ranked predecessor; the longest path (the spine) runs along `y = 0` and every other card sits
 /// level with the middle of its predecessors, pushed apart to keep [`VERTICAL_GAP`]. Returns the
-/// layout and the top of its cards.
+/// layout and the top of its cards. `anchors.cards` is the point of each card's height that lines
+/// up (Archify's is the middle, 0.5); see [`Anchors::stack_siblings`] for the cards beside the
+/// spine.
 fn lay_out_island(
     cards: &mut [Card],
     items: Vec<usize>,
     edges: &[Link],
     incoming: &[Vec<usize>],
     outgoing: &[Vec<usize>],
+    anchors: Anchors,
 ) -> (IslandLayout, f64) {
+    let alignment = anchors.cards;
     let slots = cards.len();
     let (order, backward) = forward_order(&items, edges, incoming, outgoing, slots);
     let mut parents: Vec<Vec<usize>> = vec![Vec::new(); slots];
@@ -327,7 +375,7 @@ fn lay_out_island(
             } else {
                 predecessors.iter().fold(0., |sum, &edge| {
                     let from = &cards[edges[edge].from];
-                    sum + from.y + from.height / 2.
+                    sum + from.y + from.height * alignment
                 }) / predecessors.len() as f64
             };
             preferred[item] = if spine[item] { 0. } else { desired_y };
@@ -338,16 +386,41 @@ fn lay_out_island(
 
         let anchor_index = column.iter().position(|&item| spine[item]).unwrap_or(0);
         let anchor = column[anchor_index];
-        cards[anchor].y = preferred[anchor] - cards[anchor].height / 2.;
-        for i in anchor_index + 1..column.len() {
+        // The anchor alone, or with its siblings as one stack lined up by `alignment`.
+        let (first, last) = if anchors.stack_siblings {
+            let level = preferred[anchor];
+            let same = |item: usize| (preferred[item] - level).abs() <= SAME_LEVEL;
+            let mut first = anchor_index;
+            while first > 0 && same(column[first - 1]) {
+                first -= 1;
+            }
+            let mut last = anchor_index;
+            while last + 1 < column.len() && same(column[last + 1]) {
+                last += 1;
+            }
+            (first, last)
+        } else {
+            (anchor_index, anchor_index)
+        };
+        let stack_height = column[first..=last]
+            .iter()
+            .map(|&item| cards[item].height)
+            .sum::<f64>()
+            + VERTICAL_GAP * (last - first) as f64;
+        let mut stack_y = preferred[anchor] - stack_height * alignment;
+        for &item in &column[first..=last] {
+            cards[item].y = stack_y;
+            stack_y += cards[item].height + VERTICAL_GAP;
+        }
+        for i in last + 1..column.len() {
             let (previous, item) = (column[i - 1], column[i]);
             cards[item].y = (cards[previous].y + cards[previous].height + VERTICAL_GAP)
-                .max(preferred[item] - cards[item].height / 2.);
+                .max(preferred[item] - cards[item].height * alignment);
         }
-        for i in (0..anchor_index).rev() {
+        for i in (0..first).rev() {
             let (next, item) = (column[i + 1], column[i]);
             cards[item].y = (cards[next].y - cards[item].height - VERTICAL_GAP)
-                .min(preferred[item] - cards[item].height / 2.);
+                .min(preferred[item] - cards[item].height * alignment);
         }
         for &item in column.iter() {
             cards[item].x = column_x + (column_width - cards[item].width) / 2.;

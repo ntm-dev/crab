@@ -4,7 +4,7 @@
 //! The arithmetic is in pure functions; the handlers at the end apply it to a [`DiagramView`].
 
 use crate::{
-    geometry::{Point, node_at, zoom_at},
+    geometry::{NODE_SIZE, Point, node_at, resize_grip_at, zoom_at},
     view::DiagramView,
 };
 use gpui::{
@@ -91,7 +91,7 @@ impl Pan {
 
 impl DiagramView {
     /// A pointer position in window coordinates, inside the view.
-    fn local(&self, position: gpui::Point<Pixels>) -> Point {
+    pub(crate) fn local(&self, position: gpui::Point<Pixels>) -> Point {
         let origin = self.bounds.get().origin;
         Point {
             x: f32::from(position.x - origin.x),
@@ -122,12 +122,48 @@ impl DiagramView {
         if !self.press_on_diagram(position, cx) {
             self.pan = Some(Pan::new(position, self.diagram.viewport));
         }
-        // A double click on a node opens its task's chat (see [`crate::run`]).
-        if event.click_count >= 2
-            && let Some(id) = node_at(&self.diagram, &self.diagram.viewport, position)
-        {
+        if event.click_count < 2 {
+            return;
+        }
+        // A double click on a node's resize grip sizes it to its text; on the node itself it
+        // opens its task's chat (see [`crate::run`]). A past run looked at has no grips.
+        let grip = (!self.viewing())
+            .then(|| resize_grip_at(&self.diagram, &self.diagram.viewport, position))
+            .flatten();
+        if let Some(id) = grip {
+            self.editing.gesture = None;
+            self.fit_node_to_text(&id, window, cx);
+        } else if let Some(id) = node_at(self.drawn(), &self.diagram.viewport, position) {
             self.open_node_chat(&id, window, cx);
         }
+    }
+
+    /// Resizes node `id` so its title and prompt show whole, within the resize limits: taller
+    /// first, wider only when it must (see [`crate::view::fitting_size`]). One undo step; nothing
+    /// happens when it already has that size.
+    pub(crate) fn fit_node_to_text(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) {
+        let has_icon = self
+            .node_cards()
+            .iter()
+            .any(|card| card.id == id && card.icon.is_some());
+        let Some(node) = self.diagram.nodes.iter().find(|node| node.id == id) else {
+            return;
+        };
+        let width = node.width.unwrap_or(NODE_SIZE.width);
+        let size =
+            crate::view::fitting_size(&node.title, &node.prompt, has_icon, width, window, cx);
+        if node.width == Some(size.width) && node.height == Some(size.height) {
+            return;
+        }
+        self.edit(
+            |diagram| {
+                if let Some(node) = diagram.nodes.iter_mut().find(|node| node.id == id) {
+                    node.width = Some(size.width);
+                    node.height = Some(size.height);
+                }
+            },
+            cx,
+        );
     }
 
     /// Follows the pointer during a pan or a gesture of [`crate::edit`]. A move with the left
@@ -135,7 +171,7 @@ impl DiagramView {
     /// gesture ends there.
     pub(crate) fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
-            self.pan = None;
+            self.end_pan(cx);
             self.end_gesture(None, cx);
             let position = self.local(event.position);
             self.hover_at(position, cx);
@@ -146,6 +182,7 @@ impl DiagramView {
             return;
         }
         if let Some(viewport) = self.pan.as_mut().and_then(|pan| pan.moved_to(position)) {
+            self.stop_following(cx);
             self.set_viewport(viewport, cx);
         }
     }
@@ -155,11 +192,18 @@ impl DiagramView {
     pub(crate) fn release(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
         let position = self.local(position);
         self.end_gesture(Some(position), cx);
-        if let Some(pan) = self.pan.take()
-            && pan.is_click()
-        {
+        if self.end_pan(cx).is_some_and(|pan| pan.is_click()) {
             self.select(None, cx);
         }
+    }
+
+    /// Ends the pan, if any; the view is drawn again to let go of the closed hand it showed.
+    fn end_pan(&mut self, cx: &mut Context<Self>) -> Option<Pan> {
+        let pan = self.pan.take();
+        if pan.is_some_and(|pan| !pan.is_click()) {
+            cx.notify();
+        }
+        pan
     }
 
     /// Scrolling pans; scrolling with `Cmd` (`Ctrl` off macOS) zooms around the pointer.
@@ -184,6 +228,7 @@ impl DiagramView {
         } else {
             scrolled(viewport, delta)
         };
+        self.stop_following(cx);
         self.set_viewport(viewport, cx);
         cx.stop_propagation();
     }
@@ -194,6 +239,7 @@ impl DiagramView {
             self.local(event.position),
             pinch_zoom_factor(event.delta),
         );
+        self.stop_following(cx);
         self.set_viewport(viewport, cx);
         cx.stop_propagation();
     }

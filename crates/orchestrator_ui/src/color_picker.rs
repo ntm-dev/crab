@@ -18,12 +18,12 @@ use crate::style::{CONTROL_SEPARATOR_WIDTH, INSPECTOR_PADDING, Palette, SWATCH_S
 use editor::{Editor, EditorEvent};
 use gpui::{
     Bounds, Context, DispatchPhase, Entity, EventEmitter, Focusable as _, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, Subscription, Window,
-    canvas, fill, linear_color_stop, linear_gradient, point, px, quad, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Rgba, Subscription,
+    Window, canvas, fill, linear_color_stop, linear_gradient, point, px, quad, size,
 };
 use i18n::t;
 use std::{cell::Cell, rc::Rc};
-use ui::prelude::*;
+use ui::{Tooltip, prelude::*};
 
 /// Width of the picker, in screen pixels.
 pub(crate) const PICKER_WIDTH: f32 = 240.;
@@ -151,7 +151,7 @@ pub(crate) enum ColorPickerEvent {
     /// The color changed: on every move of the pointer while it is dragged, and on every valid
     /// edit of a field.
     Changed(Rgba),
-    /// The "Default" button was pressed.
+    /// The reset swatch, first among the presets, was pressed.
     Reset,
     /// `Escape` was pressed in the picker.
     Close,
@@ -188,6 +188,8 @@ pub(crate) struct ColorPicker {
     /// What the color was given or the controls set; only used while `alpha_enabled`.
     alpha: f32,
     alpha_enabled: bool,
+    /// Whether the reset button is live: the owner's color is not the default.
+    resettable: bool,
     presets: Vec<Rgba>,
     fields: [Entity<Editor>; 5],
     drag: Option<Control>,
@@ -200,13 +202,15 @@ pub(crate) struct ColorPicker {
 impl EventEmitter<ColorPickerEvent> for ColorPicker {}
 
 impl ColorPicker {
-    /// A picker showing `initial` (white when there is none) and offering `presets`.
+    /// A picker showing `initial` (white when there is none) and offering `presets`. Its reset
+    /// button is live when there is an `initial` color (see [`Self::resettable`]).
     pub(crate) fn new(
         initial: Option<Rgba>,
         presets: Vec<Rgba>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let resettable = initial.is_some();
         let initial = initial.unwrap_or(Rgba {
             r: 1.,
             g: 1.,
@@ -240,6 +244,7 @@ impl ColorPicker {
             value,
             alpha: initial.a,
             alpha_enabled: false,
+            resettable,
             presets,
             fields,
             drag: None,
@@ -264,6 +269,13 @@ impl ColorPicker {
     ) -> Self {
         self.alpha_enabled = enabled;
         self.write_fields(None, window, cx);
+        self
+    }
+
+    /// Whether the reset button is live from the start: the owner's color is set, not the
+    /// default. Any change made in the picker sets it, so the button turns live then too.
+    pub(crate) fn resettable(mut self, resettable: bool) -> Self {
+        self.resettable = resettable;
         self
     }
 
@@ -308,6 +320,7 @@ impl ColorPicker {
     /// Redraws, tells the owner, and writes the color into every field but `edited`.
     fn changed(&mut self, edited: Option<Field>, window: &mut Window, cx: &mut Context<Self>) {
         self.write_fields(edited, window, cx);
+        self.resettable = true;
         cx.emit(ColorPickerEvent::Changed(self.color()));
         cx.notify();
     }
@@ -585,6 +598,15 @@ fn paint_thumb(bounds: Bounds<Pixels>, at: f32, color: Hsla, window: &mut Window
     ));
 }
 
+fn paint_reset_slash(bounds: Bounds<Pixels>, window: &mut Window) {
+    let mut slash = PathBuilder::stroke(px(1.5));
+    slash.move_to(bounds.bottom_left());
+    slash.line_to(bounds.top_right());
+    if let Ok(slash) = slash.build() {
+        window.paint_path(slash, gpui::red());
+    }
+}
+
 /// A swatch of `color` over a transparency checkerboard; the checkerboard alone when `None`.
 pub(crate) fn color_face(color: Option<Rgba>, rounded: f32) -> Div {
     div()
@@ -713,45 +735,69 @@ impl Render for ColorPicker {
                 )
         });
 
-        let presets: Vec<_> = self
-            .presets
-            .chunks(PRESETS_PER_ROW)
-            .enumerate()
-            .map(|(row, chunk)| {
-                h_flex()
-                    .gap(px(INSPECTOR_PADDING / 2.))
-                    .children(chunk.iter().copied().enumerate().map(|(column, preset)| {
-                        let index = row * PRESETS_PER_ROW + column;
-                        let chosen = [
-                            to_byte(preset.r),
-                            to_byte(preset.g),
-                            to_byte(preset.b),
-                            to_byte(preset.a),
-                        ] == self.bytes();
-                        let selector = format!("color-picker-preset-{index}");
-                        div()
-                            .id(SharedString::from(selector.clone()))
-                            .debug_selector(move || selector.clone())
-                            .size(px(SWATCH_SIZE))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .border(px(if chosen { 2. } else { CONTROL_SEPARATOR_WIDTH }))
-                            .border_color(if chosen {
-                                palette.edge_selected
-                            } else {
-                                palette.controls_separator
-                            })
-                            .child(color_face(Some(preset), 2.))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.choose(preset, window, cx)
-                            }))
-                    }))
-            })
-            .collect();
+        let resettable = self.resettable;
+        let reset = div()
+            .id("color-picker-default")
+            .debug_selector(|| "color-picker-default".into())
+            .relative()
+            .size(px(SWATCH_SIZE))
+            .flex_none()
+            .rounded_sm()
+            .overflow_hidden()
+            .border(px(CONTROL_SEPARATOR_WIDTH))
+            .border_color(gpui::black())
+            .tooltip(Tooltip::text(t!("Reset to default")))
+            // A pointer like the preset swatches beside it, whether or not there is anything to
+            // reset; the faded face says when a click does nothing.
+            .cursor_pointer()
+            .child(
+                canvas(|_, _, _| {}, |bounds, _, window, _| paint_reset_slash(bounds, window))
+                    .absolute()
+                    .size_full(),
+            )
+            .map(|this| {
+                if resettable {
+                    this.on_click(cx.listener(|_, _, _, cx| cx.emit(ColorPickerEvent::Reset)))
+                } else {
+                    this.opacity(0.4)
+                }
+            });
 
-        let default = Button::new("color-picker-default", t!("Default"))
-            .label_size(LabelSize::Small)
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(ColorPickerEvent::Reset)));
+        let bytes = self.bytes();
+        let mut swatches: Vec<AnyElement> = std::iter::once(reset.into_any_element())
+            .chain(self.presets.iter().copied().enumerate().map(|(index, preset)| {
+                let chosen = [
+                    to_byte(preset.r),
+                    to_byte(preset.g),
+                    to_byte(preset.b),
+                    to_byte(preset.a),
+                ] == bytes;
+                let selector = format!("color-picker-preset-{index}");
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .size(px(SWATCH_SIZE))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .border(px(if chosen { 2. } else { CONTROL_SEPARATOR_WIDTH }))
+                    .border_color(if chosen {
+                        palette.edge_selected
+                    } else {
+                        palette.controls_separator
+                    })
+                    .child(color_face(Some(preset), 2.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose(preset, window, cx)
+                    }))
+                    .into_any_element()
+            }))
+            .collect();
+        let mut presets = Vec::new();
+        while !swatches.is_empty() {
+            let rest = swatches.split_off(swatches.len().min(PRESETS_PER_ROW));
+            presets.push(h_flex().gap(px(INSPECTOR_PADDING / 2.)).children(swatches));
+            swatches = rest;
+        }
 
         let dragging = cx.entity().downgrade();
         let tracking = canvas(
@@ -805,11 +851,6 @@ impl Render for ColorPicker {
             )
             .child(h_flex().gap(px(3.)).children(fields))
             .child(v_flex().gap(px(INSPECTOR_PADDING / 2.)).children(presets))
-            .child(
-                div()
-                    .debug_selector(|| "color-picker-default".into())
-                    .child(default),
-            )
     }
 }
 
@@ -1208,6 +1249,22 @@ mod tests {
             [0x2f, 0xb1, 0x76, 255],
             "the picker itself keeps its color: the owner decides"
         );
+    }
+
+    #[gpui::test]
+    async fn the_reset_button_is_inert_until_there_is_a_color_to_reset(cx: &mut TestAppContext) {
+        let (_, events, cx) = open(None, vec![gpui::rgb(0xff0072)], cx);
+        let reset = bounds_of(cx, "color-picker-default");
+        cx.simulate_click(reset.center(), Modifiers::none());
+        assert!(events.borrow().is_empty(), "at the default already");
+
+        let preset = bounds_of(cx, "color-picker-preset-0");
+        assert_eq!(reset.origin.y, preset.origin.y, "the reset swatch heads the presets");
+        assert!(reset.origin.x < preset.origin.x, "the reset swatch heads the presets");
+        cx.simulate_click(preset.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(reset.center(), Modifiers::none());
+        assert_eq!(events.borrow().last(), Some(&ColorPickerEvent::Reset));
     }
 
     #[gpui::test]

@@ -2,7 +2,7 @@
 //! where each box sits and how the canvas was scrolled, so it looks the same when reopened.
 //! Nothing here touches the UI or the disk.
 
-use crate::{TaskSpec, Workflow};
+use crate::{TaskSettings, TaskSpec, Workflow};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,6 +38,10 @@ pub struct Diagram {
     pub viewport: Viewport,
     #[serde(default, skip_serializing_if = "DiagramSettings::is_default")]
     pub settings: DiagramSettings,
+    /// When the diagram was made, in seconds since the Unix epoch: its file's own times change
+    /// with every save. A diagram saved before this was recorded has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<u64>,
 }
 
 /// How the whole diagram looks. Colors are `#rrggbb` strings (`#rrggbbaa` with an alpha); `None` means the theme's.
@@ -52,6 +56,8 @@ pub struct DiagramSettings {
     pub node_color: Option<String>,
     /// Background of nodes that have none of their own.
     pub node_background: Option<String>,
+    /// Which edge of the nodes the view's "Auto layout" lines up.
+    pub layout_align: LayoutAlign,
 }
 
 impl Default for DiagramSettings {
@@ -61,8 +67,21 @@ impl Default for DiagramSettings {
             animation: true,
             node_color: None,
             node_background: None,
+            layout_align: LayoutAlign::default(),
         }
     }
+}
+
+/// How the view's "Auto layout" lines nodes of different heights up: the nodes along a path,
+/// and the groups of connected nodes placed side by side, share their top edge, their middle or
+/// their bottom edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutAlign {
+    Top,
+    #[default]
+    Center,
+    Bottom,
 }
 
 impl DiagramSettings {
@@ -104,6 +123,9 @@ pub struct Node {
     pub width: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f32>,
+    /// How the task's chat runs on [`Self::agent`]: model, effort, permission, options.
+    #[serde(default, skip_serializing_if = "TaskSettings::is_empty")]
+    pub settings: TaskSettings,
 }
 
 impl Node {
@@ -161,9 +183,55 @@ pub struct Edge {
     pub from_side: Option<Side>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_side: Option<Side>,
+    /// When `to` may start; saved only when it is not the default.
+    #[serde(default, skip_serializing_if = "EdgeKind::is_default")]
+    pub kind: EdgeKind,
+}
+
+/// What an arrow asks of the task it leaves before the task it points to starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    /// `from` must succeed: if it fails, `to` never starts.
+    #[default]
+    AfterSuccess,
+    /// `from` must end, done or failed; `to` is told about a failure.
+    AfterFinish,
+    /// An arrow back: `to` already runs before `from`, and when `from` is done the tasks from
+    /// `to` through `from` run again (see [`crate::Loop`]). Not something `to` waits for.
+    Loop {
+        #[serde(default = "crate::default_loop_rounds")]
+        rounds: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        stop_when: String,
+    },
+}
+
+impl EdgeKind {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A new loop: [`crate::DEFAULT_LOOP_ROUNDS`] rounds and no stop words.
+    pub fn new_loop() -> Self {
+        Self::Loop {
+            rounds: crate::DEFAULT_LOOP_ROUNDS,
+            stop_when: String::new(),
+        }
+    }
+
+    pub fn is_loop(&self) -> bool {
+        matches!(self, Self::Loop { .. })
+    }
 }
 
 impl Edge {
+    /// Whether this is the arrow from `from` to `to`. An arrow is known by its two ends alone:
+    /// there is at most one between a pair, whatever its sides and kind.
+    pub fn joins(&self, from: &str, to: &str) -> bool {
+        self.from == from && self.to == to
+    }
+
     /// The side the arrow leaves `from` by, the default when unset.
     pub fn leaves_by(&self) -> Side {
         self.from_side.unwrap_or(Side::Right)
@@ -198,6 +266,8 @@ pub enum DiagramError {
     SelfLoop,
     Cycle,
     Duplicate,
+    /// A loop already goes back from that task.
+    SecondLoop,
 }
 
 impl std::fmt::Display for DiagramError {
@@ -207,6 +277,7 @@ impl std::fmt::Display for DiagramError {
             Self::SelfLoop => "a task cannot wait for itself",
             Self::Cycle => "that arrow would make tasks wait for each other",
             Self::Duplicate => "those tasks are already connected",
+            Self::SecondLoop => "a loop already goes back from that task",
         })
     }
 }
@@ -215,6 +286,12 @@ impl std::error::Error for DiagramError {}
 
 /// Eight hex characters from the clock mixed with a counter, so two calls in the same instant
 /// still differ.
+fn now_in_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 pub(crate) fn generate_id() -> String {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let nanos = SystemTime::now()
@@ -235,6 +312,17 @@ impl Diagram {
             edges: Vec::new(),
             viewport: Viewport::default(),
             settings: DiagramSettings::default(),
+            created: Some(now_in_seconds()),
+        }
+    }
+
+    /// A copy of this diagram under a new id and `title`, made now. Its runs stay with this one.
+    pub fn duplicate(&self, title: &str) -> Diagram {
+        Diagram {
+            id: generate_id(),
+            title: title.to_string(),
+            created: Some(now_in_seconds()),
+            ..self.clone()
         }
     }
 
@@ -292,6 +380,7 @@ impl Diagram {
             icon: None,
             width: None,
             height: None,
+            settings: TaskSettings::default(),
         });
         id
     }
@@ -299,6 +388,7 @@ impl Diagram {
     pub fn remove_node(&mut self, id: &str) {
         self.nodes.retain(|node| node.id != id);
         self.edges.retain(|edge| edge.from != id && edge.to != id);
+        self.drop_loops_going_nowhere();
     }
 
     pub fn connect(&mut self, from: &str, to: &str) -> Result<(), DiagramError> {
@@ -322,8 +412,69 @@ impl Diagram {
             to: to.to_string(),
             from_side: from_side.filter(|side| *side != Side::Right),
             to_side: to_side.filter(|side| *side != Side::Left),
+            kind: EdgeKind::default(),
         });
         Ok(())
+    }
+
+    /// What an arrow drawn from `from` to `to` would be: an ordinary one, or a loop when `from`
+    /// already runs after `to` (an arrow back). Refused like [`Self::check_connection`], except
+    /// for an arrow back, which is refused only when a loop already goes back from `from`.
+    pub fn check_arrow(&self, from: &str, to: &str) -> Result<EdgeKind, DiagramError> {
+        match self.check_connection(from, to) {
+            Ok(()) => Ok(EdgeKind::default()),
+            Err(DiagramError::Cycle) => {
+                if self
+                    .edges
+                    .iter()
+                    .any(|edge| edge.from == from && edge.kind.is_loop())
+                {
+                    Err(DiagramError::SecondLoop)
+                } else {
+                    Ok(EdgeKind::new_loop())
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// [`Self::connect_sided`] that makes an arrow back a loop (see [`Self::check_arrow`]).
+    /// Returns the kind of the new arrow.
+    pub fn draw_arrow(
+        &mut self,
+        from: &str,
+        from_side: Option<Side>,
+        to: &str,
+        to_side: Option<Side>,
+    ) -> Result<EdgeKind, DiagramError> {
+        let kind = self.check_arrow(from, to)?;
+        let mut from_side = from_side.filter(|side| *side != Side::Right);
+        let mut to_side = to_side.filter(|side| *side != Side::Left);
+        // From the usual handles a loop would run back through the cards: it goes under them.
+        if kind.is_loop() && from_side.is_none() && to_side.is_none() {
+            from_side = Some(Side::Bottom);
+            to_side = Some(Side::Bottom);
+        }
+        self.edges.push(Edge {
+            from: from.to_string(),
+            to: to.to_string(),
+            from_side,
+            to_side,
+            kind: kind.clone(),
+        });
+        Ok(kind)
+    }
+
+    /// Sets when the arrow from `from` to `to` lets `to` start, or how its loop repeats. A loop
+    /// stays a loop and an ordinary arrow stays ordinary. Returns whether the arrow took `kind`.
+    pub fn set_edge_kind(&mut self, from: &str, to: &str, kind: EdgeKind) -> bool {
+        match self.edges.iter_mut().find(|edge| edge.joins(from, to)) {
+            Some(edge) if edge.kind.is_loop() == kind.is_loop() => {
+                edge.kind = kind;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Why [`Self::connect`] would refuse an edge from `from` to `to`, without adding it.
@@ -348,12 +499,27 @@ impl Diagram {
         Ok(())
     }
 
+    /// Removes the arrow from `from` to `to`, and the loops it leaves going nowhere (their last
+    /// task no longer runs after their first).
     pub fn disconnect(&mut self, from: &str, to: &str) {
         self.edges
             .retain(|edge| !(edge.from == from && edge.to == to));
+        self.drop_loops_going_nowhere();
     }
 
-    /// Whether following arrows from `start` leads to `target`.
+    fn drop_loops_going_nowhere(&mut self) {
+        let nowhere: Vec<(String, String)> = self
+            .edges
+            .iter()
+            .filter(|edge| edge.kind.is_loop() && !self.reaches(&edge.to, &edge.from))
+            .map(|edge| (edge.from.clone(), edge.to.clone()))
+            .collect();
+        self.edges
+            .retain(|edge| !nowhere.iter().any(|(from, to)| edge.joins(from, to)));
+    }
+
+    /// Whether following arrows from `start` leads to `target`. Loops are not followed: they do
+    /// not make a task wait.
     fn reaches(&self, start: &str, target: &str) -> bool {
         let mut seen = vec![start];
         let mut index = 0;
@@ -362,13 +528,27 @@ impl Diagram {
             if current == target {
                 return true;
             }
-            for edge in &self.edges {
+            for edge in self.forward_edges() {
                 if edge.from == current && !seen.contains(&edge.to.as_str()) {
                     seen.push(&edge.to);
                 }
             }
         }
         false
+    }
+
+    /// The arrows that make a task wait: all but the loops.
+    pub fn forward_edges(&self) -> impl Iterator<Item = &Edge> {
+        self.edges.iter().filter(|edge| !edge.kind.is_loop())
+    }
+
+    /// Where the arrows of `kind` into `id` come from, in the order of the arrows.
+    fn sources_of(&self, id: &str, kind: EdgeKind) -> Vec<String> {
+        self.edges
+            .iter()
+            .filter(|edge| edge.to == id && edge.kind == kind)
+            .map(|edge| edge.from.clone())
+            .collect()
     }
 
     /// The workflow without checking it, which is enough to find the layers.
@@ -382,21 +562,31 @@ impl Diagram {
                     id: node.id.clone(),
                     agent: node.agent.clone(),
                     prompt: node.prompt.clone(),
-                    depends_on: self
-                        .edges
-                        .iter()
-                        .filter(|edge| edge.to == node.id)
-                        .map(|edge| edge.from.clone())
-                        .collect(),
+                    depends_on: self.sources_of(&node.id, EdgeKind::AfterSuccess),
+                    after: self.sources_of(&node.id, EdgeKind::AfterFinish),
                     retries: 0,
                     coordinator: false,
+                    settings: node.settings.clone(),
+                })
+                .collect(),
+            loops: self
+                .edges
+                .iter()
+                .filter_map(|edge| match &edge.kind {
+                    EdgeKind::Loop { rounds, stop_when } => Some(crate::Loop {
+                        from: edge.from.clone(),
+                        to: edge.to.clone(),
+                        rounds: *rounds,
+                        stop_when: stop_when.clone(),
+                    }),
+                    _ => None,
                 })
                 .collect(),
         }
     }
 
-    /// Every box has its own id, every arrow joins two existing boxes and no arrows form a loop
-    /// (Kahn's algorithm). Two boxes with one id, from a file edited by hand, would both count
+    /// Every box has its own id, every arrow joins two existing boxes and no arrows other than
+    /// [`EdgeKind::Loop`]s form a loop (Kahn's algorithm). Two boxes with one id, from a file edited by hand, would both count
     /// down the arrows leaving that id, which could free a box that waits on a loop.
     fn arrows_are_sound(&self) -> bool {
         let known = |id: &str| self.nodes.iter().any(|node| node.id == id);
@@ -417,7 +607,7 @@ impl Diagram {
             .nodes
             .iter()
             .map(|node| {
-                let count = self.edges.iter().filter(|edge| edge.to == node.id).count();
+                let count = self.forward_edges().filter(|edge| edge.to == node.id).count();
                 (node.id.as_str(), count)
             })
             .collect();
@@ -429,7 +619,7 @@ impl Diagram {
         let mut done = 0;
         while let Some(id) = ready.pop() {
             done += 1;
-            for edge in self.edges.iter().filter(|edge| edge.from == id) {
+            for edge in self.forward_edges().filter(|edge| edge.from == id) {
                 // With unique ids a count never goes below zero; checked all the same.
                 if let Some((_, count)) = waiting.iter_mut().find(|(other, _)| *other == edge.to)
                     && let Some(left) = count.checked_sub(1)
@@ -502,6 +692,87 @@ mod tests {
             .map(|title| diagram.add_node(title, 0., 0.))
             .collect();
         (diagram, ids)
+    }
+
+    #[test]
+    fn an_arrow_set_to_run_after_a_failure_too_becomes_an_after() {
+        let (mut diagram, ids) = diagram_with(&["a", "b", "c"]);
+        for (from, to) in [(0, 2), (1, 2)] {
+            diagram.connect(&ids[from], &ids[to]).unwrap();
+            diagram.nodes[from].prompt = "p".into();
+        }
+        diagram.nodes[2].prompt = "p".into();
+        assert!(diagram.set_edge_kind(&ids[1], &ids[2], EdgeKind::AfterFinish));
+        assert!(!diagram.set_edge_kind(&ids[2], &ids[0], EdgeKind::AfterFinish));
+
+        let workflow = diagram.to_workflow().unwrap();
+        let c = &workflow.tasks[2];
+        assert_eq!(c.depends_on, [ids[0].clone()]);
+        assert_eq!(c.after, [ids[1].clone()]);
+
+        // Only a kind that is not the default is saved, so old files stay as they were.
+        let text = serde_json::to_string(&diagram.edges).unwrap();
+        assert_eq!(text.matches("\"kind\":\"after_finish\"").count(), 1, "{text}");
+        assert_eq!(text.matches("kind").count(), 1, "{text}");
+        let back: Vec<Edge> = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, diagram.edges);
+    }
+
+    #[test]
+    fn an_arrow_drawn_back_becomes_a_loop() {
+        let (mut diagram, ids) = diagram_with(&["a", "b", "c", "d"]);
+        for node in &mut diagram.nodes {
+            node.prompt = "p".into();
+        }
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        diagram.connect(&ids[1], &ids[2]).unwrap();
+        assert_eq!(diagram.check_arrow(&ids[0], &ids[3]), Ok(EdgeKind::default()));
+        assert_eq!(
+            diagram.draw_arrow(&ids[2], None, &ids[0], None),
+            Ok(EdgeKind::new_loop())
+        );
+        assert_eq!(
+            diagram.check_arrow(&ids[2], &ids[1]),
+            Err(DiagramError::SecondLoop),
+            "one loop back from a task"
+        );
+        assert_eq!(diagram.check_arrow(&ids[2], &ids[2]), Err(DiagramError::SelfLoop));
+        // The loop makes no task wait: arrows forward still go on, layout still works.
+        assert_eq!(diagram.check_arrow(&ids[2], &ids[3]), Ok(EdgeKind::default()));
+        diagram.connect(&ids[2], &ids[3]).unwrap();
+        diagram.auto_layout();
+        assert!(diagram.nodes[0].x < diagram.nodes[1].x);
+        assert!(diagram.nodes[2].x < diagram.nodes[3].x);
+
+        // A loop stays a loop; its rounds and stop words are set through its kind.
+        assert!(!diagram.set_edge_kind(&ids[2], &ids[0], EdgeKind::AfterSuccess));
+        assert!(!diagram.set_edge_kind(&ids[0], &ids[1], EdgeKind::new_loop()));
+        let settings = EdgeKind::Loop {
+            rounds: 4,
+            stop_when: "DONE".into(),
+        };
+        assert!(diagram.set_edge_kind(&ids[2], &ids[0], settings));
+
+        let workflow = diagram.to_workflow().unwrap();
+        assert_eq!(
+            workflow.loops,
+            [crate::Loop {
+                from: ids[2].clone(),
+                to: ids[0].clone(),
+                rounds: 4,
+                stop_when: "DONE".into(),
+            }]
+        );
+        assert!(workflow.tasks[0].depends_on.is_empty(), "a loop is not waited for");
+        let text = serde_json::to_string(&diagram.edges).unwrap();
+        let back: Vec<Edge> = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, diagram.edges);
+        assert_eq!(back[2].from_side, Some(Side::Bottom), "a loop goes under the cards");
+
+        // Taking away the way forward takes the loop with it.
+        diagram.disconnect(&ids[1], &ids[2]);
+        assert!(diagram.edges.iter().all(|edge| !edge.kind.is_loop()));
+        assert!(diagram.to_workflow().unwrap().loops.is_empty());
     }
 
     #[test]
@@ -582,6 +853,7 @@ mod tests {
                 to: ids[2].clone(),
                 from_side: None,
                 to_side: None,
+                kind: EdgeKind::AfterSuccess,
             }]
         );
     }
@@ -681,6 +953,7 @@ mod tests {
             to: to.into(),
             from_side: None,
             to_side: None,
+            kind: EdgeKind::AfterSuccess,
         };
         for (index, node) in diagram.nodes.iter_mut().enumerate() {
             node.x = index as f32 * 7.;
@@ -717,6 +990,7 @@ mod tests {
                 icon: None,
                 width: None,
                 height: None,
+                settings: TaskSettings::default(),
             })
             .collect();
         diagram.edges = edges
@@ -726,6 +1000,7 @@ mod tests {
                 to: to.to_string(),
                 from_side: None,
                 to_side: None,
+                kind: EdgeKind::AfterSuccess,
             })
             .collect();
         diagram
@@ -771,6 +1046,28 @@ mod tests {
         for key in ["settings", "color", "icon", "width", "height"] {
             assert!(!written.contains(key), "{key} written: {written}");
         }
+    }
+
+    #[test]
+    fn how_a_node_runs_is_saved_and_handed_to_its_task() {
+        let (mut diagram, ids) = diagram_with(&["Plan"]);
+        diagram.nodes[0].prompt = "plan it".into();
+        diagram.nodes[0].agent = Some("opencode".into());
+        diagram.nodes[0].settings = TaskSettings {
+            model: Some("gpt".into()),
+            effort: Some("high".into()),
+            permission: Some("full_access".into()),
+            options: [("agent".to_string(), "build".to_string())].into(),
+        };
+        let back: Diagram =
+            serde_json::from_str(&serde_json::to_string(&diagram).unwrap()).unwrap();
+        assert_eq!(back, diagram);
+        let task = &diagram.to_workflow().unwrap().tasks[0];
+        assert_eq!(task.id, ids[0]);
+        assert_eq!(task.settings, diagram.nodes[0].settings);
+        // A run saved before tasks had settings still loads.
+        let old: TaskSpec = serde_json::from_str(r#"{"id":"a","prompt":"p"}"#).unwrap();
+        assert!(old.settings.is_empty());
     }
 
     #[test]
@@ -954,5 +1251,17 @@ mod tests {
         assert!(diagram.to_workflow().is_err());
         diagram.auto_layout();
         assert!(diagram.nodes.is_empty());
+    }
+
+    #[test]
+    fn layout_alignment_is_saved_by_name_and_is_center_in_older_files() {
+        let older: DiagramSettings = serde_json::from_str(r#"{"animation":false}"#).unwrap();
+        assert_eq!(older.layout_align, LayoutAlign::Center);
+        let settings = DiagramSettings {
+            layout_align: LayoutAlign::Bottom,
+            ..DiagramSettings::default()
+        };
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["layout_align"], "bottom");
     }
 }

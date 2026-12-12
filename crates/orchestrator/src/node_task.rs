@@ -453,6 +453,7 @@ mod tests {
                 to: to.into(),
                 from_side: None,
                 to_side: None,
+                kind: crate::EdgeKind::AfterSuccess,
             });
         }
         let brief = brief_for_node(&diagram, "web").unwrap();

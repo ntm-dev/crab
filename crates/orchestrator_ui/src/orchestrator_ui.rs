@@ -1,16 +1,26 @@
 mod appearance;
+mod changed_files;
 mod color_picker;
+mod context_menu;
+mod edge_inspector;
 mod edge_paths;
 mod edit;
 mod events;
+mod follow;
 pub mod geometry;
+mod history;
 mod inspector;
 mod interaction;
 pub mod layout;
+mod minimap;
 mod node_chat;
 mod panel;
+mod results;
 mod run;
+mod run_feed;
+mod run_status;
 pub mod style;
+mod task_chips;
 mod toolbar;
 mod view;
 

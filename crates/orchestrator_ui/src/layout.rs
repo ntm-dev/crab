@@ -19,6 +19,7 @@ mod placement;
 mod routing;
 
 use crate::geometry::{Point, Position, Rect, Size};
+use orchestrator::LayoutAlign;
 
 pub use routing::{GridRequest, GridRoute, Side, grid_route};
 
@@ -40,6 +41,40 @@ const ROUTE_BEND_PENALTY: f64 = 48.;
 /// a finite number or is negative is laid out as 0, and one past a million as a million, so every
 /// position is finite.
 pub fn place(nodes: &[(String, Size)], edges: &[(String, String)]) -> Vec<(String, Point)> {
+    place_with(nodes, edges, placement::ARCHIFY_ANCHORS)
+}
+
+/// [`place`], with the cards along a path and the islands of connected cards in a row lined up
+/// by `align` instead of Archify's choice (cards by their middle, islands by their top). Cards
+/// that fan out of one card line up as a stack: with 1 → 2, 3, 4 → 5, `Center` puts 1, 3 and 5 on
+/// one line with 2 above 3 and 4 below it, and `Bottom` puts the bottoms of 1, 4 and 5 on one line
+/// with 2 and 3 above 4.
+pub fn place_aligned(
+    nodes: &[(String, Size)],
+    edges: &[(String, String)],
+    align: LayoutAlign,
+) -> Vec<(String, Point)> {
+    let anchor = match align {
+        LayoutAlign::Top => 0.,
+        LayoutAlign::Center => 0.5,
+        LayoutAlign::Bottom => 1.,
+    };
+    place_with(
+        nodes,
+        edges,
+        placement::Anchors {
+            cards: anchor,
+            islands: anchor,
+            stack_siblings: true,
+        },
+    )
+}
+
+fn place_with(
+    nodes: &[(String, Size)],
+    edges: &[(String, String)],
+    anchors: placement::Anchors,
+) -> Vec<(String, Point)> {
     let cards: Vec<(&str, [f64; 2])> = nodes
         .iter()
         .map(|(id, size)| (id.as_str(), [f64::from(size.width), f64::from(size.height)]))
@@ -48,7 +83,7 @@ pub fn place(nodes: &[(String, Size)], edges: &[(String, String)]) -> Vec<(Strin
         .iter()
         .map(|(from, to)| (from.as_str(), to.as_str()))
         .collect();
-    placement::component_positions(&cards, &links)
+    placement::component_positions(&cards, &links, anchors)
         .into_iter()
         .zip(nodes)
         .map(|([x, y], (id, _))| {
@@ -136,4 +171,82 @@ pub fn route_sided(
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1 → 2, 3, 4 → 5, the ends and the middle cards of different heights, laid out by `align`:
+    /// each card's top and bottom, by name.
+    fn fan(align: LayoutAlign) -> impl Fn(&str) -> (f32, f32) {
+        let height = |id: &str| match id {
+            "n1" => 60.,
+            "n5" => 100.,
+            _ => 80.,
+        };
+        let nodes: Vec<(String, Size)> = ["n1", "n2", "n3", "n4", "n5"]
+            .iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    Size {
+                        width: 200.,
+                        height: height(id),
+                    },
+                )
+            })
+            .collect();
+        let edges: Vec<(String, String)> = [
+            ("n1", "n2"),
+            ("n1", "n3"),
+            ("n1", "n4"),
+            ("n2", "n5"),
+            ("n3", "n5"),
+            ("n4", "n5"),
+        ]
+        .iter()
+        .map(|(from, to)| (from.to_string(), to.to_string()))
+        .collect();
+        let placed = place_aligned(&nodes, &edges, align);
+        move |id: &str| {
+            let (_, at) = placed.iter().find(|(placed, _)| placed == id).unwrap();
+            (at.y, at.y + height(id))
+        }
+    }
+
+    fn assert_level(a: f32, b: f32, what: &str) {
+        assert!((a - b).abs() < 0.01, "{what}: {a} != {b}");
+    }
+
+    #[test]
+    fn center_puts_the_middle_sibling_on_the_line_through_both_ends() {
+        let card = fan(LayoutAlign::Center);
+        let middle = |id: &str| {
+            let (top, bottom) = card(id);
+            (top + bottom) / 2.
+        };
+        assert_level(middle("n1"), middle("n3"), "1 and 3");
+        assert_level(middle("n5"), middle("n3"), "5 and 3");
+        assert!(card("n2").1 < card("n3").0, "2 above 3");
+        assert!(card("n4").0 > card("n3").1, "4 below 3");
+    }
+
+    #[test]
+    fn bottom_puts_the_last_sibling_on_the_line_through_both_ends() {
+        let card = fan(LayoutAlign::Bottom);
+        assert_level(card("n1").1, card("n4").1, "1 and 4");
+        assert_level(card("n5").1, card("n4").1, "5 and 4");
+        assert!(card("n3").1 < card("n4").0, "3 above 4");
+        assert!(card("n2").1 < card("n3").0, "2 above 3");
+    }
+
+    #[test]
+    fn top_puts_the_first_sibling_on_the_line_through_both_ends() {
+        let card = fan(LayoutAlign::Top);
+        assert_level(card("n1").0, card("n2").0, "1 and 2");
+        assert_level(card("n5").0, card("n2").0, "5 and 2");
+        assert!(card("n3").0 > card("n2").1, "3 below 2");
+        assert!(card("n4").0 > card("n3").1, "4 below 3");
+    }
 }

@@ -3,10 +3,12 @@
 
 use crate::{
     AgentChatSettings, AgentKind,
-    agent_panel::{create_session_in_worktree_from, open_chat, store_for},
-    session::{AgentSession, AgentStore, SessionEvent},
+    agent_panel::{chat_roots, create_session_in_worktree_from, open_chat, store_for},
+    scratch_repo::ScratchRepo,
+    session::{AgentSession, AgentStore, RunSettings, SessionEvent},
     turn_history,
 };
+use agent_harness::{PermissionMode, ReasoningLevel};
 use collections::HashMap;
 use editor::Editor;
 use gpui::{
@@ -16,7 +18,7 @@ use gpui::{
 };
 use i18n::t;
 use orchestrator::{
-    Request, Run, Status, TaskResult, TaskSpec, Workflow, requests_directory, take_requests,
+    Request, Run, Status, TaskResult, TaskSettings, TaskSpec, Workflow, requests_directory, take_requests,
     write_result,
 };
 use project::Project;
@@ -52,14 +54,41 @@ pub(crate) struct Driver {
     active: HashMap<String, gpui::EntityId>,
     /// The chat of each task that has one, for messages sent to it.
     chats: HashMap<String, Entity<AgentSession>>,
+    /// Whether the tasks work in worktrees of the run's scratchpad (see [`ScratchRepo`]) rather
+    /// than of the project's repository. Decided before the first task starts.
+    in_scratch: Option<bool>,
+    /// Where the tasks will work is being decided (and the project copied into the scratchpad
+    /// if it comes to that); no task starts until it is.
+    preparing: bool,
+    /// Why the project could not be copied into the scratchpad: every task fails with it.
+    snapshot_error: Option<String>,
+    /// The files of each running task that merging what it builds on left with conflict
+    /// markers, for it to resolve.
+    conflicted: HashMap<String, Vec<String>>,
+    /// Messages for each running task, given to it when its current turn ends (see
+    /// [`Self::turn_ended`]): sent to a busy chat they would only be queued, and the task would
+    /// count as done before reading them.
+    inbox: HashMap<String, Vec<String>>,
+    /// How many turns each running task took to read its messages, at most [`MESSAGE_TURNS`].
+    message_turns: HashMap<String, u32>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// The most extra turns a task takes to read messages, so tasks cannot keep each other going.
+const MESSAGE_TURNS: u32 = 3;
 
 pub(crate) fn show(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>) {
     workspace.show_toast(
         Toast::new(NotificationId::unique::<WorkflowToast>(), message).autohide(),
         cx,
     );
+}
+
+/// A run started from a diagram tells how it goes on the diagram's canvas, not in toasts.
+fn reported_on_canvas(run: &Run) -> bool {
+    run.source
+        .as_deref()
+        .is_some_and(|source| source.starts_with("diagram:"))
 }
 
 pub(crate) fn runs_directory() -> PathBuf {
@@ -80,6 +109,39 @@ pub(crate) fn agent_named(name: &str) -> Option<AgentKind> {
         "codex" => Some(AgentKind::Codex),
         "opencode" => Some(AgentKind::Opencode),
         _ => None,
+    }
+}
+
+/// Puts the task's own model, effort, permission and options on the chat made for it, before
+/// its prompt is sent: model and effort are launch flags. A value the agent does not know is
+/// left out, and so is what the task does not set. Not remembered as the default of new chats.
+fn apply_task_settings(session: &Entity<AgentSession>, task: &TaskSettings, cx: &mut App) {
+    if task.is_empty() {
+        return;
+    }
+    session.update(cx, |session, cx| {
+        session.pin_settings(|settings| task_run_settings(task, settings), cx)
+    });
+}
+
+/// `settings` with what `task` sets, as [`apply_task_settings`] applies it.
+pub(crate) fn task_run_settings(task: &TaskSettings, settings: &mut RunSettings) {
+    fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+        serde_json::from_value(serde_json::Value::String(text.to_string())).ok()
+    }
+    if let Some(model) = task.model.as_ref().filter(|model| !model.is_empty()) {
+        settings.model = Some(model.clone());
+    }
+    if let Some(effort) = task.effort.as_deref().and_then(parse::<ReasoningLevel>) {
+        settings.reasoning = Some(effort);
+    }
+    if let Some(permission) = task.permission.as_deref().and_then(parse::<PermissionMode>) {
+        settings.permission = permission;
+    }
+    for (option, choice) in &task.options {
+        settings
+            .options
+            .insert(option.clone(), serde_json::Value::String(choice.clone()));
     }
 }
 
@@ -108,6 +170,61 @@ fn task_prompt(run: &Run, id: &str, run_path: &Path, command: &Path) -> String {
             prompt.push_str(&format!("## Task `{dependency}`\n{}\n\n", result.summary.trim()));
         }
     }
+    if let Some((from, result, round)) = run.loop_feedback(id) {
+        prompt.push_str(&format!(
+            "This is round {round} of a loop in the workflow: the tasks from you through task \
+             `{from}` run again, and your working directory holds the code as `{from}` left it. \
+             What `{from}` said at the end of the last round:\n\n## Task `{from}`\n{}\n\n",
+            result.summary.trim()
+        ));
+    }
+    if let Some((repeat, round)) = run.closing_round(id) {
+        let rounds = repeat.rounds();
+        if round < rounds {
+            prompt.push_str(&format!(
+                "You close round {round} of at most {rounds} of a loop: when you are done, the \
+                 tasks from `{}` through you run again with your final reply as feedback.",
+                repeat.to
+            ));
+            let stop_when = repeat.stop_when.trim();
+            if !stop_when.is_empty() {
+                prompt.push_str(&format!(
+                    " If no other round is needed, include `{stop_when}` in your final reply."
+                ));
+            }
+            prompt.push_str("\n\n");
+        } else {
+            prompt.push_str(&format!(
+                "You close the last round ({round} of {rounds}) of a loop: the workflow goes on \
+                 after you.\n\n"
+            ));
+        }
+    }
+    let failures = run.failed_before(id);
+    if !failures.is_empty() {
+        prompt.push_str(
+            "These tasks of the workflow ran before you and failed; their changes are not in your \
+             working directory. Take it into account:\n\n",
+        );
+        for (earlier, error) in failures {
+            prompt.push_str(&format!("## Task `{earlier}` failed\n{}\n\n", error.trim()));
+        }
+    }
+    let siblings = run.workflow.siblings(id);
+    if !siblings.is_empty() && !task.coordinator {
+        let (command, run_path) = (command.display(), run_path.display());
+        let names: Vec<String> = siblings.iter().map(|sibling| format!("`{sibling}`")).collect();
+        prompt.push_str(&format!(
+            "Other tasks of this workflow may be working at the same time as you: {}. Each of \
+             you works in a copy of its own, so you cannot overwrite each other's files; your \
+             work is merged afterwards. When you change something another task likely touches \
+             too (rename a function, move a file, change a shared type), tell it, then carry on \
+             without waiting for a reply:\n\
+             - `{command} message {run_path} --from {id} --to TASK --text \"...\"` sends a message to a running task.\n\
+             - `{command} status {run_path}` shows every task and its state.\n\n",
+            names.join(", ")
+        ));
+    }
     if task.coordinator {
         let (command, run_path) = (command.display(), run_path.display());
         prompt.push_str(&format!(
@@ -126,12 +243,116 @@ fn task_prompt(run: &Run, id: &str, run_path: &Path, command: &Path) -> String {
     prompt
 }
 
+/// The folder a run copies or branches from: the project's first folder. `None` with no folder
+/// open (the chats then fall back to the home folder) or when the folder is the home folder or
+/// the root of the disk, too big to copy: the tasks then start in an empty scratchpad.
+fn project_folder(project: &Entity<Project>, cx: &App) -> Option<PathBuf> {
+    let folder = project
+        .read(cx)
+        .visible_worktrees(cx)
+        .next()
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())?;
+    is_project_folder(&folder).then_some(folder)
+}
+
+fn is_project_folder(folder: &Path) -> bool {
+    folder.parent().is_some() && folder != paths::home_dir().as_path()
+}
+
+/// When a turn of task `id` ends: the messages left for it, as the prompt of one more turn, while
+/// it has had fewer than [`MESSAGE_TURNS`] such turns. `None` means the task is done, and its
+/// inbox and count are cleared.
+fn next_message_turn(
+    inbox: &mut HashMap<String, Vec<String>>,
+    turns: &mut HashMap<String, u32>,
+    id: &str,
+) -> Option<String> {
+    let taken = turns.get(id).copied().unwrap_or(0);
+    let messages = inbox.remove(id).filter(|messages| !messages.is_empty());
+    match messages {
+        Some(messages) if taken < MESSAGE_TURNS => {
+            turns.insert(id.to_string(), taken + 1);
+            Some(format!(
+                "{}\n\n---\n\nTake these messages into account in your work, then end with \
+                 your final report again.",
+                messages.join("\n\n---\n\n")
+            ))
+        }
+        _ => {
+            turns.remove(id);
+            None
+        }
+    }
+}
+
+/// What a task whose start merged conflicting results is told first: the files with conflict
+/// markers, and the tasks whose work met there.
+fn conflict_note(run: &Run, id: &str, files: &[String]) -> String {
+    let tasks: Vec<String> = run
+        .dependency_results(id)
+        .into_iter()
+        .map(|(dependency, _)| format!("`{dependency}`"))
+        .collect();
+    let files: Vec<String> = files.iter().map(|file| format!("`{file}`")).collect();
+    format!(
+        "Before your task: the tasks {} worked in parallel and changed the same lines, so merging \
+         their work left conflict markers (<<<<<<<, =======, >>>>>>>) in {}. Resolve them first, \
+         keeping what each task meant (their reports are below), and remove every marker: the \
+         task fails if one is left.\n\n",
+        tasks.join(", "),
+        files.join(", ")
+    )
+}
+
 /// The command that comes with Crab for coordinators, next to its own executable.
 fn workflow_command() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|executable| Some(executable.parent()?.join("crab-workflow")))
         .unwrap_or_else(|| PathBuf::from("crab-workflow"))
+}
+
+/// What a finished run says: how many tasks were done, failed and never started, then why the
+/// first failed task (in the workflow's order) failed, and how many more did.
+fn ended_message(run: &Run) -> String {
+    let (done, total) = run.progress();
+    let failures: Vec<(&str, &str)> = run
+        .workflow
+        .tasks
+        .iter()
+        .filter_map(|task| {
+            let state = run.states.get(&task.id)?;
+            (state.status == Status::Failed)
+                .then(|| (task.id.as_str(), state.error.as_deref().unwrap_or_default()))
+        })
+        .collect();
+    let mut message = t!(
+        "Workflow '{name}' ended: {done} of {total} tasks done, {failed} failed, {stuck} never started",
+        name = run.workflow.name.clone(),
+        done = done,
+        total = total,
+        failed = failures.len(),
+        stuck = run.stuck().len()
+    )
+    .to_string();
+    if let Some((task, error)) = failures.first() {
+        message.push_str(". ");
+        message.push_str(
+            &t!(
+                "Task '{task}' failed: {error}",
+                task = task.to_string(),
+                error = error.to_string()
+            )
+            .to_string(),
+        );
+        if failures.len() > 1 {
+            message.push(' ');
+            message.push_str(
+                &t!("({count} more failed)", count = failures.len() - 1).to_string(),
+            );
+        }
+    }
+    message
 }
 
 fn truncated(text: &str) -> String {
@@ -246,9 +467,13 @@ pub(crate) fn run_workflow(
 /// available, and says so. Returns `None`, with a toast saying why, when an agent is missing.
 pub(crate) fn start_new_run(
     workspace: &mut Workspace,
-    run: Run,
+    mut run: Run,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<Driver>> {
+    run.started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs());
     if let Some(task) = run
         .workflow
         .tasks
@@ -267,18 +492,20 @@ pub(crate) fn start_new_run(
         return None;
     }
     let run_path = runs_directory().join(format!("{}.json", uuid::Uuid::new_v4()));
-    let total = run.workflow.tasks.len();
-    let name = run.workflow.name.clone();
-    show(
-        workspace,
-        t!(
-            "Workflow '{name}' started: {total} tasks",
-            name = name,
-            total = total
-        )
-        .to_string(),
-        cx,
-    );
+    if !reported_on_canvas(&run) {
+        let total = run.workflow.tasks.len();
+        let name = run.workflow.name.clone();
+        show(
+            workspace,
+            t!(
+                "Workflow '{name}' started: {total} tasks",
+                name = name,
+                total = total
+            )
+            .to_string(),
+            cx,
+        );
+    }
     Some(start_driver(workspace, run, run_path, cx))
 }
 
@@ -341,6 +568,12 @@ fn start_driver(
         workspace: weak,
         active: HashMap::default(),
         chats: HashMap::default(),
+        in_scratch: None,
+        preparing: false,
+        snapshot_error: None,
+        conflicted: HashMap::default(),
+        inbox: HashMap::default(),
+        message_turns: HashMap::default(),
         _subscriptions: Vec::new(),
     });
     if !cx.has_global::<Drivers>() {
@@ -349,8 +582,14 @@ fn start_driver(
     cx.global_mut::<Drivers>().0.push(driver.clone());
     driver.update(cx, |driver, cx| {
         driver.advance(cx);
-        // Only a workflow with a coordinator is asked for things while it runs.
-        if driver.run.workflow.tasks.iter().any(|task| task.coordinator) {
+        // Only a workflow with a coordinator, or with tasks that run side by side and may
+        // message each other, is asked for things while it runs.
+        let workflow = &driver.run.workflow;
+        if workflow
+            .tasks
+            .iter()
+            .any(|task| task.coordinator || !workflow.siblings(&task.id).is_empty())
+        {
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(REQUEST_INTERVAL).await;
@@ -365,11 +604,19 @@ fn start_driver(
     driver
 }
 
-/// How often the requests a coordinator left are looked at.
+/// How often the requests tasks left are looked at.
 const REQUEST_INTERVAL: Duration = Duration::from_secs(2);
 
 impl Driver {
+    /// Where the run is saved.
+    pub(crate) fn run_path(&self) -> &Path {
+        &self.run_path
+    }
+
     fn toast(&self, message: String, cx: &mut Context<Self>) {
+        if reported_on_canvas(&self.run) {
+            return;
+        }
         self.workspace
             .update(cx, |workspace, cx| show(workspace, message, cx))
             .log_err();
@@ -380,8 +627,48 @@ impl Driver {
         cx.notify();
     }
 
-    /// Starts every task that may start, and says so when nothing more can happen.
+    /// Sets what the user wrote about the run, and saves it.
+    pub(crate) fn set_note(&mut self, note: Option<String>, cx: &mut Context<Self>) {
+        self.run.note = note;
+        self.save(cx);
+    }
+
+    /// Ends the run at the user's request: the running agents are stopped and nothing more
+    /// starts (see [`Run::stop`]).
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.run.is_finished() {
+            return;
+        }
+        let running: Vec<Entity<AgentSession>> = self
+            .chats
+            .iter()
+            .filter(|(id, _)| self.run.status(id) == Some(Status::Running))
+            .map(|(_, session)| session.clone())
+            .collect();
+        self.run.stop();
+        // Their chats stopping late must not count as failures of their own.
+        self.active.clear();
+        self.inbox.clear();
+        self.message_turns.clear();
+        for session in running {
+            session.update(cx, |session, cx| session.stop(cx));
+        }
+        self.save(cx);
+        self.toast(ended_message(&self.run), cx);
+    }
+
+    /// Starts every task that may start, and says so when nothing more can happen. Before the
+    /// first one it decides where tasks work (see [`Self::prepare`]).
     fn advance(&mut self, cx: &mut Context<Self>) {
+        // A stopped run said it ended when it was stopped.
+        if self.run.stopped {
+            self.save(cx);
+            return;
+        }
+        if !self.run.ready().is_empty() && self.needs_preparing() {
+            self.prepare(cx);
+            return;
+        }
         let ready: Vec<TaskSpec> = self.run.ready().into_iter().cloned().collect();
         for task in ready {
             if self.run.start(&task.id).is_ok() {
@@ -390,26 +677,8 @@ impl Driver {
         }
         self.save(cx);
         if self.run.is_finished() {
-            let (done, total) = self.run.progress();
-            let failed = self
-                .run
-                .states
-                .values()
-                .filter(|state| state.status == Status::Failed)
-                .count();
-            let stuck = self.run.stuck().len();
-            self.toast(
-                t!(
-                    "Workflow '{name}' ended: {done} of {total} tasks done, {failed} failed, {stuck} never started",
-                    name = self.run.workflow.name.clone(),
-                    done = done,
-                    total = total,
-                    failed = failed,
-                    stuck = stuck
-                )
-                .to_string(),
-                cx,
-            );
+            // One toast at a time: this one replaces a failure's, so it says why itself.
+            self.toast(ended_message(&self.run), cx);
         }
     }
 
@@ -428,13 +697,23 @@ impl Driver {
                         outcome
                     }
                 }
-                Ok(Request::Message { to, text }) => match self.chats.get(&to) {
-                    Some(chat) if self.run.status(&to) == Some(Status::Running) => {
-                        chat.update(cx, |chat, cx| chat.send_message(text, cx));
+                Ok(Request::Message { to, text, from }) => {
+                    if self.chats.contains_key(&to)
+                        && self.run.status(&to) == Some(Status::Running)
+                    {
+                        let text = match from {
+                            Some(from) => format!(
+                                "Message from task `{from}` of the workflow, which works in \
+                                 parallel with you (no reply needed unless it asks):\n\n{text}"
+                            ),
+                            None => text,
+                        };
+                        self.inbox.entry(to).or_default().push(text);
                         Ok(())
+                    } else {
+                        Err(format!("task `{to}` is not running"))
                     }
-                    _ => Err(format!("task `{to}` is not running")),
-                },
+                }
             };
             write_result(&path, &outcome);
         }
@@ -448,13 +727,31 @@ impl Driver {
             self.fail(&task.id, "the agent is not available".into(), cx);
             return;
         };
-        let commits: Vec<String> = self
+        // A task a loop went back to starts from what the loop's last task left, which already
+        // holds what it builds on: merging those again changes nothing.
+        let mut commits: Vec<String> = self
             .run
-            .dependency_results(&task.id)
+            .loop_feedback(&task.id)
+            .map(|(_, result, _)| result.commit.clone())
             .into_iter()
-            .map(|(_, result)| result.commit.clone())
             .collect();
+        for (_, result) in self.run.dependency_results(&task.id) {
+            if !commits.contains(&result.commit) {
+                commits.push(result.commit.clone());
+            }
+        }
         let prompt = task_prompt(&self.run, &task.id, &self.run_path, &workflow_command());
+        if self.in_scratch == Some(true) {
+            match (self.run.scratch_base.clone(), self.snapshot_error.clone()) {
+                (Some(base), _) => self.launch_in_scratch(task, kind, prompt, base, commits, cx),
+                (None, error) => self.fail(
+                    &task.id,
+                    error.unwrap_or_else(|| "the project was not copied yet".into()),
+                    cx,
+                ),
+            }
+            return;
+        }
         let creating = create_session_in_worktree_from(
             self.project.clone(),
             self.store.clone(),
@@ -464,11 +761,173 @@ impl Driver {
         );
         cx.spawn(async move |this, cx| {
             let created = creating.await;
-            this.update(cx, |this, cx| match created {
-                Ok(session) => this.watch(task, prompt, session, cx),
-                Err(error) => this.fail(&task.id, format!("{error:#}"), cx),
+            this.update(cx, |this, cx| this.created(task, prompt, created, cx))
+                .log_err();
+        })
+        .detach();
+    }
+
+    /// Starts the task in the chat made for it. When merging what it builds on conflicted, the
+    /// task resolves the conflicts first: it is told which files hold markers, and it fails if
+    /// it leaves any (see [`Self::record_result`]).
+    fn created(
+        &mut self,
+        task: TaskSpec,
+        prompt: String,
+        created: anyhow::Result<(Entity<AgentSession>, Vec<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        // The run was stopped while the chat was being made: it never gets the prompt.
+        if self.run.status(&task.id) != Some(Status::Running) {
+            return;
+        }
+        match created {
+            Ok((session, conflicted)) => {
+                apply_task_settings(&session, &task.settings, cx);
+                let prompt = if conflicted.is_empty() {
+                    self.conflicted.remove(&task.id);
+                    prompt
+                } else {
+                    let note = conflict_note(&self.run, &task.id, &conflicted);
+                    self.conflicted.insert(task.id.clone(), conflicted);
+                    format!("{note}{prompt}")
+                };
+                self.watch(task, prompt, session, cx)
+            }
+            Err(error) => self.fail(&task.id, format!("{error:#}"), cx),
+        }
+    }
+
+    /// Whether tasks still wait for [`Self::prepare`].
+    fn needs_preparing(&self) -> bool {
+        match self.in_scratch {
+            None => true,
+            Some(true) => self.run.scratch_base.is_none() && self.snapshot_error.is_none(),
+            Some(false) => false,
+        }
+    }
+
+    fn scratch(&self) -> ScratchRepo {
+        ScratchRepo::new(
+            orchestrator::scratch_root(paths::data_dir()).join(orchestrator::scratch_key(
+                self.run.source.as_deref(),
+                &self.run_path,
+            )),
+        )
+    }
+
+    fn run_name(&self) -> String {
+        self.run_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "run".into())
+    }
+
+    /// Decides, once per run, where its tasks work, then starts them. A project whose folder has
+    /// a git commit (asked of git on disk: the app's view of the repository may still be loading)
+    /// gives worktrees of its own repository. Otherwise, or with no folder open, the project is
+    /// copied into the run's scratchpad and the tasks work there; a run resumed from a scratchpad
+    /// stays in it. A copy that fails fails the tasks that were to start, with its reason.
+    fn prepare(&mut self, cx: &mut Context<Self>) {
+        if self.preparing {
+            return;
+        }
+        self.preparing = true;
+        let resumed = self.run.scratch_base.is_some();
+        let scratch = self.scratch();
+        let project = project_folder(&self.project, cx);
+        let deciding = cx.background_spawn(async move {
+            if resumed {
+                return Ok(Some(None));
+            }
+            if let Some(project) = &project
+                && turn_history::run_git(project, None, &["rev-parse", "--verify", "--quiet", "HEAD"])
+                    .await
+                    .is_ok()
+            {
+                return Ok(None);
+            }
+            scratch.snapshot(project.as_deref()).await.map(|base| Some(Some(base)))
+        });
+        cx.spawn(async move |this, cx| {
+            // `None`: the project's repository; `Some(base)`: the scratchpad, copied at `base`
+            // (`None` for a resumed run, which has its base already).
+            let decided: anyhow::Result<Option<Option<String>>> = deciding.await;
+            this.update(cx, |this, cx| {
+                this.preparing = false;
+                match decided {
+                    Ok(None) => this.in_scratch = Some(false),
+                    Ok(Some(base)) => {
+                        this.in_scratch = Some(true);
+                        if let Some(base) = base {
+                            this.run.scratch_base = Some(base);
+                        }
+                    }
+                    Err(error) => {
+                        this.in_scratch = Some(true);
+                        this.snapshot_error = Some(format!("{error:#}"));
+                    }
+                }
+                this.advance(cx);
             })
             .log_err();
+        })
+        .detach();
+    }
+
+    /// [`Self::launch`] in the scratchpad: a worktree from the first result the task builds on
+    /// (else the snapshot), with the other results merged in.
+    fn launch_in_scratch(
+        &mut self,
+        task: TaskSpec,
+        kind: AgentKind,
+        prompt: String,
+        snapshot: String,
+        commits: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let scratch = self.scratch();
+        let run_name = self.run_name();
+        let store = self.store.clone();
+        let project_root = chat_roots(&self.project, cx)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| paths::home_dir().clone());
+        let prompt = if project_folder(&self.project, cx).is_some() {
+            format!(
+                "Your working directory is a copy of the project made for this workflow; what \
+                 you change there does not reach the project itself.\n\n{prompt}"
+            )
+        } else {
+            format!(
+                "Your working directory is a folder made for this workflow; it holds only what \
+                 the tasks before you left there.\n\n{prompt}"
+            )
+        };
+        cx.spawn(async move |this, cx| {
+            let created: anyhow::Result<(Entity<AgentSession>, Vec<String>)> = async {
+                let mut commits = commits.into_iter();
+                let base = commits.next().unwrap_or(snapshot);
+                let (path, branch) = scratch.add_worktree(&run_name, &task.id, &base).await?;
+                let conflicted = turn_history::merge_keeping_conflicts(&path, commits).await?;
+                // After merges the chat counts from the merge, so what it leaves descends from
+                // both sides.
+                let base = turn_history::merged_head(&path).await?;
+                let session = store.update(cx, |store, cx| {
+                    store.create_session_in(
+                        kind,
+                        path,
+                        Some(project_root),
+                        Some(branch),
+                        Some(base),
+                        cx,
+                    )
+                });
+                Ok((session, conflicted))
+            }
+            .await;
+            this.update(cx, |this, cx| this.created(task, prompt, created, cx))
+                .log_err();
         })
         .detach();
     }
@@ -487,6 +946,7 @@ impl Driver {
         self.chats.insert(id.clone(), session.clone());
         let chat_id = session.read(cx).metadata().id.clone();
         self.run.set_chat(&id, chat_id).log_err();
+        self.run.set_prompt(&id, prompt.clone()).log_err();
         self.save(cx);
         let subscription = cx.subscribe(&session, move |this, _, event: &SessionEvent, cx| {
             if this.active.get(&id) != Some(&watched.entity_id()) {
@@ -494,9 +954,14 @@ impl Driver {
             }
             match event {
                 SessionEvent::Finished { errored: true } => {
-                    this.fail(&id, "the agent stopped with an error".into(), cx)
+                    // The chat's own error says why, such as an agent that is not installed.
+                    let error = watched
+                        .read(cx)
+                        .last_error()
+                        .unwrap_or_else(|| "the agent stopped with an error".into());
+                    this.fail(&id, error, cx)
                 }
-                SessionEvent::Finished { errored: false } => this.complete(&id, &watched, cx),
+                SessionEvent::Finished { errored: false } => this.turn_ended(&id, &watched, cx),
                 SessionEvent::Stopped => this.fail(&id, "stopped by the user".into(), cx),
                 _ => {}
             }
@@ -505,17 +970,31 @@ impl Driver {
         session.update(cx, |session, cx| session.send_message(prompt, cx));
     }
 
+    /// A turn of task `id` ended well. Messages left for it while it worked are given to it in
+    /// one more turn (up to [`MESSAGE_TURNS`]); otherwise the task is done.
+    fn turn_ended(&mut self, id: &str, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
+        if self.run.status(id) != Some(Status::Running) {
+            return;
+        }
+        match next_message_turn(&mut self.inbox, &mut self.message_turns, id) {
+            Some(text) => session.update(cx, |session, cx| session.send_message(text, cx)),
+            None => self.complete(id, session, cx),
+        }
+    }
+
     /// Saves what the task's worktree holds, so the tasks after it can start from it.
     fn complete(&mut self, id: &str, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
         if self.run.status(id) != Some(Status::Running) {
             return;
         }
         self.active.remove(id);
-        let summary = session
-            .read(cx)
-            .last_reply(cx)
-            .map(|reply| truncated(&reply))
-            .unwrap_or_default();
+        let reply = session.read(cx).last_reply(cx).unwrap_or_default();
+        // Read from the whole reply: the stop words may come after where the summary is cut.
+        let stop = self
+            .run
+            .closing_round(id)
+            .is_some_and(|(repeat, _)| repeat.says_stop(&reply));
+        let summary = truncated(&reply);
         let (worktree, session_id, base) = {
             let metadata = session.read(cx).metadata();
             (
@@ -525,21 +1004,41 @@ impl Driver {
             )
         };
         let id = id.to_string();
+        let conflicted = self.conflicted.remove(&id).unwrap_or_default();
         let saving = cx.background_spawn(async move {
-            turn_history::snapshot_commit(
+            let left = turn_history::still_conflicted(&worktree, &conflicted);
+            anyhow::ensure!(
+                left.is_empty(),
+                "conflict markers are left in {}",
+                left.join(", ")
+            );
+            let commit = turn_history::snapshot_commit(
                 &worktree,
                 &session_id,
                 base.as_deref(),
                 "Result of a workflow task",
             )
-            .await
+            .await?;
+            // Where both commits stay readable once the worktree is gone, for the files the
+            // task changed (see `task_file_changes`).
+            let repository = turn_history::git_common_directory(&worktree).await.log_err();
+            anyhow::Ok((commit, base, repository))
         });
         cx.spawn(async move |this, cx| {
             let saved = saving.await;
             this.update(cx, |this, cx| match saved {
-                Ok(commit) => {
+                Ok((commit, base, repository)) => {
                     this.run
-                        .set_result(&id, TaskResult { commit, summary })
+                        .set_result(
+                            &id,
+                            TaskResult {
+                                commit,
+                                summary,
+                                stop,
+                                base,
+                                repository,
+                            },
+                        )
                         .log_err();
                     this.run.finish(&id).log_err();
                     this.report_progress(cx);
@@ -554,6 +1053,8 @@ impl Driver {
 
     fn fail(&mut self, id: &str, error: String, cx: &mut Context<Self>) {
         self.active.remove(id);
+        self.inbox.remove(id);
+        self.message_turns.remove(id);
         if self.run.fail(id, error.clone()).is_ok() {
             let retrying = self.run.status(id) == Some(Status::Ready);
             self.toast(
@@ -796,6 +1297,38 @@ impl Render for StatusModal {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_task_sets_the_model_effort_permission_and_options_of_its_chat() {
+        let mut settings = RunSettings {
+            model: Some("sonnet".into()),
+            ..RunSettings::default()
+        };
+        task_run_settings(&TaskSettings::default(), &mut settings);
+        assert_eq!(settings.model.as_deref(), Some("sonnet"), "nothing set, nothing changed");
+
+        let task = TaskSettings {
+            model: Some("opus".into()),
+            effort: Some("xhigh".into()),
+            permission: Some("full_access".into()),
+            options: [("agent".to_string(), "build".to_string())].into(),
+        };
+        task_run_settings(&task, &mut settings);
+        assert_eq!(settings.model.as_deref(), Some("opus"));
+        assert_eq!(settings.reasoning, Some(ReasoningLevel::XHigh));
+        assert_eq!(settings.permission, PermissionMode::FullAccess);
+        assert_eq!(settings.options.get("agent"), Some(&serde_json::json!("build")));
+
+        // What the agent doesn't know is left as it was.
+        let unknown = TaskSettings {
+            effort: Some("loud".into()),
+            permission: Some("whatever".into()),
+            ..TaskSettings::default()
+        };
+        task_run_settings(&unknown, &mut settings);
+        assert_eq!(settings.reasoning, Some(ReasoningLevel::XHigh));
+        assert_eq!(settings.permission, PermissionMode::FullAccess);
+    }
+
     fn run() -> Run {
         Run::new(
             Workflow::parse(
@@ -805,6 +1338,178 @@ mod tests {
             .unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_run_that_ended_says_why_its_first_task_failed() {
+        let mut run = run();
+        run.start("api").unwrap();
+        run.fail("api", "This project is not a git repository.").unwrap();
+        assert!(run.is_finished());
+        assert_eq!(
+            ended_message(&run),
+            "Workflow 'w' ended: 0 of 2 tasks done, 1 failed, 1 never started. \
+             Task 'api' failed: This project is not a git repository."
+        );
+
+        let mut two = Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"a\"\nprompt = \"x\"\n\
+                 [[task]]\nid = \"b\"\nprompt = \"y\"\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for id in ["a", "b"] {
+            two.start(id).unwrap();
+            two.fail(id, format!("{id} broke")).unwrap();
+        }
+        assert!(
+            ended_message(&two).ends_with("Task 'a' failed: a broke (1 more failed)"),
+            "{}",
+            ended_message(&two)
+        );
+
+        let mut fine = Run::new(
+            Workflow::parse("name = \"w\"\n[[task]]\nid = \"a\"\nprompt = \"x\"\n").unwrap(),
+        )
+        .unwrap();
+        fine.start("a").unwrap();
+        fine.finish("a").unwrap();
+        assert_eq!(
+            ended_message(&fine),
+            "Workflow 'w' ended: 1 of 1 tasks done, 0 failed, 0 never started"
+        );
+    }
+
+    #[test]
+    fn a_task_after_a_failed_one_is_told_why_it_failed() {
+        let mut run = Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"api\"\nprompt = \"write the api\"\n\
+                 [[task]]\nid = \"report\"\nprompt = \"report\"\nafter = [\"api\"]\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        run.start("api").unwrap();
+        run.fail("api", "tests did not pass").unwrap();
+        let prompt = task_prompt(
+            &run,
+            "report",
+            Path::new("/runs/one.json"),
+            Path::new("/bin/crab-workflow"),
+        );
+        assert!(prompt.contains("## Task `api` failed\ntests did not pass\n"), "{prompt}");
+        assert!(prompt.ends_with("Your task:\nreport"));
+    }
+
+    #[test]
+    fn the_home_folder_and_the_root_are_not_copied_into_a_run() {
+        assert!(!is_project_folder(paths::home_dir()));
+        assert!(!is_project_folder(Path::new("/")));
+        assert!(is_project_folder(&paths::home_dir().join("project")));
+    }
+
+    #[test]
+    fn messages_left_during_a_turn_get_a_turn_of_their_own_a_few_times_at_most() {
+        let mut inbox: HashMap<String, Vec<String>> = HashMap::default();
+        let mut turns = HashMap::default();
+        assert_eq!(next_message_turn(&mut inbox, &mut turns, "ui"), None, "no mail: done");
+
+        for round in 1..=MESSAGE_TURNS {
+            inbox
+                .entry("ui".into())
+                .or_default()
+                .extend([format!("first {round}"), format!("second {round}")]);
+            let prompt = next_message_turn(&mut inbox, &mut turns, "ui").expect("one more turn");
+            assert!(prompt.starts_with(&format!("first {round}\n\n---\n\nsecond {round}")));
+        }
+        inbox.entry("ui".into()).or_default().push("again".into());
+        assert_eq!(
+            next_message_turn(&mut inbox, &mut turns, "ui"),
+            None,
+            "after {MESSAGE_TURNS} extra turns the task is done"
+        );
+        assert!(inbox.is_empty() && turns.is_empty());
+    }
+
+    #[test]
+    fn a_task_that_merged_conflicting_work_is_told_to_resolve_it_first() {
+        let mut run = Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"api\"\nprompt = \"api\"\n\
+                 [[task]]\nid = \"ui\"\nprompt = \"ui\"\n\
+                 [[task]]\nid = \"ship\"\nprompt = \"ship\"\ndepends_on = [\"api\", \"ui\"]\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for id in ["api", "ui"] {
+            run.start(id).unwrap();
+            run.set_result(
+                id,
+                TaskResult {
+                    commit: format!("{id}-1"),
+                    summary: format!("{id} done"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            run.finish(id).unwrap();
+        }
+        let note = conflict_note(&run, "ship", &["src/main.rs".into()]);
+        assert!(note.contains("the tasks `api`, `ui` worked in parallel"), "{note}");
+        assert!(note.contains("conflict markers (<<<<<<<, =======, >>>>>>>) in `src/main.rs`"));
+        // `ship` waits for both: it has no siblings to message.
+        let prompt =
+            task_prompt(&run, "ship", Path::new("/runs/one.json"), Path::new("/bin/crab-workflow"));
+        assert!(!prompt.contains("at the same time"), "{prompt}");
+        assert_eq!(run.workflow.siblings("api"), ["ui"]);
+    }
+
+    #[test]
+    fn the_tasks_of_a_loop_are_told_about_it() {
+        let mut run = Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"write\"\nprompt = \"write\"\n\
+                 [[task]]\nid = \"review\"\nprompt = \"review\"\ndepends_on = [\"write\"]\n\
+                 [[loop]]\nfrom = \"review\"\nto = \"write\"\nrounds = 2\nstop_when = \"LGTM\"\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let prompt_of = |run: &Run, id: &str| {
+            task_prompt(run, id, Path::new("/runs/one.json"), Path::new("/bin/crab-workflow"))
+        };
+        assert_eq!(prompt_of(&run, "write"), "write", "round 1 has no feedback");
+        let finish = |run: &mut Run, id: &str, summary: &str| {
+            run.start(id).unwrap();
+            run.set_result(
+                id,
+                TaskResult {
+                    commit: format!("{id}-1"),
+                    summary: summary.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            run.finish(id).unwrap();
+        };
+        finish(&mut run, "write", "wrote it");
+        let review = prompt_of(&run, "review");
+        assert!(review.contains("round 1 of at most 2"), "{review}");
+        assert!(review.contains("include `LGTM` in your final reply"), "{review}");
+
+        finish(&mut run, "review", "rename the function");
+        let write = prompt_of(&run, "write");
+        assert!(write.contains("This is round 2 of a loop"), "{write}");
+        assert!(write.contains("## Task `review`\nrename the function\n"), "{write}");
+        assert!(write.ends_with("Your task:\nwrite"));
+        finish(&mut run, "write", "renamed");
+        let review = prompt_of(&run, "review");
+        assert!(review.contains("the last round (2 of 2)"), "{review}");
+        assert!(!review.contains("LGTM"), "{review}");
     }
 
     #[test]
@@ -820,6 +1525,7 @@ mod tests {
             TaskResult {
                 commit: "abc".into(),
                 summary: "  POST /login is in src/api.rs  ".into(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -844,7 +1550,12 @@ mod tests {
         let prompt_of = |id: &str| {
             task_prompt(&run, id, Path::new("/runs/one.json"), Path::new("/bin/crab-workflow"))
         };
-        assert_eq!(prompt_of("worker"), "do it");
+        // Side by side with the lead, the worker may message it, but not add tasks.
+        let worker = prompt_of("worker");
+        assert!(!worker.contains("add-task"), "{worker}");
+        assert!(worker.contains("at the same time as you: `lead`"), "{worker}");
+        assert!(worker.contains("message /runs/one.json --from worker --to TASK"), "{worker}");
+        assert!(worker.ends_with("Your task:\ndo it"));
         let lead = prompt_of("lead");
         assert!(lead.contains("/bin/crab-workflow status /runs/one.json"));
         assert!(lead.contains("add-task /runs/one.json --id ID"));

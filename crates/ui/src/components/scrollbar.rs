@@ -1420,8 +1420,9 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                 {
                     const MAXIMUM_OPACITY: f32 = 0.7;
                     let (thumb_base_color, hovered) = match thumb_state {
+                        // A dragged thumb stays as plain as a hovered one: the pointer is on it.
                         ThumbState::Dragging(dragged_axis, _) if dragged_axis == axis => {
-                            (colors.scrollbar_thumb_active_background, false)
+                            (colors.scrollbar_thumb_active_background, true)
                         }
                         ThumbState::Hover(hovered_axis) if hovered_axis == axis => {
                             (colors.scrollbar_thumb_hover_background, true)

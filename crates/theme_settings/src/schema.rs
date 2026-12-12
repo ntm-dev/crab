@@ -260,10 +260,13 @@ pub fn theme_colors_refinement(
         .scrollbar_thumb_hover_background
         .as_ref()
         .and_then(|color| try_parse_color(color).ok());
+    // A theme without a color for the dragged thumb gets its hovered one: the thumb is grabbed
+    // from under the pointer, so it must not fade back to its resting color.
     let scrollbar_thumb_active_background = this
         .scrollbar_thumb_active_background
         .as_ref()
         .and_then(|color| try_parse_color(color).ok())
+        .or(scrollbar_thumb_hover_background)
         .or(scrollbar_thumb_background);
     let scrollbar_thumb_border = this
         .scrollbar_thumb_border

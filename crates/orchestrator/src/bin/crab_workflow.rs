@@ -50,7 +50,9 @@ fn run(arguments: Vec<String>) -> Result<()> {
                     .map(|count| count.parse().context("--retries is a number"))
                     .transpose()?
                     .unwrap_or(0),
+                after: Vec::new(),
                 coordinator: false,
+                settings: Default::default(),
             };
             send(&run_file, &Request::AddTask { task })
         }
@@ -61,6 +63,7 @@ fn run(arguments: Vec<String>) -> Result<()> {
                 &Request::Message {
                     to: options.required("to")?,
                     text: options.required("text")?,
+                    from: options.get("from"),
                 },
             )
         }
@@ -74,11 +77,13 @@ fn status(run_file: &Path) -> Result<()> {
     println!("workflow \"{}\": {done} of {total} tasks done", run.workflow.name);
     for task in &run.workflow.tasks {
         let state = &run.states[&task.id];
-        let waits = if task.depends_on.is_empty() {
-            String::new()
-        } else {
-            format!(" (waits for {})", task.depends_on.join(", "))
-        };
+        let mut waits = String::new();
+        if !task.depends_on.is_empty() {
+            waits.push_str(&format!(" (waits for {})", task.depends_on.join(", ")));
+        }
+        if !task.after.is_empty() {
+            waits.push_str(&format!(" (runs after {}, even failed)", task.after.join(", ")));
+        }
         let error = state
             .error
             .as_ref()

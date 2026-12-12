@@ -1,5 +1,6 @@
 {
   "%b %-d, %-I:%M %p": "%-d thg %-m, %H:%M",
+  "({count} more failed)": "(thêm {count} tác vụ thất bại)",
   "/{name} only works in Claude Code in the terminal.": "/{name} chỉ hoạt động trong Claude Code trên terminal.",
   "A chat is already being created in a new worktree.": "Đang tạo một cuộc trò chuyện trong worktree mới.",
   "Add to favorites": "Thêm vào mục yêu thích",

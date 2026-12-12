@@ -9,16 +9,16 @@ use crate::{
     color_picker::{ColorPicker, ColorPickerEvent, NEUTRAL_PRESETS, color_face, hex_of},
     style::{
         BACKGROUND_PRESETS, COLOR_PRESETS, CONTROL_SEPARATOR_WIDTH, INSPECTOR_PADDING,
-        INSPECTOR_WIDTH, NODE_ICON_TILE_BACKGROUND_FACTOR, Palette, SWATCH_SIZE,
+        NODE_ICON_TILE_BACKGROUND_FACTOR, Palette, SWATCH_SIZE,
     },
     view::{DiagramView, NodeCard},
 };
 use gpui::{
-    Bounds, Context, Entity, Hsla, MouseDownEvent, Pixels, Rgba, Stateful, Subscription, Window,
+    Bounds, ClickEvent, Context, Entity, Hsla, MouseDownEvent, Pixels, Rgba, Stateful, Subscription, Window,
     anchored, canvas, deferred,
 };
-use i18n::t;
-use orchestrator::{DiagramSettings, Node, is_valid_color};
+use i18n::{t, tc};
+use orchestrator::{DiagramSettings, LayoutAlign, Node, is_valid_color};
 use std::{cell::Cell, rc::Rc};
 use ui::{Switch, SwitchLabelPosition, ToggleState, Tooltip, prelude::*};
 
@@ -99,8 +99,8 @@ pub(crate) enum PickerTarget {
 pub(crate) struct OpenPicker {
     pub(crate) target: PickerTarget,
     pub(crate) picker: Entity<ColorPicker>,
-    /// Where the swatch is, as last drawn: a press on it is not "outside" the picker, it is the
-    /// button that closes it.
+    /// Where the swatch and its label are, as last drawn: a press on them is not "outside" the
+    /// picker, they are the button that closes it.
     anchor: Rc<Cell<Bounds<Pixels>>>,
     _subscription: Subscription,
 }
@@ -228,59 +228,44 @@ fn icon_cell(
         })
 }
 
-/// A labeled row of choices.
-pub(crate) fn choice_row(
-    label: SharedString,
-    choices: impl IntoIterator<Item = impl IntoElement>,
-) -> Div {
-    v_flex()
-        .gap(px(INSPECTOR_PADDING / 2.))
-        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap(px(INSPECTOR_PADDING / 2.))
-                .children(choices),
-        )
-}
-
 /// A choice button with its label right after it, the bottom of the button level with the
-/// bottom of the text.
+/// bottom of the text. A click on the label does what a click on the button does
+/// (`on_click`). While the button's popover is open, `anchor` gets the bounds of the whole row,
+/// so a press on the label is not "outside" the popover: it closes it by its click alone.
 pub(crate) fn inline_choice(
+    label_id: String,
     label: SharedString,
     choice: impl IntoElement,
-    reset: impl IntoElement,
+    anchor: Option<Rc<Cell<Bounds<Pixels>>>>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    h_flex()
+    let selector = label_id.clone();
+    let row = h_flex()
+        .relative()
         .items_end()
         .gap(px(INSPECTOR_PADDING / 2.))
         .child(choice)
-        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-        .child(reset)
+        .child(
+            div()
+                .id(SharedString::from(label_id))
+                .debug_selector(move || selector.clone())
+                .cursor_pointer()
+                .on_click(on_click)
+                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
+        );
+    match anchor {
+        Some(measured) => row.child(
+            canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {})
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        ),
+        None => row,
+    }
 }
 
 impl DiagramView {
-    /// A small button that puts the color of `target` back to the default (none). Dimmed and
-    /// inert while it already is.
-    pub(crate) fn reset_color_button(
-        &self,
-        id: &'static str,
-        target: PickerTarget,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let is_set = self.color_of(&target).is_some();
-        div().debug_selector(move || id.to_string()).child(
-            IconButton::new(id, IconName::RotateCcw)
-                .icon_size(IconSize::XSmall)
-                .disabled(!is_set)
-                .tooltip(Tooltip::text(t!("Reset to default")))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.apply_color(&target, None, cx);
-                    view.close_picker(cx);
-                })),
-        )
-    }
-
     /// Applies `change` to the diagram's settings, if it changes them.
     pub(crate) fn change_settings(
         &mut self,
@@ -295,9 +280,13 @@ impl DiagramView {
         self.edit(|diagram| diagram.settings = settings, cx);
     }
 
+    /// Opens or closes the settings; opening them closes the run history (see
+    /// [`DiagramView::toggle_history`]).
     pub(crate) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.editing.settings_open = !self.editing.settings_open;
-        if !self.editing.settings_open {
+        if self.editing.settings_open {
+            self.close_history(cx);
+        } else {
             self.close_settings_picker();
         }
         cx.notify();
@@ -375,6 +364,9 @@ impl DiagramView {
             return;
         }
         self.editing.icon_grid = None;
+        // The colors picked in this picker are a step of their own, apart from the last one's.
+        self.editing.history.break_merge();
+        let is_set = self.color_of(&target).is_some();
         let initial = self
             .color_of(&target)
             .and_then(parse_color)
@@ -394,7 +386,9 @@ impl DiagramView {
                 | PickerTarget::DefaultNodeBackground
         );
         let picker = cx.new(|cx| {
-            ColorPicker::new(initial, presets, window, cx).with_alpha(with_alpha, window, cx)
+            ColorPicker::new(initial, presets, window, cx)
+                .with_alpha(with_alpha, window, cx)
+                .resettable(is_set)
         });
         let owner = target.clone();
         let subscription = cx.subscribe(&picker, move |view, _, event: &ColorPickerEvent, cx| {
@@ -417,8 +411,20 @@ impl DiagramView {
     }
 
     /// Puts `color` where `target` says, through [`DiagramView::edit`]: drawn at once, saved
-    /// once the picking has paused.
+    /// once the picking has paused. Every color picked while the picker stays open undoes as
+    /// one step.
     fn apply_color(&mut self, target: &PickerTarget, color: Option<String>, cx: &mut Context<Self>) {
+        self.merging(format!("color:{target:?}"), |view| {
+            view.apply_color_now(target, color, cx)
+        });
+    }
+
+    fn apply_color_now(
+        &mut self,
+        target: &PickerTarget,
+        color: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         match target {
             PickerTarget::Background => {
                 self.change_settings(|settings| settings.background = color, cx)
@@ -435,8 +441,32 @@ impl DiagramView {
     }
 
     /// A swatch showing the current color of `target` (a checkerboard for the default) that
-    /// opens the color picker in a popover under it.
+    /// opens the color picker in a popover under it, with `label` after it. A click on the
+    /// label opens the picker too.
     pub(crate) fn color_button(
+        &self,
+        id: &'static str,
+        target: PickerTarget,
+        label: SharedString,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let toggled = target.clone();
+        let on_label = cx.listener(move |view, _, window, cx| {
+            view.toggle_picker(toggled.clone(), window, cx)
+        });
+        let anchor = self
+            .editing
+            .picker
+            .as_ref()
+            .filter(|open| open.target == target)
+            .map(|open| open.anchor.clone());
+        let swatch = self.swatch(id, target, palette, cx);
+        inline_choice(format!("{id}-label"), label, swatch, anchor, on_label)
+    }
+
+    /// The swatch of [`Self::color_button`], with the picker under it while it is open.
+    fn swatch(
         &self,
         id: &'static str,
         target: PickerTarget,
@@ -473,16 +503,9 @@ impl DiagramView {
         let Some(open) = open else {
             return wrapper;
         };
-        let measured = open.anchor.clone();
+        // The row around the swatch measures the anchor (see `inline_choice`).
         let anchor = open.anchor.clone();
         wrapper
-            .child(
-                canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {})
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
-            )
             .child(
                 // An absolute element with no offset would sit after the swatch, in the flow.
                 div().absolute().top(px(SWATCH_SIZE + 4.)).left_0().child(
@@ -524,8 +547,30 @@ impl DiagramView {
     }
 
     /// A button showing the icon of node `id` (a crossed circle for none) that opens a grid of
-    /// every icon in a popover under it. The first cell is "No icon".
+    /// every icon in a popover under it, with `label` after it. The first cell is "No icon". A
+    /// click on the label opens the grid too.
     pub(crate) fn icon_button(
+        &self,
+        id: &str,
+        current: Option<IconName>,
+        label: SharedString,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let on_label = cx.listener(|view, _, window, cx| view.toggle_icon_grid(window, cx));
+        let anchor = self.editing.icon_grid.clone();
+        let button = self.icon_grid_button(id, current, palette, cx);
+        inline_choice(
+            "diagram-inspector-icon-label".into(),
+            label,
+            button,
+            anchor,
+            on_label,
+        )
+    }
+
+    /// The button of [`Self::icon_button`], with the grid under it while it is open.
+    fn icon_grid_button(
         &self,
         id: &str,
         current: Option<IconName>,
@@ -545,7 +590,6 @@ impl DiagramView {
         let Some(anchor) = open else {
             return wrapper;
         };
-        let measured = anchor.clone();
 
         let cell = |index: usize, icon: Option<IconName>, cx: &mut Context<Self>| {
             let node_id = id.to_string();
@@ -591,14 +635,8 @@ impl DiagramView {
             .gap(px(ICON_GRID_GAP))
             .overflow_y_scroll()
             .children(rows);
+        // The row around the button measures the anchor (see `inline_choice`).
         wrapper
-            .child(
-                canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {})
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
-            )
             .child(
                 div().absolute().top(px(SWATCH_SIZE + 4.)).left_0().child(
                     deferred(
@@ -636,41 +674,78 @@ impl DiagramView {
             return None;
         }
         let settings = &self.diagram.settings;
+        // Each color's name right after its swatch, as in a node's inspector.
         let background = self.color_button(
             "diagram-setting-background",
             PickerTarget::Background,
+            t!("Background"),
             palette,
             cx,
         );
         let node_color = self.color_button(
             "diagram-setting-node-color",
             PickerTarget::DefaultNodeColor,
+            t!("Default node color"),
             palette,
             cx,
         );
-
         let node_background = self.color_button(
             "diagram-setting-node-background",
             PickerTarget::DefaultNodeBackground,
+            t!("Default node background"),
             palette,
             cx,
         );
 
-        let reset_background = self.reset_color_button(
-            "diagram-setting-background-reset",
-            PickerTarget::Background,
-            cx,
-        );
-        let reset_node_color = self.reset_color_button(
-            "diagram-setting-node-color-reset",
-            PickerTarget::DefaultNodeColor,
-            cx,
-        );
-        let reset_node_background = self.reset_color_button(
-            "diagram-setting-node-background-reset",
-            PickerTarget::DefaultNodeBackground,
-            cx,
-        );
+        // Three icon buttons in one group, the label after it. A click lines the nodes up
+        // that way right away.
+        let chosen_align = settings.layout_align;
+        let align_buttons: Vec<Div> = [
+            (LayoutAlign::Top, "top", IconName::AlignNodesTop, tc!("align", "Top")),
+            (
+                LayoutAlign::Center,
+                "center",
+                IconName::AlignNodesCenter,
+                tc!("align", "Center"),
+            ),
+            (
+                LayoutAlign::Bottom,
+                "bottom",
+                IconName::AlignNodesBottom,
+                tc!("align", "Bottom"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (align, name, icon, label))| {
+            let button = IconButton::new(("diagram-setting-layout-align", index), icon)
+                .icon_size(IconSize::Small)
+                .toggle_state(align == chosen_align)
+                .tooltip(Tooltip::text(label))
+                .on_click(cx.listener(move |view, _, _, cx| view.line_up(align, cx)));
+            div()
+                .debug_selector(move || format!("diagram-setting-layout-align-{name}"))
+                .child(button)
+        })
+        .collect();
+        let line_up = h_flex()
+            .debug_selector(|| "diagram-setting-layout-align".into())
+            .items_center()
+            .gap(px(INSPECTOR_PADDING / 2.))
+            .child(
+                h_flex()
+                    .p(px(1.))
+                    .gap(px(1.))
+                    .rounded_sm()
+                    .border(px(CONTROL_SEPARATOR_WIDTH))
+                    .border_color(palette.controls_separator)
+                    .children(align_buttons),
+            )
+            .child(
+                Label::new(t!("Line up on auto layout"))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            );
 
         let this = cx.entity().downgrade();
         let animation = Switch::new(
@@ -695,26 +770,21 @@ impl DiagramView {
             v_flex()
                 .debug_selector(|| "diagram-settings".into())
                 .occlude()
-                .w(px(INSPECTOR_WIDTH))
+                .w(self.side_width())
                 .p(px(INSPECTOR_PADDING))
                 .gap(px(INSPECTOR_PADDING))
                 .bg(palette.controls_background)
                 .border(px(CONTROL_SEPARATOR_WIDTH))
                 .border_color(palette.controls_separator)
-                .child(choice_row(t!("Background"), [background, reset_background]))
                 .child(
                     div()
                         .debug_selector(|| "diagram-setting-animation".into())
                         .child(animation),
                 )
-                .child(choice_row(
-                    t!("Default node color"),
-                    [node_color, reset_node_color],
-                ))
-                .child(choice_row(
-                    t!("Default node background"),
-                    [node_background, reset_node_background],
-                )),
+                .child(background)
+                .child(node_color)
+                .child(node_background)
+                .child(line_up),
         )
     }
 }
@@ -750,6 +820,7 @@ mod tests {
             icon: None,
             width: None,
             height: None,
+            settings: Default::default(),
         };
         let mut settings = DiagramSettings::default();
         assert_eq!(node_color(&node, &settings), None);
@@ -774,6 +845,7 @@ mod tests {
             icon: None,
             width: None,
             height: None,
+            settings: Default::default(),
         }
     }
 
@@ -807,6 +879,7 @@ mod tests {
             dot: gray(0.2),
             edge: gray(0.3),
             edge_selected: gray(0.4),
+            edge_failed: gray(0.45),
             flow_dot: gray(0.5),
             field_background: gray(0.15),
             field_border: gray(0.6),

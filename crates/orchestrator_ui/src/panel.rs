@@ -11,12 +11,14 @@ use editor::{Editor, EditorEvent};
 use gpui::{
     Action, AnyElement, App, AsyncWindowContext, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, MouseButton, MouseDownEvent, Pixels, Point, PromptButton, PromptLevel,
-    Rems, Render, ScrollHandle, Subscription, WeakEntity, Window, anchored, deferred, rems,
+    Rems, Render, ScrollHandle, Subscription, Task, TextStyleRefinement, WeakEntity, Window,
+    anchored, deferred, relative, rems,
 };
 use i18n::{n, t};
 use orchestrator::{Diagram, DiagramStore, DiagramSummary, LoadError, diagrams_directory};
+use db::kvp::KeyValueStore;
 use std::{path::PathBuf, time::SystemTime};
-use ui::{ContextMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     Toast, Workspace,
@@ -42,6 +44,9 @@ const EMPTY_BUTTON_HEIGHT: f32 = 36.;
 const EMPTY_BUTTON_GAP: f32 = 10.;
 const EMPTY_BUTTON_CORNER_RADIUS: f32 = 6.;
 const RENAME_FIELD_HEIGHT: f32 = 21.;
+/// The rename field's line height, as a multiple of the title's font size: with its border it
+/// fits in [`RENAME_FIELD_HEIGHT`].
+const RENAME_FIELD_LINE_HEIGHT: f32 = 1.3;
 const RENAME_FIELD_PADDING_X: f32 = 4.;
 const RENAME_FIELD_CORNER_RADIUS: f32 = 4.;
 
@@ -69,6 +74,123 @@ struct RowMenu {
     menu: Entity<ContextMenu>,
     position: Point<Pixels>,
     _dismiss: Subscription,
+}
+
+/// Where the panel keeps the order picked in its sort menu.
+const SORT_KEY: &str = "diagram_panel_sort";
+
+/// The order of the list, picked in the toolbar's sort menu. Broken files always go last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SortBy {
+    /// Last changed first.
+    #[default]
+    Modified,
+    /// By title, A to Z.
+    Name,
+    /// Last made first.
+    Created,
+    /// The most nodes first.
+    Nodes,
+    /// Last run first.
+    LastRun,
+    /// Last failed run first.
+    LastFailed,
+    /// Last run that carried out every task first.
+    LastSucceeded,
+}
+
+impl SortBy {
+    const ALL: [SortBy; 7] = [
+        SortBy::Modified,
+        SortBy::Name,
+        SortBy::Created,
+        SortBy::Nodes,
+        SortBy::LastRun,
+        SortBy::LastFailed,
+        SortBy::LastSucceeded,
+    ];
+
+    fn label(self) -> SharedString {
+        match self {
+            SortBy::Modified => t!("Last modified"),
+            SortBy::Name => t!("Name"),
+            SortBy::Created => t!("Last created"),
+            SortBy::Nodes => t!("Number of nodes"),
+            SortBy::LastRun => t!("Last run"),
+            SortBy::LastFailed => t!("Last failed run"),
+            SortBy::LastSucceeded => t!("Last successful run"),
+        }
+    }
+
+    /// How the order is saved.
+    fn key(self) -> &'static str {
+        match self {
+            SortBy::Modified => "modified",
+            SortBy::Name => "name",
+            SortBy::Created => "created",
+            SortBy::Nodes => "nodes",
+            SortBy::LastRun => "last_run",
+            SortBy::LastFailed => "last_failed",
+            SortBy::LastSucceeded => "last_succeeded",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<SortBy> {
+        SortBy::ALL.into_iter().find(|sort| sort.key() == key)
+    }
+
+    /// Whether the order needs the diagrams' runs.
+    fn needs_runs(self) -> bool {
+        matches!(
+            self,
+            SortBy::LastRun | SortBy::LastFailed | SortBy::LastSucceeded
+        )
+    }
+
+    /// The time a row shows, and sorts by when the order is by a time: none when the diagram has
+    /// no such time (it never ran, or was made before that was recorded).
+    fn time_of(self, summary: &DiagramSummary, runs: &DiagramRunsById) -> Option<SystemTime> {
+        let runs = runs.get(&summary.id).copied().unwrap_or_default();
+        match self {
+            SortBy::Modified | SortBy::Name | SortBy::Nodes => Some(summary.modified),
+            SortBy::Created => summary.created,
+            SortBy::LastRun => runs.last_run,
+            SortBy::LastFailed => runs.last_failed,
+            SortBy::LastSucceeded => runs.last_succeeded,
+        }
+    }
+}
+
+type DiagramRunsById = collections::HashMap<String, agent_chat::DiagramRuns>;
+
+/// Puts `entries` in the order `sort`: a diagram without the time it sorts by goes after those
+/// with one; ties go last changed first. Broken files go last, by name.
+fn sort_entries(
+    entries: &mut [Result<DiagramSummary, LoadError>],
+    sort: SortBy,
+    runs: &DiagramRunsById,
+) {
+    entries.sort_by(|a, b| match (a, b) {
+        (Ok(a), Ok(b)) => {
+            let by_key = match sort {
+                SortBy::Name => display_title(&a.title)
+                    .to_lowercase()
+                    .cmp(&display_title(&b.title).to_lowercase()),
+                SortBy::Nodes => b.node_count.cmp(&a.node_count),
+                _ => {
+                    // Newest first, and none after any.
+                    let (a, b) = (sort.time_of(a, runs), sort.time_of(b, runs));
+                    b.cmp(&a)
+                }
+            };
+            by_key
+                .then_with(|| b.modified.cmp(&a.modified))
+                .then_with(|| a.id.cmp(&b.id))
+        }
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(a), Err(b)) => a.file_name.cmp(&b.file_name),
+    });
 }
 
 /// Opens diagram `id` in a tab of the active pane, or activates its tab if it is already open.
@@ -102,8 +224,14 @@ pub struct DiagramPanel {
     /// Where `store` reads and writes: each opened tab gets its own store on the same directory.
     directory: PathBuf,
     store: DiagramStore,
-    /// The store's list at the last refresh: newest first, broken files last.
+    /// The store's list at the last refresh, in the order of `sort`: broken files last.
     entries: Vec<Result<DiagramSummary, LoadError>>,
+    sort: SortBy,
+    /// When each diagram last ran, failed and succeeded, as last read, for the orders by runs.
+    runs: DiagramRunsById,
+    /// Whether the panel is the app's: it reads the runs and saves its order. A test's panel does
+    /// neither, so it depends on nothing outside its directory.
+    in_app: bool,
     selected: Option<String>,
     renaming: Option<RenameField>,
     row_menu: Option<RowMenu>,
@@ -111,6 +239,7 @@ pub struct DiagramPanel {
     focus_handle: FocusHandle,
     /// Refreshes the list when a tab saves its diagram.
     _changes: Subscription,
+    _reading_runs: Option<Task<()>>,
 }
 
 impl DiagramPanel {
@@ -124,12 +253,16 @@ impl DiagramPanel {
             store: DiagramStore::new(directory.clone()),
             directory,
             entries: Vec::new(),
+            sort: SortBy::default(),
+            runs: DiagramRunsById::default(),
+            in_app: false,
             selected: None,
             renaming: None,
             row_menu: None,
             list_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _changes: events::subscribe(cx, |panel: &mut Self, _, cx| panel.refresh(cx)),
+            _reading_runs: None,
         };
         panel.refresh(cx);
         panel
@@ -142,8 +275,50 @@ impl DiagramPanel {
         let directory = diagrams_directory(paths::data_dir());
         workspace.update_in(&mut cx, |_, _, cx| {
             let workspace = cx.entity().downgrade();
-            cx.new(|cx| Self::new(workspace, directory, cx))
+            let sort = KeyValueStore::global(cx)
+                .read_kvp(SORT_KEY)
+                .log_err()
+                .flatten()
+                .and_then(|key| SortBy::from_key(&key))
+                .unwrap_or_default();
+            cx.new(|cx| {
+                let mut panel = Self::new(workspace, directory, cx);
+                panel.in_app = true;
+                panel.sort = sort;
+                panel.refresh(cx);
+                panel
+            })
         })
+    }
+
+    /// Lists the diagrams in `sort`'s order, and saves it for next time.
+    pub(crate) fn set_sort(&mut self, sort: SortBy, cx: &mut Context<Self>) {
+        self.sort = sort;
+        if self.in_app {
+            let db = KeyValueStore::global(cx);
+            db::write_and_log(cx, move || async move {
+                db.write_kvp(SORT_KEY.into(), sort.key().into()).await
+            });
+        }
+        self.refresh(cx);
+    }
+
+    /// Reads again when each diagram last ran, for the orders by runs, and sorts by it.
+    fn read_runs(&mut self, cx: &mut Context<Self>) {
+        if !self.in_app || !self.sort.needs_runs() {
+            return;
+        }
+        let reading = agent_chat::runs_of_diagrams(cx);
+        self._reading_runs = Some(cx.spawn(async move |this, cx| {
+            let runs = reading.await;
+            this.update(cx, |this, cx| this.set_runs(runs, cx)).log_err();
+        }));
+    }
+
+    pub(crate) fn set_runs(&mut self, runs: DiagramRunsById, cx: &mut Context<Self>) {
+        self.runs = runs;
+        sort_entries(&mut self.entries, self.sort, &self.runs);
+        cx.notify();
     }
 
     /// A store on the panel's directory, for a tab to own.
@@ -153,6 +328,8 @@ impl DiagramPanel {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.entries = self.store.list();
+        sort_entries(&mut self.entries, self.sort, &self.runs);
+        self.read_runs(cx);
         if let Some(selected) = &self.selected
             && self.summary(selected).is_none()
         {
@@ -208,6 +385,28 @@ impl DiagramPanel {
         Ok(diagram.id)
     }
 
+    /// Saves a copy of diagram `id`, titled after it, and opens the copy.
+    fn duplicate_diagram(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.summary(id).map(|summary| display_title(&summary.title)) else {
+            return;
+        };
+        let title = t!("{title} copy", title = title);
+        match self.store.duplicate(id, &title) {
+            Ok(copy) => {
+                self.refresh(cx);
+                DiagramEvents::emit(&copy.id, ChangeKind::Created, None, cx);
+                self.open(&copy.id, window, cx);
+            }
+            Err(error) => self.show_error(
+                t!(
+                    "Couldn't duplicate the agent workflow: {error}",
+                    error = format!("{error:#}")
+                ),
+                cx,
+            ),
+        }
+    }
+
     fn rename_diagram(&mut self, id: &str, title: &str, cx: &mut Context<Self>) -> Result<()> {
         self.store.rename(id, title)?;
         self.refresh(cx);
@@ -215,7 +414,14 @@ impl DiagramPanel {
         Ok(())
     }
 
+    /// Refused while the diagram's run is going: deleting takes its scratchpad, where its tasks
+    /// may be working.
     fn delete_diagram(&mut self, id: &str, cx: &mut Context<Self>) -> Result<()> {
+        if agent_chat::run_for_diagram(id, cx)
+            .is_some_and(|handle| handle.is_live() && !handle.run(cx).is_finished())
+        {
+            anyhow::bail!("{}", t!("Stop its run before deleting it."));
+        }
         self.store.delete(id)?;
         self.refresh(cx);
         DiagramEvents::emit(id, ChangeKind::Deleted, None, cx);
@@ -236,6 +442,13 @@ impl DiagramPanel {
         };
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
+            // A single-line editor writes at the default size with the buffer's line height, a
+            // line taller than the field; the title's size keeps it inside the border.
+            editor.set_text_style_refinement(TextStyleRefinement {
+                font_size: Some(font_size(TITLE_FONT_SIZE).into()),
+                line_height: Some(relative(RENAME_FIELD_LINE_HEIGHT)),
+                ..Default::default()
+            });
             editor.set_text(current, window, cx);
             editor.select_all(&Default::default(), window, cx);
             editor
@@ -258,7 +471,8 @@ impl DiagramPanel {
         cx.notify();
     }
 
-    /// A blank title is not saved: the diagram keeps its old one.
+    /// A blank title is not saved: the diagram keeps its old one. Nor is an unchanged one, so
+    /// the diagram does not move to the top of the list for nothing.
     fn finish_rename(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(field) = self.renaming.take() else {
             return;
@@ -266,7 +480,11 @@ impl DiagramPanel {
         if save {
             let text = field.editor.read(cx).text(cx);
             let title = text.trim();
+            let unchanged = self
+                .summary(&field.id)
+                .is_some_and(|summary| summary.title == title);
             if !title.is_empty()
+                && !unchanged
                 && let Err(error) = self.rename_diagram(&field.id, title, cx)
             {
                 self.show_error(
@@ -337,6 +555,14 @@ impl DiagramPanel {
                         .log_err();
                 }
             })
+            .entry(t!("Duplicate"), None, {
+                let (panel, id) = (panel.clone(), id.clone());
+                move |window, cx| {
+                    panel
+                        .update(cx, |panel, cx| panel.duplicate_diagram(&id, window, cx))
+                        .log_err();
+                }
+            })
             .separator()
             .entry(t!("Delete…"), None, move |window, cx| {
                 panel
@@ -376,6 +602,7 @@ impl DiagramPanel {
                     .text_color(cx.theme().colors().text)
                     .child(div().truncate().child(t!("Agent Workflows"))),
             )
+            .child(self.render_sort_menu(cx))
             .child(
                 div().debug_selector(|| "diagram-panel-new".into()).child(
                     IconButton::new("diagram-panel-new", IconName::Plus)
@@ -385,6 +612,42 @@ impl DiagramPanel {
                         .on_click(cx.listener(|this, _, window, cx| this.new_diagram(window, cx))),
                 ),
             )
+    }
+
+    /// The toolbar's sort button: a menu of the orders, the current one checked.
+    fn render_sort_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = cx.entity().downgrade();
+        let current = self.sort;
+        div().debug_selector(|| "diagram-panel-sort".into()).child(
+            PopoverMenu::new("diagram-panel-sort")
+                .trigger_with_tooltip(
+                    IconButton::new("diagram-panel-sort-button", IconName::ArrowDown10)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted),
+                    Tooltip::text(t!("Sort by")),
+                )
+                .anchor(gpui::Anchor::TopRight)
+                .menu(move |window, cx| {
+                    let panel = panel.clone();
+                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        for sort in SortBy::ALL {
+                            let panel = panel.clone();
+                            menu = menu.toggleable_entry(
+                                sort.label(),
+                                sort == current,
+                                IconPosition::End,
+                                None,
+                                move |_, cx| {
+                                    panel
+                                        .update(cx, |panel, cx| panel.set_sort(sort, cx))
+                                        .log_err();
+                                },
+                            );
+                        }
+                        menu
+                    }))
+                }),
+        )
     }
 
     fn render_empty_state(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -429,9 +692,10 @@ impl DiagramPanel {
     fn rename_field(&self, editor: &Entity<Editor>, cx: &Context<Self>) -> AnyElement {
         let colors = cx.theme().colors();
         div()
+            .debug_selector(|| "diagram-rename-field".into())
             .flex_1()
             .min_w_0()
-            .h(px(RENAME_FIELD_HEIGHT))
+            .h(font_size(RENAME_FIELD_HEIGHT))
             .px(px(RENAME_FIELD_PADDING_X))
             .flex()
             .items_center()
@@ -450,6 +714,7 @@ impl DiagramPanel {
             }))
             .child(
                 div()
+                    .debug_selector(|| "diagram-rename-text".into())
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
@@ -473,9 +738,10 @@ impl DiagramPanel {
         } else {
             colors.element_hover
         };
-        let age = now
-            .duration_since(summary.modified)
-            .map_or(0, |age| age.as_secs());
+        // The time the list is sorted by: when the diagram last ran, for an order by runs.
+        let age = self.sort.time_of(summary, &self.runs).map(|time| {
+            format_age(now.duration_since(time).map_or(0, |age| age.as_secs()))
+        });
         let title_text = display_title(&summary.title);
         let title = match self
             .renaming
@@ -534,7 +800,7 @@ impl DiagramPanel {
                             .flex_none()
                             .text_size(font_size(DETAILS_FONT_SIZE))
                             .text_color(details_color)
-                            .child(format_age(age)),
+                            .children(age),
                     ),
             )
             .child(
@@ -732,6 +998,13 @@ impl Panel for DiagramPanel {
     }
 
     fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
+
+    /// Runs may have ended since the panel was last shown: an order by runs reads them again.
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if active {
+            self.read_runs(cx);
+        }
+    }
 
     fn default_size(&self, _: &Window, _: &App) -> Pixels {
         px(DEFAULT_WIDTH)
@@ -1044,6 +1317,131 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn the_sort_menu_orders_the_list(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let update = |id: &str, change: &dyn Fn(&mut Diagram)| {
+            let store = DiagramStore::new(directory.path().to_path_buf());
+            let mut diagram = store.load(id).unwrap();
+            change(&mut diagram);
+            store.save(&diagram).unwrap();
+        };
+        let beta = save(directory.path(), "beta", HOUR);
+        let alpha = save(directory.path(), "Alpha", 3 * HOUR);
+        let gamma = save(directory.path(), "Gamma", 2 * HOUR);
+        update(&beta, &|diagram| diagram.created = Some(300));
+        update(&alpha, &|diagram| {
+            diagram.created = Some(100);
+            diagram.add_node("One", 0., 0.);
+            diagram.add_node("Two", 0., 0.);
+        });
+        update(&gamma, &|diagram| {
+            diagram.created = None;
+            diagram.add_node("One", 0., 0.);
+        });
+        // The updates touched every file: date them again.
+        for (id, age) in [(&beta, HOUR), (&alpha, 3 * HOUR), (&gamma, 2 * HOUR)] {
+            File::options()
+                .write(true)
+                .open(directory.path().join(format!("{id}.json")))
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        }
+        std::fs::write(directory.path().join("broken.json"), "{").unwrap();
+        let (panel, cx) = open(directory.path(), cx);
+        assert!(cx.debug_bounds("diagram-panel-sort").is_some());
+        let sorted = |sort: SortBy, cx: &mut VisualTestContext| {
+            panel.update(cx, |panel, cx| panel.set_sort(sort, cx));
+            rows(&panel, cx)
+        };
+
+        assert_eq!(
+            sorted(SortBy::Modified, cx),
+            ["beta", "Gamma", "Alpha", "broken: broken.json"]
+        );
+        assert_eq!(
+            sorted(SortBy::Name, cx),
+            ["Alpha", "beta", "Gamma", "broken: broken.json"],
+            "by name, whatever the case"
+        );
+        assert_eq!(
+            sorted(SortBy::Created, cx),
+            ["beta", "Alpha", "Gamma", "broken: broken.json"],
+            "one made before that was recorded goes last"
+        );
+        assert_eq!(
+            sorted(SortBy::Nodes, cx),
+            ["Alpha", "Gamma", "beta", "broken: broken.json"]
+        );
+
+        let at = |seconds: u64| Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds));
+        let runs: DiagramRunsById = [
+            (
+                alpha.clone(),
+                agent_chat::DiagramRuns {
+                    last_run: at(50),
+                    last_failed: at(50),
+                    last_succeeded: at(10),
+                },
+            ),
+            (
+                gamma.clone(),
+                agent_chat::DiagramRuns {
+                    last_run: at(40),
+                    last_failed: None,
+                    last_succeeded: at(40),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+        panel.update(cx, |panel, cx| panel.set_runs(runs, cx));
+        assert_eq!(
+            sorted(SortBy::LastRun, cx),
+            ["Alpha", "Gamma", "beta", "broken: broken.json"],
+            "one that never ran goes last"
+        );
+        assert_eq!(
+            sorted(SortBy::LastFailed, cx),
+            ["Alpha", "beta", "Gamma", "broken: broken.json"]
+        );
+        assert_eq!(
+            sorted(SortBy::LastSucceeded, cx),
+            ["Gamma", "Alpha", "beta", "broken: broken.json"]
+        );
+        assert!(SortBy::ALL
+            .into_iter()
+            .all(|sort| SortBy::from_key(sort.key()) == Some(sort)));
+    }
+
+    #[gpui::test]
+    async fn duplicating_copies_the_diagram_and_opens_the_copy(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let ship = save(directory.path(), "Ship", HOUR);
+        DiagramStore::new(directory.path().to_path_buf())
+            .update(&ship, |diagram| {
+                diagram.add_node("Build", 0., 0.);
+            })
+            .unwrap();
+        let (workspace, panel, cx) = open_in_workspace(directory.path(), cx).await;
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.duplicate_diagram(&ship, window, cx)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(json_files(directory.path()).len(), 2);
+        let copy = active_diagram_id(&workspace, cx).expect("the copy is open");
+        assert_ne!(copy, ship);
+        assert_eq!(selected(&panel, cx), Some(copy.clone()));
+        let store = DiagramStore::new(directory.path().to_path_buf());
+        let (original, duplicate) = (store.load(&ship).unwrap(), store.load(&copy).unwrap());
+        assert_eq!(duplicate.title, "Ship copy");
+        assert_eq!(duplicate.nodes, original.nodes);
+        assert!(rows(&panel, cx).contains(&"Ship copy".to_string()));
+    }
+
+    #[gpui::test]
     async fn clicking_a_row_opens_the_diagram_in_a_tab(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         save(directory.path(), "Plan", HOUR);
@@ -1152,6 +1550,28 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let id = save(directory.path(), "Draft", HOUR);
         let (panel, cx) = open(directory.path(), cx);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.start_rename(id.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        // The text stays inside the field's border.
+        let field = cx.debug_bounds("diagram-rename-field").expect("field drawn");
+        let text = cx.debug_bounds("diagram-rename-text").expect("text drawn");
+        assert!(
+            text.top() >= field.top() && text.bottom() <= field.bottom(),
+            "text {text:?} spills out of the field {field:?}"
+        );
+
+        // Leaving the field without a change writes nothing.
+        let file = directory.path().join(format!("{id}.json"));
+        let modified = || std::fs::metadata(&file).unwrap().modified().unwrap();
+        let before = modified();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.finish_rename(true, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(modified(), before);
 
         panel.update_in(cx, |panel, window, cx| {
             panel.start_rename(id.clone(), window, cx)
