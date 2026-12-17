@@ -339,15 +339,18 @@ impl Render for BufferSearchBar {
                         query_focus.clone(),
                     ))
                     .when(!narrow_mode, |this| {
-                        this.child(div().ml_2().min_w(rems_from_px(40_f32)).child(
-                            Label::new(match_text).size(LabelSize::Small).color(
-                                if self.active_match_index.is_some() {
-                                    Color::Default
-                                } else {
-                                    Color::Disabled
-                                },
+                        this.child(
+                            div().ml_2().min_w(rems_from_px(40_f32)).child(
+                                Label::new(match_text)
+                                    .size(LabelSize::Small)
+                                    .single_line()
+                                    .color(if self.active_match_index.is_some() {
+                                        Color::Default
+                                    } else {
+                                        Color::Disabled
+                                    }),
                             ),
-                        ))
+                        )
                     });
 
                 el.when(select_all, |el| {
@@ -376,7 +379,8 @@ impl Render for BufferSearchBar {
         let has_collapse_button = collapse_expand_button.is_some();
 
         let search_line = h_flex()
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .gap_2()
             .when(find_in_results, |el| el.child(alignment_element()))
             .when(!find_in_results && has_collapse_button, |el| {
@@ -436,15 +440,15 @@ impl Render for BufferSearchBar {
                 .ml_2()
         });
 
+        // The close button takes its own space, so a long match count squeezes
+        // the query input instead of being drawn underneath the button.
         let search_line =
             h_flex()
-                .relative()
                 .child(search_line)
                 .when(!narrow_mode && !find_in_results, |this| {
                     this.child(
                         h_flex()
-                            .absolute()
-                            .right_0()
+                            .flex_none()
                             .when(has_collapse_button, |this| {
                                 this.pr_2()
                                     .border_r_1()

@@ -2159,6 +2159,106 @@ mod tests {
         );
     }
 
+    /// Focusing the old side of the project diff blames it at HEAD, so that clicking a deleted
+    /// line shows the commit that introduced it.
+    #[gpui::test]
+    async fn test_old_side_of_the_project_diff_is_blamed_at_head(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+        });
+        let head = "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b";
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "foo.txt": "one\nthree\n", "bar.txt": "kept\nBAR\n" }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("foo.txt", "one\nold-only\nthree\n".to_string()),
+                ("bar.txt", "kept\nbar\n".to_string()),
+            ],
+            head,
+        );
+        fs.set_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("foo.txt", "one\nold-only\nthree\n".to_string()),
+                ("bar.txt", "kept\nbar\n".to_string()),
+            ],
+        );
+        fs.with_git_state(Path::new(path!("/project/.git")), false, |state| {
+            for path in ["foo.txt", "bar.txt"] {
+                state.blames.insert(
+                    git::repository::repo_path(path),
+                    git::blame::Blame {
+                        entries: vec![git::blame::BlameEntry {
+                            sha: head.parse().unwrap(),
+                            range: 0..3,
+                            original_line_number: 0,
+                            author: None,
+                            author_mail: None,
+                            author_time: None,
+                            author_tz: None,
+                            committer_name: None,
+                            committer_email: None,
+                            committer_time: None,
+                            committer_tz: None,
+                            summary: None,
+                            previous: None,
+                            filename: String::new(),
+                            boundary: false,
+                        }],
+                        ..Default::default()
+                    },
+                );
+            }
+        })
+        .unwrap();
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff = cx.new_window_entity(|window, cx| {
+            ProjectDiff::new(project.clone(), workspace.clone(), window, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(diff.clone()), None, true, window, cx);
+        });
+        cx.simulate_resize(gpui::size(gpui::px(3000.), gpui::px(800.)));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(3000.), gpui::px(800.)));
+        cx.run_until_parked();
+
+        let editor = diff.read_with(cx, |diff, cx| diff.editor(cx));
+        let old_side = editor.read_with(cx, |editor, _| editor.lhs_editor().cloned());
+        let old_side = old_side.expect("a wide project diff is split");
+        let blamed = |cx: &mut VisualTestContext| {
+            old_side.read_with(cx, |editor, cx| {
+                editor
+                    .blame()
+                    .is_some_and(|blame| blame.read(cx).has_generated_entries())
+            })
+        };
+        assert!(!blamed(cx), "nothing is blamed before the old side is focused");
+
+        cx.update(|window, _| window.activate_window());
+        let handle = old_side.read_with(cx, |editor, cx| editor.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&handle, cx));
+        cx.simulate_resize(gpui::size(gpui::px(3000.), gpui::px(800.)));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(3000.), gpui::px(800.)));
+        cx.run_until_parked();
+        assert!(blamed(cx), "the old side is blamed once it is focused");
+    }
+
     #[gpui::test]
     async fn test_sort_by_name_tie_breaks_on_path(cx: &mut TestAppContext) {
         init_test(cx);

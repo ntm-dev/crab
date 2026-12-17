@@ -12,9 +12,10 @@ use git::{
     repository::RepoPath, status::StageStatus,
 };
 use gpui::{
-    Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
-    HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
+    Action, App, AppContext as _, Context, Empty, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
+use search::BufferSearchBar;
 use i18n::t;
 use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
@@ -57,7 +58,18 @@ pub struct SoloDiffView {
     editor: Entity<SplittableEditor>,
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
+    /// One search bar per side, like VS Code: the old text and the new text are searched
+    /// separately, each with its own query and its own matches.
+    left_search: Entity<BufferSearchBar>,
+    right_search: Entity<BufferSearchBar>,
+    /// The old-side editor `left_search` is attached to; it is replaced when the view is
+    /// split again.
+    left_search_editor: Option<EntityId>,
+    /// The old-side editor and base text buffer the old-side blame was started for.
+    old_side_blame_key: Option<crate::old_side_blame::OldSideBlameKey>,
+    _old_side_blame_task: Task<()>,
     _settings_subscription: Subscription,
+    _search_subscriptions: Vec<Subscription>,
 }
 
 impl SoloDiffView {
@@ -247,6 +259,18 @@ impl SoloDiffView {
                 }
             });
 
+        let languages = project.read(cx).languages().clone();
+        let left_search = cx.new(|cx| BufferSearchBar::new(Some(languages.clone()), window, cx));
+        let right_search = cx.new(|cx| BufferSearchBar::new(Some(languages), window, cx));
+        let rhs_editor = editor.read(cx).rhs_editor().clone();
+        right_search.update(cx, |bar, cx| {
+            bar.set_active_pane_item(Some(&rhs_editor), window, cx);
+        });
+        let search_subscriptions = vec![
+            cx.observe(&left_search, |_, _, cx| cx.notify()),
+            cx.observe(&right_search, |_, _, cx| cx.notify()),
+        ];
+
         Self {
             deleted,
             mode,
@@ -259,8 +283,128 @@ impl SoloDiffView {
             editor,
             workspace: workspace.downgrade(),
             showing_full_file,
+            left_search,
+            right_search,
+            left_search_editor: None,
+            old_side_blame_key: None,
+            _old_side_blame_task: Task::ready(()),
             _settings_subscription: settings_subscription,
+            _search_subscriptions: search_subscriptions,
         }
+    }
+
+    /// Points the old-side search bar at the current old-side editor, if there is one.
+    fn attach_left_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lhs = self.editor.read(cx).lhs_editor().cloned();
+        let id = lhs.as_ref().map(|editor| editor.entity_id());
+        if id == self.left_search_editor {
+            return;
+        }
+        self.left_search_editor = id;
+        // The bar keeps its query and stays open: it is only pointed at the new editor.
+        self.left_search.update(cx, |bar, cx| {
+            bar.set_active_pane_item(
+                lhs.as_ref().map(|editor| editor as &dyn ItemHandle),
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// Blames the old side, so that clicking a line there shows the commit that introduced it.
+    /// The base is HEAD or the index, so the base text is blamed as it is. It is done again when
+    /// the old-side editor is replaced or the base text changes.
+    fn attach_old_side_blame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleted {
+            return;
+        }
+        let Some(old_side) = self.editor.read(cx).lhs_editor().cloned() else {
+            return;
+        };
+        let base_buffer = self.diff.read(cx).base_text_buffer().clone();
+        let key = crate::old_side_blame::OldSideBlameKey::new(
+            old_side.entity_id(),
+            [&base_buffer],
+            cx,
+        );
+        if self.old_side_blame_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.old_side_blame_key = Some(key);
+        let Some(project) = self
+            .workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).project().clone())
+        else {
+            return;
+        };
+        self._old_side_blame_task = crate::old_side_blame::attach_old_side_blame(
+            &self.editor,
+            project,
+            self.repository.clone(),
+            vec![crate::old_side_blame::OldSideBlameRequest {
+                base_buffer,
+                path: self.repo_path.clone(),
+                revision: crate::old_side_blame::OldSideRevision::Contents,
+            }],
+            window,
+            cx,
+        );
+    }
+
+    /// The search bar of the side the user is working on: the one whose query has the focus,
+    /// otherwise the one of the editor that was focused last.
+    fn active_search_bar(&self, window: &Window, cx: &App) -> &Entity<BufferSearchBar> {
+        let editor = self.editor.read(cx);
+        let is_split = editor.lhs_editor().is_some();
+        if is_split && self.left_search.focus_handle(cx).contains_focused(window, cx) {
+            return &self.left_search;
+        }
+        if self.right_search.focus_handle(cx).contains_focused(window, cx) {
+            return &self.right_search;
+        }
+        let old_side_focused = editor
+            .lhs_editor()
+            .is_some_and(|lhs| lhs == editor.focused_editor());
+        if old_side_focused {
+            &self.left_search
+        } else {
+            &self.right_search
+        }
+    }
+
+    /// Goes to the next or previous match of the open search bar of the active side.
+    fn select_match(
+        &mut self,
+        direction: workspace::searchable::Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bar = self.active_search_bar(window, cx).clone();
+        if bar.read(cx).is_dismissed() {
+            cx.propagate();
+            return;
+        }
+        bar.update(cx, |bar, cx| bar.select_match(direction, 1, window, cx));
+    }
+
+    /// Opens the search bar of the side that has the cursor.
+    fn deploy_search(
+        &mut self,
+        action: &crab_actions::buffer_search::Deploy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach_left_search(window, cx);
+        let bar = self.active_search_bar(window, cx).clone();
+        bar.update(cx, |bar, cx| {
+            if bar.is_dismissed() {
+                bar.deploy(action, None, window, cx);
+            } else {
+                // Already open: Cmd+F again focuses the query, like in an editor.
+                window.focus(&bar.focus_handle(cx), cx);
+            }
+        });
     }
 
     fn build_multibuffer(
@@ -696,8 +840,61 @@ impl Item for SoloDiffView {
 }
 
 impl Render for SoloDiffView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.editor.clone()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.attach_left_search(window, cx);
+        self.attach_old_side_blame(window, cx);
+        let is_split = self.editor.read(cx).lhs_editor().is_some();
+        let left_open = is_split && !self.left_search.read(cx).is_dismissed();
+        let right_open = !self.right_search.read(cx).is_dismissed();
+        let colors = cx.theme().colors();
+
+        v_flex()
+            .size_full()
+            // The search bar of the pane toolbar is not used here: each side has its own.
+            .on_action(cx.listener(|this, action: &crab_actions::buffer_search::Deploy, window, cx| {
+                this.deploy_search(action, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &search::SelectNextMatch, window, cx| {
+                this.select_match(workspace::searchable::Direction::Next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &search::SelectPreviousMatch, window, cx| {
+                this.select_match(workspace::searchable::Direction::Prev, window, cx);
+            }))
+            .when(left_open || right_open, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .flex_none()
+                        .bg(colors.toolbar_background)
+                        .border_b_1()
+                        .border_color(colors.border_variant)
+                        .child(
+                            div()
+                                .when(is_split, |this| this.w_1_2())
+                                .when(!is_split, |this| this.w_full())
+                                .min_w_0()
+                                .px_2()
+                                .py_1()
+                                .when(is_split && left_open, |this| {
+                                    this.child(self.left_search.clone())
+                                })
+                                .when(!is_split && right_open, |this| {
+                                    this.child(self.right_search.clone())
+                                }),
+                        )
+                        .when(is_split, |this| {
+                            this.child(
+                                div()
+                                    .w_1_2()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .when(right_open, |this| this.child(self.right_search.clone())),
+                            )
+                        }),
+                )
+            })
+            .child(div().flex_1().min_h_0().w_full().child(self.editor.clone()))
     }
 }
 
@@ -899,6 +1096,572 @@ mod tests {
         assert_eq!(buffer_count, 1);
         assert!(has_expand_controls);
     }
+
+    struct SplitHost(Entity<SplittableEditor>);
+
+    impl Render for SplitHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    /// A modified file opens with the old text on the left and the new text on the right, and
+    /// falls back to the unified view when the editor is too narrow, like VS Code does.
+    #[gpui::test]
+    async fn test_modified_file_is_split_when_wide_and_unified_when_narrow(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs as Arc<dyn fs::Fs>, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let base_text = "one\ntwo\nthree\n";
+        let buffer = cx.new(|cx| Buffer::local("one\nTWO\nthree\n", cx));
+        let diff = cx.new(|cx| {
+            buffer_diff::BufferDiff::new_with_base_text(
+                base_text,
+                &buffer.read(cx).text_snapshot(),
+                cx,
+            )
+        });
+        let multibuffer = cx.new(|cx| SoloDiffView::build_multibuffer(buffer, diff, false, cx));
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| {
+                SplittableEditor::new(
+                    EditorSettings::get_global(cx).diff_view_style,
+                    multibuffer,
+                    project.clone(),
+                    workspace,
+                    window,
+                    cx,
+                )
+            });
+            SplitHost(editor)
+        });
+        let editor = host.read_with(cx, |host, _| host.0.clone());
+
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        let (is_split, lhs_text, rhs_text) = editor.read_with(cx, |editor, cx| {
+            let text = |editor: &Entity<Editor>| editor.read(cx).text(cx);
+            (
+                editor.is_split(),
+                editor.lhs_editor().map(text),
+                text(editor.rhs_editor()),
+            )
+        });
+        assert!(is_split, "a wide editor shows the old and new text side by side");
+        assert_eq!(lhs_text.as_deref(), Some("one\ntwo\nthree\n"));
+        assert_eq!(rhs_text, "one\nTWO\nthree\n");
+
+        cx.simulate_resize(gpui::size(px(300.), px(800.)));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(300.), px(800.)));
+        cx.run_until_parked();
+        let is_split = editor.read_with(cx, |editor, _| editor.is_split());
+        assert!(!is_split, "a narrow editor shows the unified view");
+    }
+
+    /// Clicking an unchanged line of the new side in the diff view shows its blame, like in a
+    /// plain editor.
+    #[gpui::test]
+    async fn test_diff_view_draws_blame_on_an_unchanged_line(cx: &mut TestAppContext) {
+        let (plain, diff_view) = blame_drawn_on_row(cx, 0).await;
+        assert!(plain, "the plain editor draws the blame");
+        assert_eq!(diff_view, plain, "the diff view draws the blame too");
+    }
+
+    /// Whether the blame is drawn at the end of `row`, in a plain editor and in the new side of
+    /// the diff view.
+    async fn blame_drawn_on_row(cx: &mut TestAppContext, row: u32) -> (bool, bool) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/repo",
+            serde_json::json!({ ".git": {}, "file.txt": "one\nTWO\nthree\n" }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            std::path::Path::new("/repo/.git"),
+            &[("file.txt", "one\ntwo\nthree\n".to_string())],
+        );
+        fs.set_blame_for_repo(
+            std::path::Path::new("/repo/.git"),
+            vec![(
+                git::repository::repo_path("file.txt"),
+                git::blame::Blame {
+                    entries: vec![git::blame::BlameEntry {
+                        sha: "1b1b1b".parse().unwrap(),
+                        range: 0..3,
+                        original_line_number: 0,
+                        author: None,
+                        author_mail: None,
+                        author_time: None,
+                        author_tz: None,
+                        committer_name: None,
+                        committer_email: None,
+                        committer_time: None,
+                        committer_tz: None,
+                        summary: None,
+                        previous: None,
+                        filename: String::new(),
+                        boundary: false,
+                    }],
+                    ..Default::default()
+                },
+            )],
+        );
+        let project = Project::test(fs.clone() as Arc<dyn fs::Fs>, ["/repo".as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let buffer = project
+            .update(cx, |project, cx| project.open_local_buffer("/repo/file.txt", cx))
+            .await
+            .unwrap();
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let diff = cx.new(|cx| {
+            buffer_diff::BufferDiff::new_with_base_text(
+                "one\ntwo\nthree\n",
+                &buffer.read(cx).text_snapshot(),
+                cx,
+            )
+        });
+        let multibuffer = cx.new(|cx| SoloDiffView::build_multibuffer(buffer.clone(), diff, false, cx));
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| {
+                SplittableEditor::new(
+                    EditorSettings::get_global(cx).diff_view_style,
+                    multibuffer,
+                    project.clone(),
+                    workspace,
+                    window,
+                    cx,
+                )
+            });
+            SplitHost(editor)
+        });
+        let editor = host.read_with(cx, |host, _| host.0.clone());
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+
+        let plain = cx.new_window_entity(|window, cx| {
+            let multibuffer = cx.new(|cx| multi_buffer::MultiBuffer::singleton(buffer.clone(), cx));
+            Editor::new(
+                editor::EditorMode::full(),
+                multibuffer,
+                Some(project.clone()),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let state = |editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                editor
+                    .blame()
+                    .map(|blame| blame.read(cx).has_generated_entries())
+            })
+        };
+        let rhs = editor.read_with(cx, |editor, _| editor.rhs_editor().clone());
+        cx.update(|window, _| window.activate_window());
+        let focus = |editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext| {
+            let handle = editor.read_with(cx, |editor, cx| editor.focus_handle(cx));
+            cx.update(|window, cx| window.focus(&handle, cx));
+            cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+            cx.run_until_parked();
+            editor.update(cx, |editor, cx| {
+                if let Some(blame) = editor.blame().cloned() {
+                    blame.update(cx, |blame, cx| blame.focus(cx));
+                }
+            });
+            cx.run_until_parked();
+        };
+        focus(&rhs, cx);
+        let in_diff_view = state(&rhs, cx);
+        focus(&plain, cx);
+        let in_plain_editor = state(&plain, cx);
+        assert_eq!(in_plain_editor, Some(true), "the plain editor loads blame");
+        assert_eq!(in_diff_view, in_plain_editor, "the diff view loads blame too");
+
+        // The blame is also drawn at the end of the line the cursor is on.
+        cx.update(|_, cx| editor::set_blame_renderer(crate::blame_ui::GitBlameRenderer, cx));
+        let drawn = |editor: &Entity<Editor>, row: u32, cx: &mut gpui::VisualTestContext| {
+            focus(editor, cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |s| s.select_ranges([Point::new(row, 1)..Point::new(row, 1)]),
+                );
+            });
+            let style = cx.update(|_, cx| editor.update(cx, |editor, cx| editor.style(cx).clone()));
+            let (_, state) = cx.draw(Default::default(), gpui::size(px(800.), px(400.)), |_, _| {
+                editor::EditorElement::new(editor, style.clone())
+            });
+            state.has_inline_blame()
+        };
+        (drawn(&plain, row, cx), drawn(&rhs, row, cx))
+    }
+
+    /// Clicking a deleted line on the old side of the diff shows the commit that introduced it.
+    #[gpui::test]
+    async fn test_old_side_draws_blame_on_a_deleted_line(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let head = "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b";
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/repo",
+            serde_json::json!({ ".git": {}, "file.txt": "one\nthree\n" }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            std::path::Path::new("/repo/.git"),
+            &[("file.txt", "one\nold-only\nthree\n".to_string())],
+            head,
+        );
+        fs.with_git_state(std::path::Path::new("/repo/.git"), false, |state| {
+            state.blames.insert(
+                git::repository::repo_path("file.txt"),
+                git::blame::Blame {
+                    entries: vec![git::blame::BlameEntry {
+                        sha: head.parse().unwrap(),
+                        range: 0..3,
+                        original_line_number: 0,
+                        author: None,
+                        author_mail: None,
+                        author_time: None,
+                        author_tz: None,
+                        committer_name: None,
+                        committer_email: None,
+                        committer_time: None,
+                        committer_tz: None,
+                        summary: None,
+                        previous: None,
+                        filename: String::new(),
+                        boundary: false,
+                    }],
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let project = Project::test(fs.clone() as Arc<dyn fs::Fs>, ["/repo".as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let buffer = project
+            .update(cx, |project, cx| project.open_local_buffer("/repo/file.txt", cx))
+            .await
+            .unwrap();
+        let repository = project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff = cx.new(|cx| {
+            buffer_diff::BufferDiff::new_with_base_text(
+                "one\nold-only\nthree\n",
+                &buffer.read(cx).text_snapshot(),
+                cx,
+            )
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SoloDiffView::new(
+                project.clone(),
+                SoloDiffMode::Auto,
+                false,
+                repository,
+                git::repository::repo_path("file.txt"),
+                buffer.clone(),
+                buffer.clone(),
+                diff,
+                workspace,
+                window,
+                cx,
+            )
+        });
+        cx.update(|_, cx| editor::set_blame_renderer(crate::blame_ui::GitBlameRenderer, cx));
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        let editor = view.read_with(cx, |view, _| view.editor.clone());
+        let old_side = editor.read_with(cx, |editor, _| editor.lhs_editor().unwrap().clone());
+
+        cx.update(|window, _| window.activate_window());
+        let handle = old_side.read_with(cx, |editor, cx| editor.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&handle, cx));
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        // Click the deleted line: row 1 of the old text.
+        old_side.update_in(cx, |editor, window, cx| {
+            editor.change_selections(editor::SelectionEffects::no_scroll(), window, cx, |s| {
+                s.select_ranges([Point::new(1, 1)..Point::new(1, 1)])
+            });
+        });
+        cx.run_until_parked();
+
+        let base_buffer = view.read_with(cx, |view, cx| view.diff.read(cx).base_text_buffer().clone());
+        let base_buffer_id = base_buffer.read_with(cx, |buffer, _| buffer.remote_id());
+        let (has_blame, entry, is_drawn) = old_side.update_in(cx, |editor, window, cx| {
+            let blame = editor.blame().cloned();
+            let has_blame = blame
+                .as_ref()
+                .is_some_and(|blame| blame.read(cx).has_generated_entries());
+            let entry = blame.and_then(|blame| {
+                blame.update(cx, |blame, cx| {
+                    blame
+                        .blame_for_rows(
+                            &[multi_buffer::RowInfo {
+                                buffer_id: Some(base_buffer_id),
+                                buffer_row: Some(1),
+                                ..Default::default()
+                            }],
+                            cx,
+                        )
+                        .next()
+                        .flatten()
+                })
+            });
+            (has_blame, entry, editor.is_inline_blame_drawn(window, cx))
+        });
+        assert!(has_blame, "the old side has a blame");
+        assert_eq!(
+            entry.map(|(_, entry)| entry.sha.to_string()),
+            Some(head.to_string()),
+            "the deleted line is blamed on the commit that introduced it"
+        );
+        assert!(is_drawn, "the blame is drawn at the end of the clicked line");
+    }
+
+    /// Cmd+F opens the search bar of the side that has the cursor, and the two bars search and
+    /// match their own side only, like in VS Code.
+    #[gpui::test]
+    async fn test_each_side_has_its_own_search_bar(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/repo",
+            serde_json::json!({ ".git": {}, "file.txt": "one\nnew-only\nthree\n" }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            std::path::Path::new("/repo/.git"),
+            &[("file.txt", "one\nold-only\nthree\n".to_string())],
+        );
+        let project = Project::test(fs.clone() as Arc<dyn fs::Fs>, ["/repo".as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let buffer = project
+            .update(cx, |project, cx| project.open_local_buffer("/repo/file.txt", cx))
+            .await
+            .unwrap();
+        let repository = project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff = cx.new(|cx| {
+            buffer_diff::BufferDiff::new_with_base_text(
+                "one\nold-only\nthree\n",
+                &buffer.read(cx).text_snapshot(),
+                cx,
+            )
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SoloDiffView::new(
+                project.clone(),
+                SoloDiffMode::Auto,
+                false,
+                repository,
+                git::repository::repo_path("file.txt"),
+                buffer.clone(),
+                buffer.clone(),
+                diff,
+                workspace,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        let editor = view.read_with(cx, |view, _| view.editor.clone());
+        assert!(editor.read_with(cx, |editor, _| editor.is_split()));
+        cx.update(|window, _| window.activate_window());
+
+        let focus = |handle: FocusHandle, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.focus(&handle, cx));
+            cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+            cx.run_until_parked();
+        };
+        let lhs_focus = editor.read_with(cx, |editor, cx| {
+            editor.lhs_editor().unwrap().read(cx).focus_handle(cx)
+        });
+        let rhs_focus = editor.read_with(cx, |editor, cx| editor.rhs_editor().read(cx).focus_handle(cx));
+
+        // Cmd+F with the old side focused opens only the old side's bar.
+        focus(lhs_focus, cx);
+        cx.dispatch_action(crab_actions::buffer_search::Deploy::find());
+        cx.run_until_parked();
+        let (left, right) = view.read_with(cx, |view, cx| {
+            (
+                !view.left_search.read(cx).is_dismissed(),
+                !view.right_search.read(cx).is_dismissed(),
+            )
+        });
+        assert!(left && !right, "only the old side's bar opens");
+
+        // Then the new side gets its own, with its own query.
+        focus(rhs_focus, cx);
+        cx.dispatch_action(crab_actions::buffer_search::Deploy::find());
+        cx.run_until_parked();
+        let (left_bar, right_bar) =
+            view.read_with(cx, |view, _| (view.left_search.clone(), view.right_search.clone()));
+        assert!(!right_bar.read_with(cx, |bar, _| bar.is_dismissed()));
+        let search = |bar: &Entity<BufferSearchBar>, text: &'static str, cx: &mut gpui::VisualTestContext| {
+            let receiver = bar.update_in(cx, |bar, window, cx| bar.search(text, None, false, window, cx));
+            cx.run_until_parked();
+            drop(receiver);
+        };
+        search(&left_bar, "old-only", cx);
+        search(&right_bar, "new-only", cx);
+        assert!(left_bar.update_in(cx, |bar, window, cx| bar.match_exists(window, cx)));
+        assert!(right_bar.update_in(cx, |bar, window, cx| bar.match_exists(window, cx)));
+
+        // Each bar finds nothing of the other side's text.
+        search(&left_bar, "new-only", cx);
+        search(&right_bar, "old-only", cx);
+        assert!(!left_bar.update_in(cx, |bar, window, cx| bar.match_exists(window, cx)));
+        assert!(!right_bar.update_in(cx, |bar, window, cx| bar.match_exists(window, cx)));
+    }
+
+    /// With the old side focused the search runs on the old text, and the new side keeps its own.
+    #[gpui::test]
+    async fn test_search_follows_the_focused_side(cx: &mut TestAppContext) {
+        use workspace::searchable::SearchableItem as _;
+
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs as Arc<dyn fs::Fs>, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let buffer = cx.new(|cx| Buffer::local("one\nnew-only\nthree\n", cx));
+        let diff = cx.new(|cx| {
+            buffer_diff::BufferDiff::new_with_base_text(
+                "one\nold-only\nthree\n",
+                &buffer.read(cx).text_snapshot(),
+                cx,
+            )
+        });
+        let multibuffer = cx.new(|cx| SoloDiffView::build_multibuffer(buffer, diff, false, cx));
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| {
+                SplittableEditor::new(
+                    EditorSettings::get_global(cx).diff_view_style,
+                    multibuffer,
+                    project.clone(),
+                    workspace,
+                    window,
+                    cx,
+                )
+            });
+            SplitHost(editor)
+        });
+        let editor = host.read_with(cx, |host, _| host.0.clone());
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |editor, _| editor.is_split()));
+
+        let query = |text: &str| {
+            Arc::new(
+                project::search::SearchQuery::text(
+                    text,
+                    false,
+                    true,
+                    false,
+                    Default::default(),
+                    Default::default(),
+                    false,
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+
+        // Focus the old side, then open the search bar like Cmd+F does.
+        let lhs_focus = editor.read_with(cx, |editor, cx| {
+            editor.lhs_editor().unwrap().read(cx).focus_handle(cx)
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&lhs_focus, cx)
+        });
+        cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, window, cx| {
+            editor.search_bar_visibility_changed(true, window, cx)
+        });
+
+        let (old_matches, old_token) = editor
+            .update_in(cx, |editor, window, cx| {
+                editor.find_matches_with_token(query("old-only"), window, cx)
+            })
+            .await;
+        let (new_matches, _) = editor
+            .update_in(cx, |editor, window, cx| {
+                editor.find_matches_with_token(query("new-only"), window, cx)
+            })
+            .await;
+        assert_eq!(old_matches.len(), 1, "old text is searched on the old side");
+        assert_eq!(old_token.value(), 0, "matches belong to the old side");
+        assert!(new_matches.is_empty(), "new text is not found on the old side");
+    }
 }
 
 impl Render for SoloDiffGitToolbar {
@@ -960,7 +1723,8 @@ impl Render for SoloDiffGitToolbar {
                 h_group_sm()
                     .when(button_states.selection, |el| {
                         el.child(
-                            Button::new("stage", "Toggle Staged")
+                            IconButton::new("stage", IconName::Check)
+                                .icon_size(IconSize::Small)
                                 .disabled(!button_states.stage && !button_states.unstage)
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Toggle Staged",
@@ -974,7 +1738,8 @@ impl Render for SoloDiffGitToolbar {
                     })
                     .when(!button_states.selection, |el| {
                         el.child(
-                            Button::new("stage", "Stage")
+                            IconButton::new("stage", IconName::Plus)
+                                .icon_size(IconSize::Small)
                                 .disabled(!button_states.stage)
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Stage and Go to Next Hunk",
@@ -986,7 +1751,8 @@ impl Render for SoloDiffGitToolbar {
                                 })),
                         )
                         .child(
-                            Button::new("unstage", "Unstage")
+                            IconButton::new("unstage", IconName::Dash)
+                                .icon_size(IconSize::Small)
                                 .disabled(!button_states.unstage)
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Unstage and Go to Next Hunk",
@@ -999,7 +1765,8 @@ impl Render for SoloDiffGitToolbar {
                         )
                     })
                     .child(
-                        Button::new("restore", "Restore")
+                        IconButton::new("restore", IconName::Undo)
+                            .icon_size(IconSize::Small)
                             .tooltip(Tooltip::for_action_title_in(
                                 "Restore selected hunk",
                                 &Restore,
@@ -1013,8 +1780,8 @@ impl Render for SoloDiffGitToolbar {
             )
             .child(Divider::vertical())
             .child(h_group_sm().child(if button_states.stage_file {
-                Button::new("stage-file", "Stage All")
-                    .width(rems_from_px(80_f32))
+                IconButton::new("stage-file", IconName::SquarePlus)
+                    .icon_size(IconSize::Small)
                     .disabled(!button_states.stage_file)
                     .tooltip(Tooltip::for_action_title_in(
                         "Stage All",
@@ -1023,8 +1790,8 @@ impl Render for SoloDiffGitToolbar {
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.stage_file(window, cx)))
             } else {
-                Button::new("unstage-file", "Unstage All")
-                    .width(rems_from_px(80_f32))
+                IconButton::new("unstage-file", IconName::SquareMinus)
+                    .icon_size(IconSize::Small)
                     .disabled(!button_states.unstage_file)
                     .tooltip(Tooltip::for_action_title_in(
                         "Unstage All",
@@ -1035,7 +1802,8 @@ impl Render for SoloDiffGitToolbar {
             }))
             .child(Divider::vertical())
             .child(
-                Button::new("commit", "Commit")
+                IconButton::new("commit", IconName::GitCommit)
+                    .icon_size(IconSize::Small)
                     .tooltip(Tooltip::for_action_title_in(
                         "Commit",
                         &Commit,

@@ -2244,14 +2244,12 @@ impl EditorElement {
 
         if let Some(mut element) = maybe_element {
             let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
-            let overall_height = size.height + HOVER_POPOVER_GAP;
-            let popover_origin = if target_point.y > overall_height {
+            // Flush with the line, above or below, like the other hover popovers: a gap would
+            // also put the mouse outside both the line and the popover on its way to it.
+            let popover_origin = if target_point.y > size.height {
                 point(target_point.x, target_point.y - size.height)
             } else {
-                point(
-                    target_point.x,
-                    target_point.y + line_height + HOVER_POPOVER_GAP,
-                )
+                point(target_point.x, target_point.y + line_height)
             };
 
             let horizontal_offset = (text_hitbox.top_right().x
@@ -10166,6 +10164,12 @@ pub struct EditorLayout {
 impl EditorLayout {
     fn line_end_overshoot(&self) -> Pixels {
         0.15 * self.position_map.line_height
+    }
+
+    /// Whether the blame of the cursor line was laid out at the end of that line.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_inline_blame(&self) -> bool {
+        self.position_map.inline_blame_bounds.is_some()
     }
 }
 

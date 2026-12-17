@@ -22,6 +22,7 @@ askpass.workspace = true
 async-channel.workspace = true
 buffer_diff.workspace = true
 client.workspace = true
+clock.workspace = true
 collections.workspace = true
 component.workspace = true
 db.workspace = true
@@ -48,6 +49,7 @@ rand.workspace = true
 release_channel.workspace = true
 remote_connection.workspace = true
 schemars.workspace = true
+search.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
@@ -83,7 +85,6 @@ pretty_assertions.workspace = true
 project = { workspace = true, features = ["test-support"] }
 rand.workspace = true
 remote_connection = { workspace = true, features = ["test-support"] }
-search.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 task.workspace = true
 tree-sitter-md.workspace = true

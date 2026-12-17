@@ -1274,6 +1274,11 @@ impl Editor {
         self.apply_restore(hunks, window, cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn toggle_single_diff_hunk(&mut self, range: Range<Anchor>, cx: &mut Context<Self>) {
+        self.toggle_diff_hunks_in_ranges(vec![range], cx);
+    }
+
     fn toggle_diff_hunks_in_ranges(
         &mut self,
         ranges: Vec<Range<Anchor>>,
@@ -1295,6 +1300,28 @@ impl Editor {
         self.blame = Some(blame);
         self.show_git_blame_gutter = true;
         cx.notify();
+    }
+
+    /// Installs a precomputed blame (see [`GitBlame::new_static`]) that is drawn inline at the
+    /// end of the cursor line, like the blame of a regular editor, and that is not replaced by
+    /// the live blame. Unlike [`Self::set_blame`] it does not turn on the blame gutter. It is
+    /// for editors whose buffers are not files of the project, such as the old side of a diff.
+    pub fn set_static_inline_blame(
+        &mut self,
+        blame: Entity<GitBlame>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.blame_subscription = Some(cx.observe_in(&blame, window, |_, _, _, cx| cx.notify()));
+        self.blame = Some(blame);
+        self.show_git_blame_inline = self.git_blame_inline_enabled;
+        cx.notify();
+    }
+
+    /// Whether the blame of the cursor line is drawn at the end of that line.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_inline_blame_drawn(&self, window: &Window, cx: &App) -> bool {
+        self.render_git_blame_inline(window, cx)
     }
 
     fn start_git_blame(
@@ -1794,7 +1821,8 @@ pub fn render_diff_hunk_controls(
                     || (!status.has_secondary_hunk() && supports_unstaging)),
             |el| {
                 el.child(if status.has_secondary_hunk() {
-                    Button::new(("stage", row as u64), t!("Stage"))
+                    IconButton::new(("stage", row as u64), IconName::Plus)
+                        .icon_size(IconSize::Small)
                         .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                         .tooltip({
                             let focus_handle = editor.focus_handle(cx);
@@ -1821,7 +1849,8 @@ pub fn render_diff_hunk_controls(
                             }
                         })
                 } else {
-                    Button::new(("unstage", row as u64), t!("Unstage"))
+                    IconButton::new(("unstage", row as u64), IconName::Dash)
+                        .icon_size(IconSize::Small)
                         .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                         .tooltip({
                             let focus_handle = editor.focus_handle(cx);
@@ -1852,7 +1881,8 @@ pub fn render_diff_hunk_controls(
         )
         .when(show_stage_restore && supports_restore, |el| {
             el.child(
-                Button::new(("restore", row as u64), t!("Restore"))
+                IconButton::new(("restore", row as u64), IconName::Undo)
+                    .icon_size(IconSize::Small)
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
                         move |_window, cx| {

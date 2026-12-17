@@ -5,6 +5,7 @@ use editor::{Editor, actions::DiffClipboardWithSelectionData};
 use workspace::{Toast, notifications::NotificationId};
 
 mod blame_ui;
+mod old_side_blame;
 pub mod clone;
 
 use git::{
