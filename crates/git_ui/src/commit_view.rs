@@ -89,6 +89,11 @@ pub struct CommitView {
     remote: Option<GitRemote>,
     is_shallow_boundary: bool,
     file_filter: Option<RepoPath>,
+    /// The files that have an old side, to blame it at the parent commit.
+    old_side_files: Vec<(RepoPath, Entity<BufferDiff>)>,
+    /// The old-side editor and number of files the old-side blame was started for.
+    old_side_blame_key: Option<crate::old_side_blame::OldSideBlameKey>,
+    _old_side_blame_task: Task<()>,
     _load_diff_task: Task<Result<()>>,
 }
 
@@ -539,6 +544,9 @@ impl CommitView {
 
             editor
         });
+        // The editor notifies when the focus moves between the sides, which is when the old-side
+        // blame is started.
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
         let commit_sha = Arc::<str>::from(commit.sha.as_ref());
 
         let repository_clone = repository.clone();
@@ -547,6 +555,7 @@ impl CommitView {
         let load_diff_task = cx.spawn_in(window, async move |this, cx| {
             let mut binary_buffer_ids: HashSet<language::BufferId> = HashSet::default();
             let mut file_statuses: HashMap<language::BufferId, FileStatus> = HashMap::default();
+            let mut old_side_files: Vec<(RepoPath, Entity<BufferDiff>)> = Vec::new();
 
             for file in commit_diff.files {
                 let is_scroll_target = scroll_to.as_ref() == Some(&file.path);
@@ -583,6 +592,7 @@ impl CommitView {
                     .unwrap_or_else(|| file.path.display(PathStyle::local()).to_string());
                 let display_name = format!("{short_sha} - {file_name}");
 
+                let repo_path = file.path.clone();
                 let file = Arc::new(GitBlob {
                     path: file.path.clone(),
                     is_deleted,
@@ -628,6 +638,9 @@ impl CommitView {
                 } else {
                     build_buffer_diff(old_text, &buffer, &language_registry, cx).await?
                 };
+                if !is_binary && !is_created {
+                    old_side_files.push((repo_path, buffer_diff.clone()));
+                }
 
                 let (excerpt_ranges, path) = cx.update(|_, cx| {
                     let snapshot = buffer.read(cx).snapshot();
@@ -686,6 +699,7 @@ impl CommitView {
             }
 
             this.update(cx, |this, cx| {
+                this.old_side_files = old_side_files;
                 let commit_view = cx.weak_entity();
                 this.editor.update(cx, |editor, cx| {
                     editor.rhs_editor().update(cx, |editor, _cx| {
@@ -736,8 +750,57 @@ impl CommitView {
             remote,
             is_shallow_boundary,
             file_filter,
+            old_side_files: Vec::new(),
+            old_side_blame_key: None,
+            _old_side_blame_task: Task::ready(()),
             _load_diff_task: load_diff_task,
         }
+    }
+
+    /// Blames the old side at the parent commit, so that clicking a line there shows the commit
+    /// that introduced it. It starts when the old side is first focused, and not when the view
+    /// opens, because it runs a `git blame` per file.
+    fn attach_old_side_blame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old_side) = self.editor.read(cx).lhs_editor().cloned() else {
+            return;
+        };
+        if self.old_side_files.is_empty()
+            || !old_side.focus_handle(cx).contains_focused(window, cx)
+        {
+            return;
+        }
+        let base_buffers: Vec<_> = self
+            .old_side_files
+            .iter()
+            .map(|(_, diff)| diff.read(cx).base_text_buffer().clone())
+            .collect();
+        let key =
+            crate::old_side_blame::OldSideBlameKey::new(old_side.entity_id(), &base_buffers, cx);
+        if self.old_side_blame_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.old_side_blame_key = Some(key);
+        let requests = self
+            .old_side_files
+            .iter()
+            .zip(base_buffers)
+            .map(|((path, _), base_buffer)| crate::old_side_blame::OldSideBlameRequest {
+                base_buffer,
+                path: path.clone(),
+                revision: crate::old_side_blame::OldSideRevision::Named(format!(
+                    "{}^",
+                    self.commit.sha
+                )),
+            })
+            .collect();
+        self._old_side_blame_task = crate::old_side_blame::attach_old_side_blame(
+            &self.editor,
+            self.project.clone(),
+            self.repository.clone(),
+            requests,
+            window,
+            cx,
+        );
     }
 
     fn scroll_to_path(&self, path: &PathKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -1595,6 +1658,7 @@ impl Item for CommitView {
                     editor
                 }
             });
+            cx.observe(&editor, |_, _, cx| cx.notify()).detach();
             let language_registry = project.read(cx).languages().clone();
             let message = cx.new(|cx| {
                 Markdown::new(
@@ -1618,6 +1682,9 @@ impl Item for CommitView {
                 remote: self.remote.clone(),
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
+                old_side_files: self.old_side_files.clone(),
+                old_side_blame_key: None,
+                _old_side_blame_task: Task::ready(()),
                 _load_diff_task: Task::ready(Ok(())),
             }
         })))
@@ -1627,6 +1694,7 @@ impl Item for CommitView {
 impl Render for CommitView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_stash = self.stash.is_some();
+        self.attach_old_side_blame(window, cx);
 
         v_flex()
             .key_context(if is_stash { "StashDiff" } else { "CommitDiff" })
@@ -1784,6 +1852,126 @@ mod tests {
     use indoc::indoc;
     use language::{Language, LanguageConfig, markdown_lang};
     use settings::SettingsStore;
+
+    /// Focusing the old side of a commit blames it at the parent commit, so that clicking a
+    /// deleted line shows the commit that introduced it.
+    #[gpui::test]
+    async fn test_old_side_of_a_commit_is_blamed_at_its_parent(cx: &mut TestAppContext) {
+        use project::git_store::CommitFile;
+
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(settings::DiffViewStyle::Split);
+                });
+            });
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let parent = "2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c";
+        let sha = "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d";
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/repo",
+            serde_json::json!({ ".git": {}, "file.txt": "one\nthree\n" }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            std::path::Path::new("/repo/.git"),
+            &[("file.txt", "one\nold-only\nthree\n".to_string())],
+            parent,
+        );
+        fs.with_git_state(std::path::Path::new("/repo/.git"), false, |state| {
+            state.refs.insert(format!("{sha}^"), parent.to_string());
+            state.blames_at_revision.insert(
+                (git::repository::repo_path("file.txt"), parent.parse().unwrap()),
+                git::blame::Blame {
+                    entries: vec![git::blame::BlameEntry {
+                        sha: parent.parse().unwrap(),
+                        range: 0..3,
+                        original_line_number: 0,
+                        author: None,
+                        author_mail: None,
+                        author_time: None,
+                        author_tz: None,
+                        committer_name: None,
+                        committer_email: None,
+                        committer_time: None,
+                        committer_tz: None,
+                        summary: None,
+                        previous: None,
+                        filename: String::new(),
+                        boundary: false,
+                    }],
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let project = Project::test(fs.clone() as Arc<dyn fs::Fs>, ["/repo".as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repository = project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CommitView::new(
+                CommitDetails {
+                    sha: sha.into(),
+                    ..Default::default()
+                },
+                CommitDiff {
+                    files: vec![CommitFile {
+                        path: git::repository::repo_path("file.txt"),
+                        old_text: Some("one\nold-only\nthree\n".to_string()),
+                        new_text: Some("one\nthree\n".to_string()),
+                        is_binary: false,
+                    }],
+                    is_shallow_boundary: false,
+                },
+                repository,
+                project.clone(),
+                workspace.clone(),
+                workspace.downgrade(),
+                None,
+                None,
+                None,
+                window,
+                cx,
+            )
+        });
+        for _ in 0..3 {
+            cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+            cx.run_until_parked();
+        }
+        let editor = view.read_with(cx, |view, _| view.editor.clone());
+        let old_side = editor
+            .read_with(cx, |editor, _| editor.lhs_editor().cloned())
+            .expect("a wide commit view is split");
+        let blamed = |cx: &mut gpui::VisualTestContext| {
+            old_side.read_with(cx, |editor, cx| {
+                editor
+                    .blame()
+                    .is_some_and(|blame| blame.read(cx).has_generated_entries())
+            })
+        };
+        assert!(!blamed(cx), "nothing is blamed before the old side is focused");
+
+        cx.update(|window, _| window.activate_window());
+        let handle = old_side.read_with(cx, |editor, cx| editor.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&handle, cx));
+        for _ in 0..3 {
+            cx.simulate_resize(gpui::size(px(3000.), px(800.)));
+            cx.run_until_parked();
+        }
+        assert!(blamed(cx), "the old side is blamed at the parent once it is focused");
+    }
 
     #[gpui::test]
     async fn test_build_buffer_resolves_injected_languages(cx: &mut TestAppContext) {

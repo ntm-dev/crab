@@ -7,7 +7,7 @@ use crate::commit_context_menu::{
 use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
 use crate::commit_view::{CommitView, open_file_at_commit};
-use crate::git_panel_settings::GitPanelScrollbarAccessor;
+use crate::git_panel_settings::{GitPanelListScrollbarAccessor, GitPanelScrollbarAccessor};
 use crate::project_diff::{DeployBranchDiff, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
 use crate::solo_diff_view::{SoloDiffMode, SoloDiffView};
@@ -47,9 +47,9 @@ use gpui::{
     AbsoluteLength, Action, Anchor, AnyElement, AsyncWindowContext, Bounds, ClickEvent,
     ClipboardItem, DismissEvent, DragMoveEvent, Empty, Entity, EventEmitter, FocusHandle,
     Focusable, KeyContext, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    Pixels, Point, PromptButton, PromptLevel, ScrollStrategy, Subscription, Task, TaskExt,
-    TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored, canvas, deferred, list,
-    uniform_list,
+    Pixels, Point, PromptButton, PromptLevel, ScrollHandle, ScrollStrategy, Subscription, Task,
+    TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored, canvas, deferred,
+    list, uniform_list,
 };
 use i18n::{n, t};
 use itertools::Itertools;
@@ -104,8 +104,10 @@ mod render_entries;
 mod selection;
 mod stash;
 mod visible_entries;
+mod worktree_open_modal;
 mod worktrees;
 
+use worktree_open_modal::WorktreeOpenModal;
 use commit_message_prompt::{
     MAX_COMMIT_DIFF_BYTES, build_commit_message_prompt, compress_commit_diff,
 };
@@ -804,6 +806,16 @@ struct HistoryAnchor {
 const HISTORY_COMMIT_ROW_HEIGHT: Pixels = px(28.);
 const HISTORY_FILE_ROW_HEIGHT: Pixels = px(28.);
 const HISTORY_LOADING_DELAY: Duration = Duration::from_millis(150);
+/// Background of a row's action button while the pointer is on it. The row itself already takes
+/// the ghost hover color, and in most themes the element hover color is the same one, so the
+/// button takes the stronger active color to show that it is the target.
+fn row_action_hover(cx: &App) -> gpui::Hsla {
+    cx.theme().colors().element_active
+}
+
+const HISTORY_PAGE_SIZE: usize = 50;
+/// How close to the last row the list has to get before the next page loads.
+const HISTORY_LOAD_AHEAD_ROWS: usize = 5;
 
 struct HistoryFile {
     path: RepoPath,
@@ -1465,6 +1477,8 @@ pub struct GitPanel {
     pending_serialization: Task<()>,
     pub(crate) project: Entity<Project>,
     scroll_handle: UniformListScrollHandle,
+    stashes_scroll_handle: ScrollHandle,
+    worktrees_scroll_handle: ScrollHandle,
     max_width_item_index: Option<usize>,
     selected_entry: Option<usize>,
     marked_entries: HashSet<RepoPath>,
@@ -1488,6 +1502,9 @@ pub struct GitPanel {
     collapsed_history_files: HashMap<Oid, Rc<[HistoryFile]>>,
     history_context_menu_commit: Option<Oid>,
     commit_history: CommitHistory,
+    /// How many of the newest commits the history list shows.
+    commit_history_limit: usize,
+    commit_history_has_more: bool,
     focused_history_entry: Option<usize>,
     history_keyboard_nav: bool,
     pending_history_reveal: Option<Oid>,
@@ -1806,6 +1823,8 @@ impl GitPanel {
                 single_tracked_entry: None,
                 project,
                 scroll_handle,
+                stashes_scroll_handle: ScrollHandle::new(),
+                worktrees_scroll_handle: ScrollHandle::new(),
                 max_width_item_index: None,
                 selected_entry: None,
                 marked_entries: HashSet::default(),
@@ -1824,12 +1843,16 @@ impl GitPanel {
                 bulk_staging: None,
                 stash_entries: Default::default(),
                 active_tab: GitPanelTab::Changes,
-                commit_history_list: ListState::new(0, ListAlignment::Top, px(1000.)),
+                // A small overdraw, so that rows near the end are only drawn
+                // once scrolled to, which is what loads the next page.
+                commit_history_list: ListState::new(0, ListAlignment::Top, px(200.)),
                 history_rows: Rc::from([]),
                 expanded_history_commits: HashMap::default(),
                 collapsed_history_files: HashMap::default(),
                 history_context_menu_commit: None,
                 commit_history: CommitHistory::Loading,
+                commit_history_limit: HISTORY_PAGE_SIZE,
+                commit_history_has_more: false,
                 focused_history_entry: None,
                 history_keyboard_nav: false,
                 pending_history_reveal: None,
@@ -2676,8 +2699,8 @@ impl Render for GitPanel {
                             } else {
                                 self.render_commits_section(window, cx)
                             },
-                            self.render_stashes_section(cx),
-                            self.render_worktrees_section(cx),
+                            self.render_stashes_section(window, cx),
+                            self.render_worktrees_section(window, cx),
                         ];
                         let ordered = self.section_order.map(|index| sections[index].take());
                         this.children(ordered.into_iter().flatten())

@@ -23,13 +23,18 @@ impl GitPanel {
         });
     }
 
-    pub(super) fn render_worktrees_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_worktrees_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let repo = self.active_repository.clone()?;
         let current_path = repo.read(cx).work_directory_abs_path.clone();
         let collapsed = self.worktrees_collapsed;
         let colors = cx.theme().colors();
         let hover_bg = colors.ghost_element_hover;
         let border_variant = colors.border_variant;
+        let panel_background = colors.panel_background;
 
         let header = self
             .section_drag_handle(
@@ -73,6 +78,8 @@ impl GitPanel {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                // The scrollbar only sees the list through this handle.
+                .track_scroll(&self.worktrees_scroll_handle)
                 .children(self.worktrees.iter().enumerate().map(|(index, worktree)| {
                     let name: SharedString = worktree.display_name().to_string().into();
                     let detail: SharedString = if worktree.is_main {
@@ -131,6 +138,7 @@ impl GitPanel {
                             let new_window_action = crab_actions::OpenWorktreeInNewWindow {
                                 path: worktree.path.clone(),
                             };
+                            let menu_name: SharedString = worktree.display_name().to_string().into();
                             let menu_switch = switch_action.clone();
                             let menu_new_window = new_window_action.clone();
                             let current_button_action = switch_action;
@@ -138,15 +146,18 @@ impl GitPanel {
                             row.group(group.clone())
                                 .child(
                                     h_flex()
+                                        .id(("worktree-actions", index))
                                         .gap_0p5()
-                                        .invisible()
-                                        .group_hover(group.clone(), |style| style.visible())
+                                        .w_0()
+                                        .overflow_hidden()
+                                        .group_hover(group.clone(), |style| style.w_auto())
                                         .child(
                                             IconButton::new(
                                                 ("worktree-open-current", index),
                                                 IconName::ExternalLinkIn,
                                             )
                                             .icon_size(IconSize::Medium)
+                                            .hover_background(row_action_hover(cx))
                                             .tooltip(Tooltip::text(t!("Open in Current Window")))
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
@@ -160,6 +171,7 @@ impl GitPanel {
                                                 IconName::ExternalLink,
                                             )
                                             .icon_size(IconSize::Medium)
+                                            .hover_background(row_action_hover(cx))
                                             .tooltip(Tooltip::text(t!("Open in New Window")))
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
@@ -168,40 +180,30 @@ impl GitPanel {
                                             }),
                                         ),
                                 )
-                                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                    // Clicking the row asks where to open the worktree.
-                                    let switch = menu_switch.clone();
-                                    let new_window = menu_new_window.clone();
-                                    let focus_handle = this.focus_handle.clone();
-                                    let menu = ContextMenu::build(window, cx, move |menu, _, _| {
-                                        menu.context(focus_handle.clone())
-                                            .entry(t!("Open in Current Window"), None, {
-                                                let switch = switch.clone();
-                                                move |_, cx| {
-                                                    let switch = switch.clone();
-                                                    cx.defer(move |cx| cx.dispatch_action(&switch));
-                                                }
-                                            })
-                                            .entry(t!("Open in New Window"), None, {
-                                                let new_window = new_window.clone();
-                                                move |_, cx| {
-                                                    let new_window = new_window.clone();
-                                                    cx.defer(move |cx| {
-                                                        cx.dispatch_action(&new_window)
-                                                    });
-                                                }
-                                            })
-                                    });
-                                    this.set_context_menu(
-                                        menu,
-                                        event.position(),
-                                        None,
-                                        window,
-                                        cx,
-                                    );
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    // Clicking the row asks where to open the worktree, in a
+                                    // modal rather than a menu that opens over the rows.
+                                    let name = menu_name.clone();
+                                    let switch = menu_switch.boxed_clone();
+                                    let new_window = menu_new_window.boxed_clone();
+                                    this.workspace
+                                        .update(cx, |workspace, cx| {
+                                            WorktreeOpenModal::toggle(
+                                                workspace, name, switch, new_window, window, cx,
+                                            );
+                                        })
+                                        .ok();
                                 }))
                         })
                 }))
+                // A track, so the bar takes its own column instead of lying over the rows.
+                .custom_scrollbars(
+                    Scrollbars::for_settings::<GitPanelListScrollbarAccessor>()
+                        .tracked_scroll_handle(&self.worktrees_scroll_handle)
+                        .with_track_along(ScrollAxes::Vertical, panel_background),
+                    window,
+                    cx,
+                )
         });
 
         Some(

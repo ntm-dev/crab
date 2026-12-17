@@ -114,7 +114,11 @@ impl GitPanel {
         .detach();
     }
 
-    pub(super) fn render_stashes_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_stashes_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let repo = self.active_repository.clone()?;
         let stash = repo.read(cx).cached_stash();
         let collapsed = self.stashes_collapsed;
@@ -122,6 +126,7 @@ impl GitPanel {
         let colors = cx.theme().colors();
         let hover_bg = colors.ghost_element_hover;
         let border_variant = colors.border_variant;
+        let panel_background = colors.panel_background;
 
         let header = self
             .section_drag_handle(
@@ -165,6 +170,8 @@ impl GitPanel {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                // The scrollbar only sees the list through this handle.
+                .track_scroll(&self.stashes_scroll_handle)
                 .children(stash.entries.iter().map(|entry| {
                     let index = entry.index;
                     let group: SharedString = format!("stash_row_{}", index).into();
@@ -281,6 +288,7 @@ impl GitPanel {
                     let action_button = |id: &'static str, icon: IconName, tip: SharedString| {
                         IconButton::new(ElementId::Name(format!("{id}_{index}").into()), icon)
                             .icon_size(IconSize::Small)
+                            .hover_background(row_action_hover(cx))
                             .tooltip(Tooltip::text(tip))
                     };
                     let row = h_flex()
@@ -329,10 +337,12 @@ impl GitPanel {
                         )
                         .child(
                             h_flex()
+                                .id(("stash-actions", index))
                                 .flex_none()
                                 .gap_0p5()
-                                .invisible()
-                                .group_hover(group, |style| style.visible())
+                                .w_0()
+                                .overflow_hidden()
+                                .group_hover(group, |style| style.w_auto())
                                 .child(
                                     action_button(
                                         "stash_apply",
@@ -366,6 +376,14 @@ impl GitPanel {
                         }));
                     v_flex().w_full().child(row).children(file_rows)
                 }))
+                // A track, so the bar takes its own column instead of lying over the rows.
+                .custom_scrollbars(
+                    Scrollbars::for_settings::<GitPanelListScrollbarAccessor>()
+                        .tracked_scroll_handle(&self.stashes_scroll_handle)
+                        .with_track_along(ScrollAxes::Vertical, panel_background),
+                    window,
+                    cx,
+                )
         });
 
         Some(

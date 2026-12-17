@@ -2,8 +2,8 @@ use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    TextRun, TextStyle, TooltipId, TooltipPlacement, TruncateFrom, WhiteSpace, Window,
+    WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -1249,12 +1249,20 @@ impl Element for InteractiveText {
                         }
                     });
 
+                    let is_pointer_over_owner = Rc::new({
+                        let hitbox = hitbox.clone();
+                        move |window: &Window| hitbox.is_hovered(window)
+                    });
+
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
                         self.tooltip_id,
                         build_tooltip,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,
+                        is_pointer_over_owner,
+                        // The element is the whole text, so the tooltip stays next to the mouse.
+                        TooltipPlacement::default(),
                         None,
                         window,
                     );

@@ -57,6 +57,21 @@ impl ScrollbarVisibility for GitPanelScrollbarAccessor {
     }
 }
 
+/// For the short, inner lists of the Git panel (Stashes, Worktrees). Their bar stays visible
+/// instead of fading out after a second, so it is clear that the list scrolls; the setting can
+/// still turn it off.
+#[derive(Default)]
+pub(crate) struct GitPanelListScrollbarAccessor;
+
+impl ScrollbarVisibility for GitPanelListScrollbarAccessor {
+    fn visibility(&self, cx: &ui::App) -> ShowScrollbar {
+        match GitPanelScrollbarAccessor.visibility(cx) {
+            ShowScrollbar::Never => ShowScrollbar::Never,
+            _ => ShowScrollbar::Always,
+        }
+    }
+}
+
 impl Settings for GitPanelSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let git_panel = content.git_panel.clone().unwrap();

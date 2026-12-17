@@ -7215,6 +7215,43 @@ impl Repository {
         receiver
     }
 
+    /// The best common ancestor of two revisions. A remote project does not resolve it.
+    pub fn merge_base(
+        &mut self,
+        first: String,
+        second: String,
+    ) -> oneshot::Receiver<Result<Option<Oid>>> {
+        self.send_job("merge_base", None, move |git_repo, _cx| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.merge_base(first, second).await
+                }
+                RepositoryState::Remote(_) => Ok(None),
+            }
+        })
+    }
+
+    /// Blames `content` as if it were the working copy of `path`: the lines it shares with
+    /// the history are blamed on the commits that introduced them, the others are not
+    /// committed. A remote project does not blame content.
+    pub fn blame_content(
+        &mut self,
+        path: RepoPath,
+        content: Rope,
+        line_ending: text::LineEnding,
+    ) -> oneshot::Receiver<Result<git::blame::Blame>> {
+        self.send_job("blame_content", None, move |git_repo, _cx| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.blame(path, content, line_ending).await
+                }
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("blaming content is not supported in a remote project")
+                }
+            }
+        })
+    }
+
     pub fn show(&mut self, commit: String) -> oneshot::Receiver<Result<CommitDetails>> {
         let id = self.id;
         self.send_job("show", None, move |git_repo, _cx| async move {

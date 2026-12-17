@@ -30,6 +30,12 @@ pub struct IconButton {
 }
 
 impl IconButton {
+    /// See [`ButtonLike::hover_background`].
+    pub fn hover_background(mut self, color: Hsla) -> Self {
+        self.base = self.base.hover_background(color);
+        self
+    }
+
     pub fn new(id: impl Into<ElementId>, icon: IconName) -> Self {
         let mut this = Self {
             base: ButtonLike::new(id),

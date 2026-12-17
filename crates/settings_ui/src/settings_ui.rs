@@ -818,6 +818,20 @@ fn open_settings_editor_with(
         let scale_factor = current_rem_size / default_rem_size;
         let scaled_bounds: gpui::Size<Pixels> = default_bounds.map(|axis| axis * scale_factor);
 
+        // Open on the display of the window the user is working in, not on the primary one.
+        let display_of = |window: gpui::AnyWindowHandle, cx: &mut App| {
+            window
+                .update(cx, |_, window, cx| window.display(cx).map(|display| display.id()))
+                .ok()
+                .flatten()
+        };
+        let display_id = workspace_handle
+            .and_then(|handle| display_of(handle.into(), cx))
+            .or_else(|| {
+                cx.active_window()
+                    .and_then(|window| display_of(window, cx))
+            });
+
         let app_id = ReleaseChannel::global(cx).app_id();
         let window_decorations = match std::env::var("ZED_WINDOW_DECORATIONS") {
             Ok(val) if val == "server" => gpui::WindowDecorations::Server,
@@ -850,7 +864,12 @@ fn open_settings_editor_with(
                     width: SIDEBAR_WIDTH + CONTENT_MIN_WIDTH,
                     height: px(240.0),
                 }),
-                window_bounds: Some(WindowBounds::centered(scaled_bounds, cx)),
+                window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
+                    display_id,
+                    scaled_bounds,
+                    cx,
+                ))),
+                display_id,
                 ..Default::default()
             },
             |window, cx| {

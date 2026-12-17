@@ -4,6 +4,30 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+## 1.0.8 - 2026-12-17
+
+- Clicking a line on the old side of a split diff, such as a deleted line, shows the commit that introduced it, like the blame of an editor. It works in the file diff, in the project, branch, staged and unstaged diffs, and in the commit, stash and file history diffs.
+- In the file diff view, Cmd+F opens a search bar above the side that has the cursor. The old and the new text each have their own search bar, query and matches, like in VS Code.
+- In the file diff view, Stage, Unstage, Restore, Stage All, Unstage All and Commit are icon buttons with tooltips, and the Stage, Unstage and Restore buttons on each changed hunk are icons too.
+- The Git commit list loads 50 commits at a time, loads more as you scroll, and returns to the top after a pull, a branch switch or reopening the section.
+- Picking a branch that another worktree has checked out opens that worktree instead of failing.
+- Clicking a worktree in the Git panel asks where to open it (this window or a new one) in a modal at the top of the window, instead of a menu over the rows.
+- Selected text in popups that render Markdown (commit details, the blame card, hover cards) stays readable with themes whose selection color is opaque; the highlight is now drawn under the text instead of over it.
+- The Settings window opens on the screen of the window you are working in, not on the main screen.
+- A `.json` file that contains comments is opened as JSONC, so the comments are no longer reported as errors. A file that you mapped to JSON in `file_types` stays JSON.
+- The Stashes and Worktrees lists in the Git panel get a scrollbar when they overflow, in a column of its own so it does not lie over the rows.
+- Hover buttons in the Git panel (Changes, Stashes, Worktrees, Commits) take no room until you hover the row, so names are not cut short, and each button gets its own hover background.
+- With a single terminal, Split and Kill are buttons in the terminal panel header and the "…" menu is not shown (it would be empty). Terminal tabs, the header and the terminal tooltip show the name of the folder the terminal runs in.
+- Tooltips close when you click and stay closed until the pointer leaves, and they are placed below (or above) the element instead of on the mouse, so they do not cover what you hover. The blame card and the hover card above the code close on click, and the blame card sits above the line.
+- New terminals ask which folder to start in when several folders are open. The rows of that modal, and of the "Open in…" modal for worktrees, no longer stick out of the modal when hovered, and long folder paths are cut short.
+- Untracked files up to 50 MiB show their line counts.
+- Untitled files keep their `Untitled-N` names after a restart.
+- Collapsed sections in the debugger stay collapsed across sessions.
+- A long match count in the find bar no longer covers the close button.
+- Language server messages, formatting failures and environment errors show in the Output tab.
+- A toast stays on screen while the pointer is on it, and a dragged scrollbar thumb keeps its hover color.
+- Native context menus show multi-key shortcuts, with new shortcuts for Copy Path, Copy Relative Path and Reveal in Finder.
+
 ## 1.0.7 - 2026-12-07
 
 - Explorer has "Open With..." and the editor tab menu has "Reopen Editor With..." to pick Text Editor or a preview (Markdown, SVG, tabular data) from a quick pick.

@@ -10774,6 +10774,19 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) {
+        // `Untitled-N` numbering lives only on the multi-buffer, so it has to
+        // be put back for the tab to keep its name.
+        if let Some(untitled_index) = EditorDb::global(cx)
+            .get_untitled_index(item_id, workspace_id)
+            .log_err()
+            .flatten()
+            .and_then(|index| usize::try_from(index).ok())
+        {
+            self.buffer.update(cx, |buffer, cx| {
+                buffer.set_untitled_index(untitled_index, cx)
+            });
+        }
+
         if self.buffer_kind(cx) == ItemBufferKind::Singleton
             && !self.mode.is_minimap()
             && WorkspaceSettings::get(None, cx).restore_on_startup

@@ -2287,15 +2287,17 @@ async fn test_add_and_remove_watcher(executor: BackgroundExecutor, cx: &mut Test
     });
     cx.run_until_parked();
 
-    // assert watcher for variable1 was added
+    // assert watcher for variable1 was added, in the watch list rather than the variables
     running_state.update(cx, |running_state, cx| {
         running_state.variable_list().update(cx, |list, _| {
             list.assert_visual_entries(vec![
-                "> variable1",
                 "v Scope 1",
                 "    > variable1 <=== selected",
                 "    > variable2",
             ]);
+        });
+        running_state.watch_list().update(cx, |list, _| {
+            list.assert_visual_entries(vec!["> variable1"]);
         });
     });
 
@@ -2310,16 +2312,22 @@ async fn test_add_and_remove_watcher(executor: BackgroundExecutor, cx: &mut Test
         assert_eq!(2, watcher.variables_reference);
     });
 
-    // select added watcher for variable1
+    // select added watcher for variable1, which lives in the watch list
+    running_state.update_in(cx, |running_state, window, cx| {
+        running_state
+            .watch_list()
+            .update(cx, |_, cx| cx.focus_self(window));
+    });
+    cx.run_until_parked();
     running_state.update(cx, |running_state, cx| {
-        running_state.variable_list().update(cx, |_, cx| {
+        running_state.watch_list().update(cx, |_, cx| {
             cx.dispatch_action(&SelectFirst);
         });
     });
     cx.run_until_parked();
 
     running_state.update(cx, |running_state, cx| {
-        running_state.variable_list().update(cx, |_, cx| {
+        running_state.watch_list().update(cx, |_, cx| {
             cx.dispatch_action(&RemoveWatch);
         });
     });
@@ -2327,8 +2335,15 @@ async fn test_add_and_remove_watcher(executor: BackgroundExecutor, cx: &mut Test
 
     // assert watcher for variable1 was removed
     running_state.update(cx, |running_state, cx| {
+        running_state.watch_list().update(cx, |list, _| {
+            list.assert_visual_entries(vec![]);
+        });
         running_state.variable_list().update(cx, |list, _| {
-            list.assert_visual_entries(vec!["v Scope 1", "    > variable1", "    > variable2"]);
+            list.assert_visual_entries(vec![
+                "v Scope 1",
+                "    > variable1 <=== selected",
+                "    > variable2",
+            ]);
         });
     });
 }

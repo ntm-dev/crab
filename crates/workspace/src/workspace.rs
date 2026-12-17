@@ -6411,7 +6411,7 @@ impl Workspace {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_database_id(&mut self, id: WorkspaceId) {
+    pub fn set_database_id(&mut self, id: WorkspaceId) {
         self.database_id = Some(id);
     }
 
@@ -11957,6 +11957,7 @@ mod tests {
     #[gpui::test]
     async fn test_failed_close_window_resets_removing(cx: &mut TestAppContext) {
         init_test(cx);
+        disable_autosave(cx);
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
@@ -12241,6 +12242,7 @@ mod tests {
     #[gpui::test]
     async fn test_prompting_to_save_only_on_last_item_for_entry(cx: &mut TestAppContext) {
         init_test(cx);
+        disable_autosave(cx);
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
@@ -15525,6 +15527,7 @@ mod tests {
     #[gpui::test]
     async fn test_no_save_prompt_when_multi_buffer_dirty_items_closed(cx: &mut TestAppContext) {
         init_test(cx);
+        disable_autosave(cx);
 
         let fs = FakeFs::new(cx.background_executor.clone());
         let project = Project::test(fs, [], cx).await;
@@ -15670,6 +15673,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        disable_autosave(cx);
 
         let fs = FakeFs::new(cx.background_executor.clone());
         let project = Project::test(fs, [], cx).await;
@@ -17681,6 +17685,17 @@ mod tests {
                     .map(|path| path.path.display(PathStyle::local()).into_owned())
             })
             .collect()
+    }
+
+    /// Crab autosaves on focus change by default, which closes dirty items without asking.
+    pub fn disable_autosave(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.autosave = Some(AutosaveSetting::Off)
+                })
+            });
+        });
     }
 
     pub fn init_test(cx: &mut TestAppContext) {

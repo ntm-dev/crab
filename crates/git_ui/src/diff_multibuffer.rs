@@ -43,7 +43,7 @@ use ztracing::instrument;
 const MAX_CONCURRENT_BUFFER_LOADS: usize = 16;
 
 struct BufferSubscriptions {
-    _diff: Entity<BufferDiff>,
+    diff: Entity<BufferDiff>,
     display_buffer: Entity<Buffer>,
     _diff_subscription: Subscription,
     _conflict_set: Option<Entity<ConflictSet>>,
@@ -59,6 +59,9 @@ pub struct DiffMultibuffer {
     focus_handle: FocusHandle,
     pending_scroll: Option<PathKey>,
     empty_label: SharedString,
+    /// The old-side editor and base text buffers the old-side blame was started for.
+    old_side_blame_key: Option<crate::old_side_blame::OldSideBlameKey>,
+    _old_side_blame_task: Task<()>,
     _task: Task<Result<()>>,
     _subscription: Subscription,
 }
@@ -93,6 +96,9 @@ impl DiffMultibuffer {
             diff_display_editor
         });
         let editor_subscription = cx.subscribe_in(&editor, window, Self::handle_editor_event);
+        // The editor notifies when the focus moves between the sides, which is when the old-side
+        // blame is started.
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
 
         let branch_diff_subscription = cx.subscribe_in(
             &branch_diff,
@@ -158,9 +164,82 @@ impl DiffMultibuffer {
             buffer_subscriptions: Default::default(),
             pending_scroll: None,
             empty_label: empty_label.into(),
+            old_side_blame_key: None,
+            _old_side_blame_task: Task::ready(()),
             _task: task,
             _subscription: Subscription::join(branch_diff_subscription, editor_subscription),
         }
+    }
+
+    /// Blames the old side at the revision the diff is based on, so that clicking a line there
+    /// shows the commit that introduced it. It starts when the old side is first focused, and
+    /// not when the view opens, because it runs a `git blame` per file. A file whose content
+    /// at that revision is not the base text shown (a staged base, a merge base that moved) is
+    /// left out.
+    fn attach_old_side_blame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old_side) = self.editor.read(cx).lhs_editor().cloned() else {
+            return;
+        };
+        if self.buffer_subscriptions.is_empty()
+            || !old_side.focus_handle(cx).contains_focused(window, cx)
+        {
+            return;
+        }
+        let mut files: Vec<_> = self.buffer_subscriptions.iter().collect();
+        files.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let base_buffers: Vec<_> = files
+            .iter()
+            .map(|(_, subscriptions)| {
+                subscriptions.diff.read(cx).base_text_buffer().clone()
+            })
+            .collect();
+        let key = crate::old_side_blame::OldSideBlameKey::new(
+            old_side.entity_id(),
+            &base_buffers,
+            cx,
+        );
+        if self.old_side_blame_key.as_ref() == Some(&key) {
+            return;
+        }
+        let Some(repository) = self.repo(cx) else {
+            return;
+        };
+        let Some(project) = self
+            .workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).project().clone())
+        else {
+            return;
+        };
+        // HEAD and the index are blamed as they are. A merge base is a commit that is not
+        // named, so it is resolved.
+        let revision = match self.diff_base(cx) {
+            DiffBase::Head | DiffBase::Index | DiffBase::Staged => {
+                crate::old_side_blame::OldSideRevision::Contents
+            }
+            DiffBase::Merge { base_ref } => crate::old_side_blame::OldSideRevision::MergeBase {
+                first: base_ref.to_string(),
+                second: "HEAD".to_string(),
+            },
+        };
+        let requests = files
+            .iter()
+            .zip(base_buffers)
+            .map(|((path, _), base_buffer)| crate::old_side_blame::OldSideBlameRequest {
+                base_buffer,
+                path: (*path).clone(),
+                revision: revision.clone(),
+            })
+            .collect();
+        self.old_side_blame_key = Some(key);
+        self._old_side_blame_task = crate::old_side_blame::attach_old_side_blame(
+            &self.editor,
+            project,
+            repository,
+            requests,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn diff_base<'a>(&'a self, cx: &'a App) -> &'a DiffBase {
@@ -477,7 +556,7 @@ impl DiffMultibuffer {
         self.buffer_subscriptions.insert(
             repo_path,
             BufferSubscriptions {
-                _diff: diff.clone(),
+                diff: diff.clone(),
                 display_buffer: display_buffer.clone(),
                 _diff_subscription: diff_subscription,
                 _conflict_set: conflict_set.clone(),
@@ -880,7 +959,8 @@ impl Focusable for DiffMultibuffer {
 }
 
 impl Render for DiffMultibuffer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.attach_old_side_blame(window, cx);
         let is_empty = self.multibuffer.read(cx).is_empty();
         let is_loading = self.branch_diff.read(cx).is_tree_base_loading() || !self._task.is_ready();
         let empty_label = self.empty_label.clone();

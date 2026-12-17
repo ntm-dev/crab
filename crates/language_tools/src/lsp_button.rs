@@ -21,6 +21,7 @@ use project::{
     project_settings::ProjectSettings, trusted_worktrees::TrustedWorktrees,
 };
 use settings::{Settings as _, SettingsStore};
+use terminal_view::terminal_panel::TerminalPanel;
 use ui::{
     ContextMenu, ContextMenuEntry, Indicator, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*,
 };
@@ -454,8 +455,14 @@ impl LanguageServerState {
                                         buffer.set_capability(language::Capability::ReadOnly, cx);
                                     });
 
-                                    workspace.update(cx, |workspace, cx| {
-                                        window_handle.update(cx, |_, window, cx| {
+                                    window_handle.update(cx, |_, window, cx| {
+                                        workspace.update(cx, |workspace, cx| {
+                                            let text = buffer.read(cx).text();
+                                            if TerminalPanel::show_in_output_tab(
+                                                workspace, text, window, cx,
+                                            ) {
+                                                return;
+                                            }
                                             workspace.add_item_to_active_pane(
                                                 Box::new(cx.new(|cx| {
                                                     let mut editor = Editor::for_buffer(

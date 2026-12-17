@@ -18,10 +18,9 @@ pub fn open_output(
 
     let plain_text = terminal::strip_ansi_text(output.as_bytes());
 
-    if let Some(panel) = workspace.focus_panel::<terminal_view::terminal_panel::TerminalPanel>(window, cx)
+    let text = format!("git {operation}\n\n{plain_text}");
+    if terminal_view::terminal_panel::TerminalPanel::show_in_output_tab(workspace, text, window, cx)
     {
-        let text = format!("git {operation}\n\n{plain_text}");
-        panel.update(cx, |panel, cx| panel.show_output(text, window, cx));
         return;
     }
 

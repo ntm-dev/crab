@@ -220,17 +220,17 @@ where
     let app = (*cx).borrow();
     let ui_font = theme::theme_settings(app).ui_font(app).clone();
 
-    // padding to avoid tooltip appearing right below the mouse cursor
-    div().pl_2().pt_2p5().child(
-        v_flex()
-            .elevation_2(app)
-            .font(ui_font)
-            .text_ui(app)
-            .text_color(app.theme().colors().text)
-            .py_1()
-            .px_2()
-            .map(|el| f(el, cx)),
-    )
+    // No transparent padding to keep the tooltip off the mouse: the window places a tooltip next
+    // to its element, or offsets it from the mouse itself, and padding would only show up as a
+    // gap between the tooltip and what it describes.
+    v_flex()
+        .elevation_2(app)
+        .font(ui_font)
+        .text_ui(app)
+        .text_color(app.theme().colors().text)
+        .py_1()
+        .px_2()
+        .map(|el| f(el, cx))
 }
 
 pub struct LinkPreview {

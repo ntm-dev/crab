@@ -119,6 +119,7 @@ dependencies = [
  "project",
  "proto",
  "smallvec",
+ "terminal_view",
  "ui",
  "util",
  "workspace",
@@ -2308,7 +2309,7 @@ dependencies = [
 
 [[package]]
 name = "crab"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "activity_indicator",
  "agent_chat",
@@ -4577,6 +4578,7 @@ dependencies = [
  "async-channel 2.5.0",
  "buffer_diff",
  "client",
+ "clock",
  "collections",
  "component",
  "crab_actions",
@@ -6492,6 +6494,7 @@ dependencies = [
  "serde_json",
  "settings",
  "sysinfo",
+ "terminal_view",
  "theme",
  "theme_settings",
  "tree-sitter",

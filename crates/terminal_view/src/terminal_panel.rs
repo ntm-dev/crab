@@ -5,6 +5,7 @@ use crate::{
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
+    terminal_folder_picker::TerminalFolderModal,
 };
 use breadcrumbs::Breadcrumbs;
 use collections::{HashMap, HashSet};
@@ -19,7 +20,7 @@ use i18n::{n, t, tc};
 use itertools::Itertools;
 use project::{Fs, Project};
 
-use settings::{Settings, TerminalDockPosition};
+use settings::{Settings, TerminalDockPosition, WorkingDirectory};
 use task::{RevealStrategy, RevealTarget, Shell, ShellBuilder, SpawnInTerminal, TaskId};
 use terminal::{Terminal, terminal_settings::TerminalSettings};
 use ui::{
@@ -175,6 +176,21 @@ impl TerminalPanel {
         self.show_debug_console = false;
         self.show_output = false;
         cx.notify();
+    }
+
+    /// Focuses the panel and shows `text` in its Output tab. Returns false when
+    /// the workspace has no terminal panel, so the caller can show it elsewhere.
+    pub fn show_in_output_tab(
+        workspace: &mut Workspace,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> bool {
+        let Some(panel) = workspace.focus_panel::<Self>(window, cx) else {
+            return false;
+        };
+        panel.update(cx, |panel, cx| panel.show_output(text, window, cx));
+        true
     }
 
     pub fn show_output(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -936,10 +952,62 @@ impl TerminalPanel {
             .read(cx)
             .active_item()
             .is_some_and(|item| item.downcast::<TerminalView>().is_some());
+        // Read before any modal opens, because opening one moves focus.
+        let in_center = center_pane_has_focus && active_center_item_is_terminal;
+        let local = action.local;
 
-        if center_pane_has_focus && active_center_item_is_terminal {
-            let working_directory = default_working_directory(workspace, cx);
-            let local = action.local;
+        let folders = Self::folders_to_choose_from(workspace, local, cx);
+        if folders.len() > 1 {
+            let default_folder = default_working_directory(workspace, cx);
+            TerminalFolderModal::toggle(
+                workspace,
+                folders,
+                default_folder,
+                Box::new(move |workspace, folder, window, cx| {
+                    Self::open_new_terminal(workspace, local, in_center, Some(folder), window, cx)
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+
+        let working_directory = default_working_directory(workspace, cx);
+        Self::open_new_terminal(workspace, local, in_center, working_directory, window, cx);
+    }
+
+    /// The open folders a new terminal could start in. Empty when the user
+    /// shouldn't be asked, because the settings already fix the directory.
+    fn folders_to_choose_from(workspace: &Workspace, local: bool, cx: &App) -> Vec<PathBuf> {
+        let fixed_by_settings = matches!(
+            TerminalSettings::get_global(cx).working_directory,
+            WorkingDirectory::AlwaysHome | WorkingDirectory::Always { .. }
+        );
+        // A local terminal on a remote project can't start in a remote folder.
+        if fixed_by_settings || (local && workspace.project().read(cx).is_remote()) {
+            return Vec::new();
+        }
+        workspace
+            .visible_worktrees(cx)
+            .filter_map(|worktree| {
+                let worktree = worktree.read(cx);
+                worktree
+                    .root_entry()?
+                    .is_dir()
+                    .then(|| worktree.abs_path().to_path_buf())
+            })
+            .collect()
+    }
+
+    fn open_new_terminal(
+        workspace: &mut Workspace,
+        local: bool,
+        in_center: bool,
+        working_directory: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        if in_center {
             Self::add_center_terminal(workspace, window, cx, move |project, cx| {
                 if local {
                     project.create_local_terminal(cx)
@@ -958,8 +1026,8 @@ impl TerminalPanel {
         terminal_panel
             .update(cx, |this, cx| {
                 this.add_terminal_shell(
-                    action.local,
-                    default_working_directory(workspace, cx),
+                    local,
+                    working_directory,
                     RevealStrategy::Always,
                     window,
                     cx,
@@ -2140,8 +2208,12 @@ impl TerminalPanel {
                 "├ "
             };
             let group_name = SharedString::from(format!("terminal-list-group-{row_ix}"));
+            let row_directory_name = terminal_view
+                .as_ref()
+                .and_then(|view| terminal_directory_name(view, cx));
             let tooltip_info = TerminalInfoTooltip {
                 title: title.clone(),
+                directory_name: row_directory_name.clone(),
                 pid: None,
                 command_line: None,
                 working_directory: None,
@@ -2274,13 +2346,26 @@ impl TerminalPanel {
                                     })
                             }
                             _ => container.child(
-                                Label::new(format!("{prefix}{title}"))
-                                    .color(if selected {
-                                        Color::Custom(colors.tab_active_foreground)
-                                    } else {
-                                        Color::Default
-                                    })
-                                    .truncate(),
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .child(
+                                        Label::new(format!("{prefix}{title}"))
+                                            .color(if selected {
+                                                Color::Custom(colors.tab_active_foreground)
+                                            } else {
+                                                Color::Default
+                                            })
+                                            .single_line(),
+                                    )
+                                    // The folder the terminal runs in, after its title.
+                                    .children(row_directory_name.map(|name| {
+                                        Label::new(name)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted)
+                                            .single_line()
+                                            .truncate()
+                                    })),
                             ),
                         }),
                 )
@@ -2622,6 +2707,15 @@ impl TerminalPanel {
                 })
             })
             .flatten();
+        let single_directory_name = (item_count == 1)
+            .then(|| {
+                self.center.panes().into_iter().find_map(|pane| {
+                    let item = pane.read(cx).active_item()?;
+                    let terminal_view = item.downcast::<TerminalView>()?;
+                    terminal_directory_name(&terminal_view, cx)
+                })
+            })
+            .flatten();
         h_flex()
             .w_full()
             .h(ui::scaled_px(32.))
@@ -2842,7 +2936,10 @@ impl TerminalPanel {
                                 .px_1()
                                 .items_center()
                                 .child(Icon::new(IconName::Terminal).size(IconSize::Medium))
-                                .child(Label::new(title)),
+                                .child(Label::new(title))
+                                .children(single_directory_name.map(|name| {
+                                    Label::new(name).size(LabelSize::Small).color(Color::Muted)
+                                })),
                         )
                     })
                     .child(
@@ -2889,38 +2986,68 @@ impl TerminalPanel {
                                 }))
                             }),
                     )
-                    .child(
-                        PopoverMenu::new("terminal-header-more-actions")
-                            .trigger(
-                                IconButton::new("terminal-header-more", IconName::Ellipsis)
-                                    .icon_size(IconSize::Medium)
-                                    .tooltip(Tooltip::text(t!("Views and More Actions…"))),
-                            )
-                            .anchor(Anchor::TopRight)
-                            .menu({
-                                let panel = cx.entity().downgrade();
-                                move |window, cx| {
-                                    let split_panel = panel.clone();
-                                    let kill_panel = panel.clone();
-                                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                                        menu.entry(t!("Split Terminal"), None, move |window, cx| {
-                                            split_panel
-                                                .update(cx, |panel, cx| {
-                                                    panel.split_active_terminal(window, cx)
-                                                })
-                                                .ok();
-                                        })
-                                        .entry(t!("Kill Terminal"), None, move |window, cx| {
-                                            kill_panel
-                                                .update(cx, |panel, cx| {
-                                                    panel.kill_active_terminal(window, cx)
-                                                })
-                                                .ok();
-                                        })
-                                    }))
-                                }
-                            }),
-                    )
+                    // With one terminal the two actions are buttons of their own, which leaves
+                    // the menu with nothing in it, so it is not shown.
+                    .when(item_count == 1, |this| {
+                        this.child(
+                            IconButton::new("terminal-header-split", IconName::Split)
+                                .icon_size(IconSize::Medium)
+                                .tooltip(Tooltip::text(t!("Split Terminal")))
+                                .on_click(cx.listener(|panel, _, window, cx| {
+                                    panel.split_active_terminal(window, cx);
+                                })),
+                        )
+                        .child(
+                            IconButton::new("terminal-header-kill", IconName::Trash)
+                                .icon_size(IconSize::Medium)
+                                .tooltip(Tooltip::text(t!("Kill Terminal")))
+                                .on_click(cx.listener(|panel, _, window, cx| {
+                                    panel.kill_active_terminal(window, cx);
+                                })),
+                        )
+                    })
+                    .when(item_count != 1, |this| {
+                        this.child(
+                            PopoverMenu::new("terminal-header-more-actions")
+                                .trigger(
+                                    IconButton::new("terminal-header-more", IconName::Ellipsis)
+                                        .icon_size(IconSize::Medium)
+                                        .tooltip(Tooltip::text(t!("Views and More Actions…"))),
+                                )
+                                .anchor(Anchor::TopRight)
+                                .menu({
+                                    let panel = cx.entity().downgrade();
+                                    move |window, cx| {
+                                        let split_panel = panel.clone();
+                                        let kill_panel = panel.clone();
+                                        Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                            menu.entry(
+                                                t!("Split Terminal"),
+                                                None,
+                                                move |window, cx| {
+                                                    split_panel
+                                                        .update(cx, |panel, cx| {
+                                                            panel.split_active_terminal(window, cx)
+                                                        })
+                                                        .ok();
+                                                },
+                                            )
+                                            .entry(
+                                                t!("Kill Terminal"),
+                                                None,
+                                                move |window, cx| {
+                                                    kill_panel
+                                                        .update(cx, |panel, cx| {
+                                                            panel.kill_active_terminal(window, cx)
+                                                        })
+                                                        .ok();
+                                                },
+                                            )
+                                        }))
+                                    }
+                                }),
+                        )
+                    })
                     )
                     .child(div().w(px(1.)).h(px(16.)).mx_1().bg(colors.border))
                     .child(
@@ -2953,6 +3080,19 @@ impl TerminalPanel {
                     ),
             )
     }
+}
+
+/// Name of the folder a terminal runs in, to show next to its title.
+fn terminal_directory_name(
+    terminal_view: &Entity<TerminalView>,
+    cx: &App,
+) -> Option<SharedString> {
+    let path = terminal_view.read(cx).terminal().read(cx).working_directory()?;
+    let name = match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.to_string_lossy().into_owned(),
+    };
+    Some(name.into())
 }
 
 #[derive(Clone)]
@@ -3024,6 +3164,8 @@ fn open_environment_changes(
 #[derive(Clone)]
 struct TerminalInfoTooltip {
     title: SharedString,
+    /// Name of the folder the terminal runs in, shown after the title.
+    directory_name: Option<SharedString>,
     pid: Option<u32>,
     command_line: Option<String>,
     working_directory: Option<String>,
@@ -3092,7 +3234,14 @@ impl Render for TerminalInfoTooltip {
                         .gap_3()
                         .px_3()
                         .py_2p5()
-                        .child(div().child(self.title.clone()))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().child(self.title.clone()))
+                                .when_some(self.directory_name.clone(), |this, name| {
+                                    this.child(div().text_color(colors.text_muted).child(name))
+                                }),
+                        )
                         .when_some(self.pid, |this, pid| {
                             this.child(div().child(t!("Process ID (PID): {pid}", pid = pid)))
                         })
@@ -4756,6 +4905,100 @@ mod tests {
                 });
             })
             .expect("Failed to read configured terminal panel starts_open");
+    }
+
+    #[gpui::test]
+    async fn test_new_terminal_asks_for_folder_when_several_are_open(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/first", serde_json::json!({})).await;
+        fs.insert_tree("/second", serde_json::json!({})).await;
+        let project = Project::test(fs, ["/first".as_ref(), "/second".as_ref()], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let terminal_panel = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                    workspace.add_panel(panel.clone(), window, cx);
+                    panel
+                })
+            })
+            .unwrap();
+        let items = |cx: &mut TestAppContext| {
+            terminal_panel.read_with(cx, |panel, cx| panel.active_pane.read(cx).items_len())
+        };
+        let items_before = items(cx);
+
+        window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    TerminalPanel::new_terminal(
+                        workspace,
+                        &workspace::NewTerminal::default(),
+                        window,
+                        cx,
+                    );
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            items(cx),
+            items_before,
+            "no terminal before a folder is chosen"
+        );
+        let has_modal = window_handle
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_modal::<TerminalFolderModal>(cx)
+                    .is_some()
+            })
+            .unwrap();
+        assert!(has_modal);
+    }
+
+    /// A long folder path must be cut inside the folder picker, not push its rows (and so their
+    /// hover highlight) past the modal.
+    #[gpui::test]
+    async fn test_folder_picker_rows_stay_inside_the_modal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let long_folder = format!("/{}", "very-long-folder-name/".repeat(12));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/first", serde_json::json!({})).await;
+        let project = Project::test(fs, ["/first".as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            TerminalFolderModal::toggle(
+                workspace,
+                vec![PathBuf::from(long_folder)],
+                None,
+                Box::new(|_, _, _, _| {}),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let modal = cx
+            .debug_bounds("terminal-folder-modal")
+            .expect("the modal is drawn");
+        let row = cx
+            .debug_bounds("terminal-folder-row")
+            .expect("the row is drawn");
+        assert!(
+            row.right() <= modal.right() && row.left() >= modal.left(),
+            "the row {row:?} stays inside the modal {modal:?}"
+        );
     }
 
     #[gpui::test]

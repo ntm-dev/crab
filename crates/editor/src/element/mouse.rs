@@ -89,7 +89,10 @@ impl EditorElement {
                 .is_some_and(|state| state.keyboard_grace);
 
             if mouse_over_inline_blame || mouse_over_popover {
-                editor.show_blame_popover(*buffer_id, blame_entry, event.position, false, cx);
+                // The popover is placed from the top of the hovered line, not from the mouse, so
+                // it sits above the line (or below it) instead of on top of it.
+                let line_top = point(event.position.x, bounds.origin.y);
+                editor.show_blame_popover(*buffer_id, blame_entry, line_top, false, cx);
             } else if !keyboard_grace {
                 editor.hide_blame_popover(false, cx);
             }
@@ -513,6 +516,13 @@ impl EditorElement {
         let point_for_position = position_map.point_for_position(event.position);
         let mut click_count = event.click_count;
         let mut modifiers = event.modifiers;
+
+        // A click closes what hovering opened (the hover card, the blame card), so it does not
+        // linger over the code. A click on those cards never gets here: they occlude the editor.
+        if text_hitbox.is_hovered(window) || gutter_hitbox.is_hovered(window) {
+            crate::hover_popover::hide_hover(editor, cx);
+            editor.hide_blame_popover(true, cx);
+        }
 
         if let Some(hovered_hunk) =
             position_map

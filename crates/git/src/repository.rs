@@ -1022,6 +1022,10 @@ pub trait GitRepository: Send + Sync {
         revision: Oid,
     ) -> BoxFuture<'_, Result<crate::blame::Blame>>;
 
+    /// The best common ancestor of two revisions, or `None` when they have none or one of
+    /// them does not resolve.
+    fn merge_base(&self, first: String, second: String) -> BoxFuture<'_, Result<Option<Oid>>>;
+
     /// Returns the absolute path to the repository. For worktrees, this will be the path to the
     /// worktree's gitdir within the main repository (typically `.git/worktrees/<name>`).
     fn path(&self) -> PathBuf;
@@ -1550,6 +1554,22 @@ impl GitRepository for RealGitRepository {
 
     fn main_repository_path(&self) -> PathBuf {
         self.common_dir.clone()
+    }
+
+    fn merge_base(&self, first: String, second: String) -> BoxFuture<'_, Result<Option<Oid>>> {
+        let git = self.git_binary();
+        self.executor
+            .spawn(async move {
+                let output = git
+                    .build_command(&["merge-base", first.as_str(), second.as_str()])
+                    .output()
+                    .await?;
+                if !output.status.success() {
+                    return Ok(None);
+                }
+                Ok(std::str::from_utf8(&output.stdout)?.trim().parse::<Oid>().ok())
+            })
+            .boxed()
     }
 
     fn show(&self, commit: String) -> BoxFuture<'_, Result<CommitDetails>> {
@@ -4164,7 +4184,9 @@ fn parse_initial_graph_output<'a>(
         .collect()
 }
 
-const MAX_UNTRACKED_DIFF_STAT_FILE_SIZE: u64 = 2 * 1024 * 1024;
+/// Untracked files are read in full on every refresh to count their lines, so
+/// this only excludes files too large for that to be reasonable.
+const MAX_UNTRACKED_DIFF_STAT_FILE_SIZE: u64 = 50 * 1024 * 1024;
 const BINARY_CHECK_LENGTH: usize = 8000;
 
 async fn numstat(

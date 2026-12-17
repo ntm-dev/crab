@@ -1118,6 +1118,15 @@ impl GitRepository for FakeGitRepository {
         })
     }
 
+    fn merge_base(&self, first: String, second: String) -> BoxFuture<'_, Result<Option<Oid>>> {
+        self.with_state_async(false, move |state| {
+            Ok(state
+                .refs
+                .get(&format!("merge-base {first} {second}"))
+                .and_then(|sha| sha.parse().ok()))
+        })
+    }
+
     fn stage_paths(
         &self,
         paths: Vec<RepoPath>,

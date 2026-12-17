@@ -252,12 +252,30 @@ impl Search {
                             .collect::<Vec<_>>();
                         buffers.sort_by_cached_key(|buffer| path_key_sort_key(buffer, cx));
                         buffers
+                            .into_iter()
+                            .filter_map(|buffer| {
+                                let file = buffer.read(cx).file()?;
+                                let sort_key = (file.worktree_id(cx).to_proto(), file.path().clone());
+                                Some((sort_key, buffer))
+                            })
+                            .collect::<Vec<_>>()
                     });
-                    for buffer in early_buffers {
+                    // Open buffers that have no worktree entry (for example excluded files) belong
+                    // between the ones that do, so the results keep arriving in path order.
+                    let mut entryless = std::mem::take(&mut entryless_file_buffers).into_iter().peekable();
+                    for (sort_key, buffer) in early_buffers {
+                        while let Some((_, entryless_buffer)) =
+                            entryless.next_if(|(key, _)| *key < sort_key)
+                        {
+                            _ = grab_buffer_snapshot_tx
+                                .send((entryless_buffer, MatchPositionHint::default()))
+                                .await;
+                        }
                         _ = grab_buffer_snapshot_tx
                             .send((buffer, MatchPositionHint::default()))
                             .await;
                     }
+                    entryless_file_buffers = entryless.collect();
                 }
 
                 let (find_all_matches_tx, find_all_matches_rx) =

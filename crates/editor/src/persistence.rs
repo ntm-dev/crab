@@ -232,6 +232,9 @@ impl Domain for EditorDb {
                 PRIMARY KEY(workspace_id, path, start)
             );
         ),
+        sql! (
+            ALTER TABLE editors ADD COLUMN untitled_index INTEGER;
+        ),
     ];
 }
 
@@ -265,6 +268,21 @@ impl EditorDb {
                 language = ?6,
                 mtime_seconds = ?7,
                 mtime_nanos = ?8
+        }
+    }
+
+    query! {
+        pub fn get_untitled_index(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<i64>> {
+            SELECT untitled_index FROM editors
+            WHERE item_id = ? AND workspace_id = ? AND untitled_index IS NOT NULL
+        }
+    }
+
+    query! {
+        pub async fn save_untitled_index(item_id: ItemId, workspace_id: WorkspaceId, untitled_index: i64) -> Result<()> {
+            UPDATE OR IGNORE editors
+            SET untitled_index = ?3
+            WHERE item_id = ?1 AND workspace_id = ?2
         }
     }
 

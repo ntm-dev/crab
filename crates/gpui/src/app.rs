@@ -3035,6 +3035,14 @@ pub struct AnyTooltip {
     /// instead of next to the mouse. Falls back to the right side when there is no room.
     pub anchor_left_of: Option<Bounds<Pixels>>,
 
+    /// Bounds of the element the tooltip belongs to. When set, the tooltip is placed outside of
+    /// them, so it never covers the element it describes, and only the horizontal position
+    /// follows the mouse.
+    pub hovered_bounds: Option<Bounds<Pixels>>,
+
+    /// With `hovered_bounds`, place the tooltip above them rather than below when there is room.
+    pub place_above: bool,
+
     /// Given the bounds of the tooltip, checks whether the tooltip should still be visible and
     /// updates its state accordingly. This is needed atop the hovered element's mouse move handler
     /// to handle the case where the element is not painted (e.g. via use of `visible_on_hover`).
