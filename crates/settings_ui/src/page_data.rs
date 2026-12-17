@@ -7692,7 +7692,7 @@ fn version_control_page() -> SettingsPage {
 }
 
 fn agent_chat_page() -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 4] {
+    fn general_section() -> [SettingsPageItem; 5] {
         [
             SettingsPageItem::SectionHeader(n!("General")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -7733,6 +7733,22 @@ fn agent_chat_page() -> SettingsPage {
                     },
                     write: |settings_content, value, _| {
                         settings_content.agent_chat.get_or_insert_default().chat_panel_dock = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Agent Workflows Dock"),
+                description: n!("Where to dock the Agent Workflows panel."),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.diagram_panel_dock"),
+                    pick: |settings_content| {
+                        settings_content.agent_chat.as_ref()?.diagram_panel_dock.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.agent_chat.get_or_insert_default().diagram_panel_dock =
+                            value;
                     },
                 }),
                 metadata: None,

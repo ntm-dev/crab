@@ -3,9 +3,11 @@
 
 use crate::{
     NewDiagram, ToggleFocus,
+    edge_paths::auto_place,
     events::{self, ChangeKind, DiagramEvents},
     view::{DiagramView, display_title},
 };
+use agent_chat::AgentChatSettings;
 use anyhow::Result;
 use editor::{Editor, EditorEvent};
 use gpui::{
@@ -15,8 +17,11 @@ use gpui::{
     anchored, deferred, relative, rems,
 };
 use i18n::{n, t};
-use orchestrator::{Diagram, DiagramStore, DiagramSummary, LoadError, diagrams_directory};
+use orchestrator::{
+    Diagram, DiagramStore, DiagramSummary, LoadError, Workflow, diagrams_directory,
+};
 use db::kvp::KeyValueStore;
+use settings::{DockSide, Settings as _};
 use std::{path::PathBuf, time::SystemTime};
 use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 use util::ResultExt as _;
@@ -385,6 +390,53 @@ impl DiagramPanel {
         Ok(diagram.id)
     }
 
+    /// Asks for a workflow TOML file, saves it as a new diagram and opens that.
+    fn import_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t!("Import from TOML")),
+        });
+        cx.spawn_in(window, async move |panel, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let read = cx
+                .background_spawn(async move { std::fs::read_to_string(&path) })
+                .await;
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    match read
+                        .map_err(anyhow::Error::from)
+                        .and_then(|source| panel.import_workflow(&source, cx))
+                    {
+                        Ok(id) => panel.open(&id, window, cx),
+                        Err(error) => panel.show_error(import_error_message(&error), cx),
+                    }
+                })
+                .log_err();
+        })
+        .detach();
+    }
+
+    /// Saves the workflow written as TOML in `source` as a new diagram, its boxes laid out like
+    /// the view's "Auto layout" does, and returns its id. A file that is not a valid workflow
+    /// saves nothing.
+    pub(crate) fn import_workflow(&mut self, source: &str, cx: &mut Context<Self>) -> Result<String> {
+        let workflow = Workflow::parse(source)?;
+        let mut diagram = Diagram::from_workflow(&workflow)?;
+        auto_place(&mut diagram);
+        let diagram = self.store.save_new(diagram)?;
+        self.selected = Some(diagram.id.clone());
+        self.refresh(cx);
+        DiagramEvents::emit(&diagram.id, ChangeKind::Created, None, cx);
+        Ok(diagram.id)
+    }
+
     /// Saves a copy of diagram `id`, titled after it, and opens the copy.
     fn duplicate_diagram(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(title) = self.summary(id).map(|summary| display_title(&summary.title)) else {
@@ -603,6 +655,15 @@ impl DiagramPanel {
                     .child(div().truncate().child(t!("Agent Workflows"))),
             )
             .child(self.render_sort_menu(cx))
+            .child(
+                div().debug_selector(|| "diagram-panel-import".into()).child(
+                    IconButton::new("diagram-panel-import", IconName::FileCode)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .tooltip(Tooltip::text(t!("Import from TOML")))
+                        .on_click(cx.listener(|this, _, window, cx| this.import_diagram(window, cx))),
+                ),
+            )
             .child(
                 div().debug_selector(|| "diagram-panel-new".into()).child(
                     IconButton::new("diagram-panel-new", IconName::Plus)
@@ -901,6 +962,13 @@ fn create_error_message(error: &anyhow::Error) -> SharedString {
     )
 }
 
+fn import_error_message(error: &anyhow::Error) -> SharedString {
+    t!(
+        "Couldn't import the agent workflow: {error}",
+        error = format!("{error:#}")
+    )
+}
+
 fn open_error_message(error: &anyhow::Error) -> SharedString {
     t!(
         "Couldn't open the agent workflow: {error}",
@@ -988,16 +1056,27 @@ impl Panel for DiagramPanel {
         "DiagramPanel"
     }
 
-    /// Always the left dock, next to the chats.
-    fn position(&self, _: &Window, _: &App) -> DockPosition {
-        DockPosition::Left
+    /// The `agent_chat.diagram_panel_dock` setting's side, the left next to the chats by default.
+    fn position(&self, _: &Window, cx: &App) -> DockPosition {
+        match AgentChatSettings::get_global(cx).diagram_panel_dock {
+            DockSide::Left => DockPosition::Left,
+            DockSide::Right => DockPosition::Right,
+        }
     }
 
     fn position_is_valid(&self, position: DockPosition) -> bool {
-        position == DockPosition::Left
+        matches!(position, DockPosition::Left | DockPosition::Right)
     }
 
-    fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
+    fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
+        let dock = match position {
+            DockPosition::Left | DockPosition::Bottom => DockSide::Left,
+            DockPosition::Right => DockSide::Right,
+        };
+        settings::update_settings_file(<dyn fs::Fs>::global(cx), cx, move |content, _| {
+            content.agent_chat.get_or_insert_default().diagram_panel_dock = Some(dock);
+        });
+    }
 
     /// Runs may have ended since the panel was last shown: an order by runs reads them again.
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
@@ -1659,15 +1738,83 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn the_panel_stays_in_the_left_dock(cx: &mut TestAppContext) {
+    async fn a_workflow_file_is_imported_as_a_laid_out_diagram(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (panel, cx) = open(directory.path(), cx);
+        let source = r#"
+name = "Add login"
+[[task]]
+id = "api"
+prompt = "Write the endpoint"
+[[task]]
+id = "ui"
+agent = "codex"
+prompt = "Write the form"
+depends_on = ["api"]
+"#;
+
+        let id = panel
+            .update(cx, |panel, cx| panel.import_workflow(source, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        let diagram = DiagramStore::new(directory.path().to_path_buf())
+            .load(&id)
+            .unwrap();
+        assert_eq!(diagram.title, "Add login");
+        assert_eq!(diagram.nodes.len(), 2);
+        assert_eq!(diagram.nodes[1].agent.as_deref(), Some("codex"));
+        assert_eq!(diagram.nodes[1].prompt, "Write the form");
+        assert!(diagram.edges.iter().any(|edge| edge.joins("api", "ui")));
+        assert!(
+            diagram.nodes[0].x < diagram.nodes[1].x,
+            "the task that runs first is laid out to the left"
+        );
+        assert_eq!(rows(&panel, cx), ["Add login"]);
+    }
+
+    #[gpui::test]
+    async fn a_file_that_is_not_a_workflow_is_refused_and_saves_nothing(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let (panel, cx) = open(directory.path(), cx);
 
+        for source in [
+            "this is { not toml",
+            "name = \"Empty\"",
+            "name = \"x\"\n[[task]]\nid = \"a\"\nprompt = \"p\"\ndepends_on = [\"ghost\"]",
+        ] {
+            let result = panel.update(cx, |panel, cx| panel.import_workflow(source, cx));
+            assert!(result.is_err(), "{source}");
+        }
+        assert!(json_files(directory.path()).is_empty());
+        assert!(rows(&panel, cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn the_panel_docks_where_the_setting_says(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (panel, cx) = open(directory.path(), cx);
+
+        for (side, expected) in [
+            (DockSide::Right, DockPosition::Right),
+            (DockSide::Left, DockPosition::Left),
+        ] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        content.agent_chat.get_or_insert_default().diagram_panel_dock = Some(side)
+                    })
+                })
+            });
+            panel.update_in(cx, |panel, window, cx| {
+                assert_eq!(panel.position(window, cx), expected);
+            });
+        }
+
         panel.update_in(cx, |panel, window, cx| {
-            panel.set_position(DockPosition::Right, window, cx);
             assert_eq!(panel.position(window, cx), DockPosition::Left);
             assert!(panel.position_is_valid(DockPosition::Left));
-            assert!(!panel.position_is_valid(DockPosition::Right));
+            assert!(panel.position_is_valid(DockPosition::Right));
             assert!(!panel.position_is_valid(DockPosition::Bottom));
             assert_eq!(panel.default_size(window, cx), px(300.));
             assert_eq!(panel.activation_priority(), 10);

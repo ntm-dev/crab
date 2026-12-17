@@ -1079,6 +1079,10 @@ pub struct AgentChatSettingsContent {
     ///
     /// Default: right
     pub chat_panel_dock: Option<DockSide>,
+    /// Which side of the window the Agent Workflows (diagrams) panel docks to.
+    ///
+    /// Default: left
+    pub diagram_panel_dock: Option<DockSide>,
     /// Which key sends a message from the chat box.
     ///
     /// Default: "enter"

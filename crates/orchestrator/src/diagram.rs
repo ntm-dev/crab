@@ -646,6 +646,65 @@ impl Diagram {
         Ok(workflow)
     }
 
+    /// The diagram of a workflow: a box per task, titled by its id, an arrow from each task it
+    /// waits for (`depends_on` after success, `after` after finish) and a loop arrow per loop.
+    /// The boxes are all at the origin: the caller lays them out. Fails when the workflow does
+    /// not [`Workflow::validate`].
+    pub fn from_workflow(workflow: &Workflow) -> Result<Diagram> {
+        workflow.validate()?;
+        let mut diagram = Diagram::new(&workflow.name);
+        for task in &workflow.tasks {
+            diagram.nodes.push(Node {
+                id: task.id.clone(),
+                title: task.id.clone(),
+                agent: task.agent.clone(),
+                prompt: task.prompt.clone(),
+                x: 0.,
+                y: 0.,
+                color: None,
+                background: None,
+                icon: None,
+                width: None,
+                height: None,
+                settings: task.settings.clone(),
+                coordinator: task.coordinator,
+            });
+        }
+        let arrow = |diagram: &mut Diagram, from: &String, to: &str, kind: EdgeKind| {
+            // There is at most one arrow between a pair: a task listed in both `depends_on` and
+            // `after` keeps the stricter one, which comes first.
+            if !diagram.edges.iter().any(|edge| edge.joins(from, to)) {
+                diagram.edges.push(Edge {
+                    from: from.clone(),
+                    to: to.to_string(),
+                    from_side: None,
+                    to_side: None,
+                    kind,
+                });
+            }
+        };
+        for task in &workflow.tasks {
+            for from in &task.depends_on {
+                arrow(&mut diagram, from, &task.id, EdgeKind::AfterSuccess);
+            }
+            for from in &task.after {
+                arrow(&mut diagram, from, &task.id, EdgeKind::AfterFinish);
+            }
+        }
+        for repeat in &workflow.loops {
+            arrow(
+                &mut diagram,
+                &repeat.from,
+                &repeat.to,
+                EdgeKind::Loop {
+                    rounds: repeat.rounds(),
+                    stop_when: repeat.stop_when.clone(),
+                },
+            );
+        }
+        Ok(diagram)
+    }
+
     /// Draws a task the coordinator added while the run goes: a node one column right of the
     /// right-most box it waits for (of `coordinator` when it waits for none), below every box in
     /// that column, with an arrow from each box it waits for. A task that waits for nothing gets
@@ -1029,6 +1088,62 @@ mod tests {
         assert_eq!(diagram.nodes.len(), 3);
         let unique: std::collections::BTreeSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), 3);
+    }
+
+    #[test]
+    fn a_workflow_becomes_a_diagram_and_back() {
+        let source = r#"
+name = "Ship it"
+
+[[task]]
+id = "api"
+agent = "codex"
+prompt = "Write the endpoint"
+
+[[task]]
+id = "ui"
+prompt = "Write the form"
+depends_on = ["api"]
+
+[[task]]
+id = "review"
+prompt = "Review"
+depends_on = ["ui"]
+after = ["api"]
+
+[[loop]]
+from = "review"
+to = "ui"
+rounds = 4
+stop_when = "LGTM"
+"#;
+        let workflow = Workflow::parse(source).unwrap();
+        let diagram = Diagram::from_workflow(&workflow).unwrap();
+        assert_eq!(diagram.title, "Ship it");
+        assert_eq!(diagram.nodes.len(), 3);
+        assert_eq!(diagram.nodes[0].agent.as_deref(), Some("codex"));
+        assert_eq!(diagram.nodes[1].prompt, "Write the form");
+        assert!(diagram.edges.iter().any(|edge| edge.joins("api", "ui")));
+        assert!(diagram.edges.iter().any(|edge| edge.joins("ui", "review")));
+        assert!(diagram.edges.iter().any(|edge| edge.joins("api", "review")
+            && edge.kind == EdgeKind::AfterFinish));
+        assert!(diagram.edges.iter().any(|edge| edge.joins("review", "ui")
+            && edge.kind
+                == EdgeKind::Loop {
+                    rounds: 4,
+                    stop_when: "LGTM".into()
+                }));
+        assert_eq!(diagram.to_workflow().unwrap(), workflow);
+    }
+
+    #[test]
+    fn a_workflow_that_is_not_valid_does_not_become_a_diagram() {
+        let workflow = Workflow {
+            name: "Empty".into(),
+            tasks: Vec::new(),
+            loops: Vec::new(),
+        };
+        assert!(Diagram::from_workflow(&workflow).is_err());
     }
 
     #[test]
