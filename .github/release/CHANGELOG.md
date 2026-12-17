@@ -4,6 +4,8 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+## 1.0.8 - 2026-12-17
+
 - Clicking a line on the old side of a split diff, such as a deleted line, shows the commit that introduced it, like the blame of an editor. It works in the file diff, in the project, branch, staged and unstaged diffs, and in the commit, stash and file history diffs.
 - In the file diff view, Cmd+F opens a search bar above the side that has the cursor. The old and the new text each have their own search bar, query and matches, like in VS Code.
 - In the file diff view, Stage, Unstage, Restore, Stage All, Unstage All and Commit are icon buttons with tooltips, and the Stage, Unstage and Restore buttons on each changed hunk are icons too.
