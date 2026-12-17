@@ -2355,8 +2355,8 @@ fn native_chord_label(keystrokes: &[KeybindingKeystroke]) -> String {
             let mut label = String::new();
             for (enabled, symbol) in [
                 (modifiers.control, "⌃"),
-                (modifiers.shift, "⇧"),
                 (modifiers.alt, "⌥"),
+                (modifiers.shift, "⇧"),
                 (modifiers.platform, "⌘"),
             ] {
                 if enabled {

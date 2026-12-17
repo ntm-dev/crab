@@ -1574,9 +1574,53 @@ impl PickerDelegate for BranchListDelegate {
                 };
 
                 let branch = branch.clone();
-                cx.spawn(async move |_, cx| {
-                    repo.update(cx, |repo, _| repo.change_branch(branch.name().to_string()))
-                        .await??;
+                let workspace = self.workspace.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    // Git refuses to check out a branch that another worktree
+                    // holds, so open that worktree instead. Checking out a
+                    // remote branch checks out its local counterpart.
+                    let local_name = match branch.name().split_once('/') {
+                        Some((_, name)) if branch.is_remote() => name,
+                        _ => branch.name(),
+                    };
+                    let local_ref = format!("refs/heads/{local_name}");
+                    let is_checked_out_here = repo.read_with(cx, |repo, _| {
+                        repo.branch
+                            .as_ref()
+                            .is_some_and(|branch| branch.ref_name.as_ref() == local_ref)
+                    });
+
+                    let worktrees = repo
+                        .update(cx, |repo, _| repo.worktrees())
+                        .await?
+                        .log_err()
+                        .unwrap_or_default();
+                    let holding_worktree = worktrees.iter().find(|worktree| {
+                        !is_checked_out_here
+                            && worktree
+                                .ref_name
+                                .as_ref()
+                                .is_some_and(|ref_name| ref_name.as_ref() == local_ref)
+                    });
+
+                    if let Some(worktree) = holding_worktree {
+                        let main_worktree_path = worktrees
+                            .iter()
+                            .find(|worktree| worktree.is_main)
+                            .map(|worktree| worktree.path.as_path());
+                        let action = crab_actions::SwitchWorktree {
+                            path: worktree.path.clone(),
+                            display_name: worktree.directory_name(main_worktree_path),
+                        };
+                        workspace.update_in(cx, |workspace, window, cx| {
+                            git_ui_core::worktree_service::handle_switch_worktree(
+                                workspace, &action, window, None, cx,
+                            );
+                        })?;
+                    } else {
+                        repo.update(cx, |repo, _| repo.change_branch(branch.name().to_string()))
+                            .await??;
+                    }
 
                     anyhow::Ok(())
                 })
@@ -2399,6 +2443,84 @@ mod tests {
     ) -> (Entity<Project>, Entity<Repository>) {
         let (_, project, repository) = init_fake_repository_with_fs(cx).await;
         (project, repository)
+    }
+
+    #[gpui::test]
+    async fn test_confirming_branch_of_another_worktree_switches_to_it(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, project, repository) = init_fake_repository_with_fs(cx).await;
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        cx.run_until_parked();
+
+        let worktree_path = std::path::PathBuf::from(path!("/worktrees/diagram"));
+        cx.update(|cx| {
+            repository.update(cx, |repository, _| {
+                repository.create_worktree(
+                    git::repository::CreateWorktreeTarget::NewBranch {
+                        branch_name: "diagram".to_string(),
+                        base_sha: Some("deadbeef".to_string()),
+                    },
+                    worktree_path.clone(),
+                )
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        cx.run_until_parked();
+
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        let branch_list = cx.update(|window, cx| {
+            cx.new(|cx| {
+                BranchList::new(
+                    workspace.downgrade(),
+                    Some(repository.clone()),
+                    BranchListStyle::Modal,
+                    rems(34.),
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+
+        branch_list.update_in(&mut cx, |branch_list, window, cx| {
+            branch_list.picker.update(cx, |picker, cx| {
+                picker.delegate.matches = vec![Entry::Branch {
+                    branch: create_test_branch("diagram", false, None, Some(1)),
+                    positions: Vec::new(),
+                }];
+                picker.delegate.selected_index = 0;
+                picker.delegate.confirm(false, window, cx);
+            })
+        });
+        cx.run_until_parked();
+
+        let active_paths = window_handle
+            .read_with(&cx, |multi_workspace, cx| {
+                multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(active_paths, vec![worktree_path]);
+        repository.read_with(&cx, |repository, _| {
+            assert_ne!(
+                repository.branch.as_ref().map(|branch| branch.name()),
+                Some("diagram"),
+                "the branch held by another worktree must not be checked out here"
+            );
+        });
     }
 
     #[gpui::test]

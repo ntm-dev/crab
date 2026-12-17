@@ -624,12 +624,57 @@ impl LanguageRegistry {
         cx: &App,
     ) -> Option<LanguageId> {
         let user_file_types = all_language_settings(Some(file), cx);
+        let path = file.full_path(cx);
 
-        self.language_for_file_internal(
-            &file.full_path(cx),
-            content,
-            Some(&user_file_types.file_types),
+        let language_id =
+            self.language_for_file_internal(&path, content, Some(&user_file_types.file_types))?;
+        Some(
+            content
+                .and_then(|content| {
+                    self.jsonc_for_json_with_comments(
+                        language_id,
+                        &path,
+                        content,
+                        &user_file_types.file_types,
+                    )
+                })
+                .unwrap_or(language_id),
         )
+    }
+
+    /// A `.json` file that contains comments is JSONC: JSON does not allow comments, so the
+    /// JSON language server would flag every one of them as an error.
+    ///
+    /// Returns `None` to keep `language_id` as it is. A file that the user mapped to JSON
+    /// with `file_types` stays JSON.
+    fn jsonc_for_json_with_comments(
+        self: &Arc<Self>,
+        language_id: LanguageId,
+        path: &Path,
+        content: &Rope,
+        user_file_types: &FxHashMap<Arc<str>, (GlobSet, Vec<String>)>,
+    ) -> Option<LanguageId> {
+        let state = self.state.read();
+        let is_json = state
+            .available_languages
+            .get_language(language_id)
+            .is_some_and(|language| language.name().0.as_ref() == "JSON");
+        if !is_json {
+            return None;
+        }
+        if user_file_types
+            .get("JSON")
+            .is_some_and(|(globs, _)| globs.is_match(path))
+        {
+            return None;
+        }
+        if !rope_has_json_comment(content) {
+            return None;
+        }
+        state
+            .available_languages
+            .find_by_exact_name("JSONC")
+            .map(|language| language.id())
     }
 
     pub fn language_for_file_path(self: &Arc<Self>, path: &Path) -> Option<LanguageId> {
@@ -1096,9 +1141,125 @@ impl ServerStatusSender {
     }
 }
 
+/// Whether the text has a `//` or `/* */` comment outside of its strings.
+///
+/// Only the first megabyte is scanned, as this runs when a file opens.
+fn rope_has_json_comment(content: &Rope) -> bool {
+    const MAX_SCANNED_BYTES: usize = 1024 * 1024;
+
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut after_slash = false;
+    let mut scanned = 0;
+    for chunk in content.chunks() {
+        // Bytes of a multi-byte character are never `"`, `\` or `/`, so bytes are enough.
+        for &byte in chunk.as_bytes() {
+            scanned += 1;
+            if scanned > MAX_SCANNED_BYTES {
+                return false;
+            }
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if after_slash {
+                if byte == b'/' || byte == b'*' {
+                    return true;
+                }
+                after_slash = false;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'/' => after_slash = true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn has_comment(text: &str) -> bool {
+        rope_has_json_comment(&Rope::from(text))
+    }
+
+    #[test]
+    fn json_comments_are_found_outside_of_strings_only() {
+        assert!(has_comment("{\n  \"a\": 1,\n  // note\n  \"b\": 2\n}"));
+        assert!(has_comment("{ /* note */ \"a\": 1 }"));
+        assert!(!has_comment("{ \"url\": \"https://example.com\" }"));
+        assert!(!has_comment("{ \"glob\": \"/* not a comment */\" }"));
+        assert!(!has_comment("{ \"quote\": \"a \\\" // still a string\" }"));
+        assert!(!has_comment("{ \"a\": [1, 2, 3] }"));
+        assert!(!has_comment(""));
+    }
+
+    fn json_registry(cx: &gpui::TestAppContext) -> Arc<LanguageRegistry> {
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        for (name, suffixes) in [("JSON", vec!["json"]), ("JSONC", vec!["jsonc"])] {
+            registry.register_test_language(LanguageConfig {
+                name: name.into(),
+                matcher: Arc::new(LanguageMatcher {
+                    path_suffixes: suffixes.into_iter().map(String::from).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        registry
+    }
+
+    #[gpui::test]
+    fn a_json_file_with_comments_is_jsonc(cx: &mut gpui::TestAppContext) {
+        let registry = json_registry(cx);
+        let path = Path::new("/project/settings.json");
+        let json = registry.language_for_file_path(path).unwrap();
+        let jsonc = registry
+            .language_for_file_path(Path::new("/project/settings.jsonc"))
+            .unwrap();
+        assert_ne!(json, jsonc);
+
+        let no_user_types = FxHashMap::default();
+        let upgraded = |text: &str, user_file_types: &FxHashMap<_, _>| {
+            registry.jsonc_for_json_with_comments(json, path, &Rope::from(text), user_file_types)
+        };
+        assert_eq!(upgraded("{\n  // note\n  \"a\": 1\n}", &no_user_types), Some(jsonc));
+        assert_eq!(upgraded("{ \"url\": \"https://x\" }", &no_user_types), None);
+
+        // A file that the user mapped to JSON stays JSON.
+        let mut user_file_types = FxHashMap::default();
+        user_file_types.insert(
+            Arc::<str>::from("JSON"),
+            (
+                globset::GlobSetBuilder::new()
+                    .add(globset::Glob::new("**/settings.json").unwrap())
+                    .build()
+                    .unwrap(),
+                vec!["**/settings.json".to_string()],
+            ),
+        );
+        assert_eq!(upgraded("{ // note\n}", &user_file_types), None);
+
+        // Only JSON is upgraded.
+        assert_eq!(
+            registry.jsonc_for_json_with_comments(
+                jsonc,
+                Path::new("/project/settings.jsonc"),
+                &Rope::from("{ // note\n}"),
+                &no_user_types,
+            ),
+            None
+        );
+    }
 
     #[test]
     fn dropping_server_status_subscription_unregisters_sender() {

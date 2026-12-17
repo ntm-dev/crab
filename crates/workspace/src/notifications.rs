@@ -28,6 +28,8 @@ pub struct Notifications {
     toast_epochs: HashMap<NotificationId, u64>,
     next_epoch: u64,
     pub(crate) toast_hidden: std::collections::HashSet<NotificationId>,
+    /// The toast under the pointer: it stays until the pointer leaves.
+    toast_hovered: Option<NotificationId>,
     pub(crate) center_visible: bool,
     pub(crate) do_not_disturb: bool,
     pub(crate) unseen: usize,
@@ -40,6 +42,23 @@ impl Deref for Notifications {
         &self.notifications
     }
 }
+
+impl Notifications {
+    pub(crate) fn set_toast_hovered(&mut self, id: &NotificationId, hovered: bool) {
+        if hovered {
+            self.toast_hovered = Some(id.clone());
+        } else if self.toast_hovered.as_ref() == Some(id) {
+            self.toast_hovered = None;
+        }
+    }
+
+    fn is_toast_hovered(&self, id: &NotificationId) -> bool {
+        self.toast_hovered.as_ref() == Some(id)
+    }
+}
+
+/// How long a toast the pointer was on stays after the pointer leaves it.
+const TOAST_LINGER: Duration = Duration::from_secs(2);
 
 impl std::ops::DerefMut for Notifications {
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -190,15 +209,40 @@ impl Workspace {
         self.notifications.next_epoch += 1;
         self.notifications.toast_epochs.insert(id.clone(), epoch);
         self.notifications.toast_hidden.remove(&id);
+        self.after_toast_time(id, epoch, duration, cx, |workspace, id, cx| {
+            workspace.notifications.toast_hidden.insert(id);
+            cx.notify();
+        });
+    }
+
+    /// Runs `then` on toast `id` once `duration` has passed, unless a newer toast took its id
+    /// (its epoch changed). While the pointer is on the toast it waits, and runs
+    /// [`TOAST_LINGER`] after the pointer leaves.
+    fn after_toast_time(
+        &mut self,
+        id: NotificationId,
+        epoch: u64,
+        duration: Duration,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, NotificationId, &mut Context<Self>) + 'static,
+    ) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            this.update(cx, |workspace, cx| {
-                if workspace.notifications.toast_epochs.get(&id) == Some(&epoch) {
-                    workspace.notifications.toast_hidden.insert(id);
-                    cx.notify();
+            let mut wait = duration;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let Ok(state) = this.update(cx, |workspace, _| {
+                    let current = workspace.notifications.toast_epochs.get(&id) == Some(&epoch);
+                    (current, workspace.notifications.is_toast_hovered(&id))
+                }) else {
+                    return;
+                };
+                match state {
+                    (false, _) => return,
+                    (true, true) => wait = TOAST_LINGER,
+                    (true, false) => break,
                 }
-            })
-            .ok();
+            }
+            this.update(cx, |workspace, cx| then(workspace, id, cx)).ok();
         })
         .detach();
     }
@@ -286,6 +330,7 @@ impl Workspace {
         self.notifications.keys.remove(id);
         self.notifications.toast_epochs.remove(id);
         self.notifications.toast_hidden.remove(id);
+        self.notifications.set_toast_hovered(id, false);
     }
 
     pub fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
@@ -302,16 +347,17 @@ impl Workspace {
             })
         });
 
-        if toast.autohide {
-            cx.spawn(async move |workspace, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(5000))
-                    .await;
-                workspace
-                    .update(cx, |workspace, cx| workspace.dismiss_toast(&toast.id, cx))
-                    .ok();
-            })
-            .detach();
+        // Not while the pointer is on it, and not a newer toast that took the same id.
+        if toast.autohide
+            && let Some(epoch) = self.notifications.toast_epochs.get(&toast.id).copied()
+        {
+            self.after_toast_time(
+                toast.id,
+                epoch,
+                Duration::from_millis(5000),
+                cx,
+                |workspace, id, cx| workspace.dismiss_toast(&id, cx),
+            );
         }
     }
 
@@ -1975,10 +2021,10 @@ where
 #[cfg(test)]
 mod tests {
     use fs::FakeFs;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
     use project::{LanguageServerPromptRequest, Project};
 
-    use crate::tests::init_test;
+    use crate::{Toast, tests::init_test};
 
     use super::*;
 
@@ -2129,6 +2175,44 @@ mod tests {
         // Advance time beyond the default auto-dismiss duration
         cx.executor().advance_clock(Duration::from_millis(10000));
         assert_eq!(count_notifications(&workspace, cx), 1);
+    }
+
+    #[gpui::test]
+    async fn an_auto_hiding_toast_stays_while_hovered_and_is_not_hidden_by_an_older_timer(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        struct Same;
+        let id = NotificationId::unique::<Same>();
+        let shown = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.notification_ids().len())
+        };
+        let show = |text: &str, cx: &mut VisualTestContext| {
+            let toast = Toast::new(id.clone(), text.to_string()).autohide();
+            workspace.update(cx, |workspace, cx| workspace.show_toast(toast, cx));
+        };
+
+        show("first", cx);
+        cx.executor().advance_clock(Duration::from_millis(4000));
+        show("second", cx);
+        cx.executor().advance_clock(Duration::from_millis(2000));
+        assert_eq!(shown(cx), 1, "the first toast's timer leaves the second alone");
+
+        workspace.update(cx, |workspace, _| {
+            workspace.notifications.set_toast_hovered(&id, true)
+        });
+        cx.executor().advance_clock(Duration::from_millis(20000));
+        assert_eq!(shown(cx), 1, "a hovered toast stays");
+
+        workspace.update(cx, |workspace, _| {
+            workspace.notifications.set_toast_hovered(&id, false)
+        });
+        cx.executor().advance_clock(TOAST_LINGER * 2);
+        assert_eq!(shown(cx), 0, "it goes soon after the pointer leaves");
     }
 
     #[gpui::test]

@@ -3955,8 +3955,10 @@ impl Element for HighlightedLine {
         cx: &mut App,
     ) {
         self.line.paint_code_chips(window);
-        self.text.paint(window, cx);
+        // Selection and search highlights go under the glyphs. Painted over them, a theme whose
+        // selection color is opaque hides the selected text.
         self.line.paint_highlights(window);
+        self.text.paint(window, cx);
     }
 }
 

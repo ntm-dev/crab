@@ -413,6 +413,7 @@ impl GitPanel {
                 };
                 let action_button = IconButton::new(checkbox_id, stage_icon)
                     .icon_size(IconSize::Small)
+                    .hover_background(row_action_hover(cx))
                     .disabled(!has_write_access || all_conflicts_resolved)
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -461,6 +462,7 @@ impl GitPanel {
                         IconName::Undo,
                     )
                     .icon_size(IconSize::Small)
+                    .hover_background(row_action_hover(cx))
                     .tooltip(Tooltip::text(t!("Discard All Changes")))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -485,6 +487,7 @@ impl GitPanel {
                             IconName::StashSave,
                         )
                         .icon_size(IconSize::Small)
+                        .hover_background(row_action_hover(cx))
                         .tooltip(Tooltip::text(if section == Section::Staged {
                             t!("Stash Staged Changes...")
                         } else {
@@ -515,6 +518,7 @@ impl GitPanel {
                         },
                     )
                     .icon_size(IconSize::Small)
+                    .hover_background(row_action_hover(cx))
                     .tooltip(Tooltip::text(match section {
                         Section::Conflict => t!("Open File"),
                         Section::Staged => t!("Open Staged Changes"),
@@ -550,8 +554,11 @@ impl GitPanel {
                     .gap_1()
                     .child(
                         h_flex()
-                            .invisible()
-                            .group_hover(group_hover, |style| style.visible())
+                            // An id is what lets the hover change the layout.
+                            .id(("header-actions", ix))
+                            .w_0()
+                            .overflow_hidden()
+                            .group_hover(group_hover, |style| style.w_auto())
                             .children(stash_button)
                             .child(open_button)
                             .children(discard_button)
@@ -998,14 +1005,17 @@ impl GitPanel {
                     .gap_1()
                     .child(
                         h_flex()
+                            .id(("status-open-file-actions", ix))
                             .gap_0p5()
                             .when(!is_active_file, |this| {
-                                this.invisible()
-                                    .group_hover(row_group.clone(), |style| style.visible())
+                                this.w_0()
+                                    .overflow_hidden()
+                                    .group_hover(row_group.clone(), |style| style.w_auto())
                             })
                             .child(
                                 IconButton::new(open_file_id, IconName::GoToFile)
                                     .icon_size(IconSize::Small)
+                                    .hover_background(row_action_hover(cx))
                                     .tooltip(Tooltip::text(t!("Open File")))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.selected_entry = Some(ix);
@@ -1017,6 +1027,7 @@ impl GitPanel {
                                 this.child(
                                     IconButton::new(discard_id, IconName::Undo)
                                         .icon_size(IconSize::Small)
+                                        .hover_background(row_action_hover(cx))
                                         .tooltip(Tooltip::text(if is_created {
                                             t!("Delete File")
                                         } else {
@@ -1043,6 +1054,7 @@ impl GitPanel {
                                     },
                                 )
                                 .icon_size(IconSize::Small)
+                                .hover_background(row_action_hover(cx))
                                 .disabled(!has_write_access || resolved_conflict)
                                 .on_click({
                                     let entry = entry.clone();
@@ -1277,14 +1289,16 @@ impl GitPanel {
                     .id(checkbox_wrapper_id)
                     .flex_none()
                     .gap_0p5()
-                    .invisible()
-                    .group_hover(row_group.clone(), |style| style.visible())
+                    .w_0()
+                    .overflow_hidden()
+                    .group_hover(row_group.clone(), |style| style.w_auto())
                     .when(
                         has_write_access && stage_intent == StageIntent::Stage,
                         |this| {
                             this.child(
                                 IconButton::new(discard_id, IconName::Undo)
                                     .icon_size(IconSize::Small)
+                                    .hover_background(row_action_hover(cx))
                                     .tooltip(Tooltip::text(t!("Discard Changes")))
                                     .on_click({
                                         let key = entry.key.clone();
@@ -1307,6 +1321,7 @@ impl GitPanel {
                             },
                         )
                         .icon_size(IconSize::Small)
+                        .hover_background(row_action_hover(cx))
                         .disabled(!has_write_access || resolved_conflict)
                         .on_click({
                             let entry = entry.clone();

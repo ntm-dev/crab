@@ -6333,7 +6333,7 @@ impl Workspace {
         self.update_window_edited(window, cx);
     }
 
-    fn render_notifications(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Div> {
+    fn render_notifications(&self, _window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         if self.notifications.is_empty()
             || self.notifications.center_visible
             || self.notifications.do_not_disturb
@@ -6360,7 +6360,18 @@ impl Workspace {
                             .collect::<Vec<_>>()
                             .into_iter()
                             .rev()
-                            .map(|(_, notification)| notification.clone().into_any_element()),
+                            .enumerate()
+                            .map(|(index, (id, notification))| {
+                                // A toast under the pointer is being read: it does not hide.
+                                let id = id.clone();
+                                div()
+                                    .id(("workspace-toast", index))
+                                    .on_hover(cx.listener(move |workspace, hovered: &bool, _, _| {
+                                        workspace.notifications.set_toast_hovered(&id, *hovered);
+                                    }))
+                                    .child(notification.clone())
+                                    .into_any_element()
+                            }),
                     ),
             )
         }
@@ -6400,7 +6411,7 @@ impl Workspace {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_database_id(&mut self, id: WorkspaceId) {
+    pub fn set_database_id(&mut self, id: WorkspaceId) {
         self.database_id = Some(id);
     }
 
@@ -11946,6 +11957,7 @@ mod tests {
     #[gpui::test]
     async fn test_failed_close_window_resets_removing(cx: &mut TestAppContext) {
         init_test(cx);
+        disable_autosave(cx);
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
@@ -12230,6 +12242,7 @@ mod tests {
     #[gpui::test]
     async fn test_prompting_to_save_only_on_last_item_for_entry(cx: &mut TestAppContext) {
         init_test(cx);
+        disable_autosave(cx);
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
@@ -15514,6 +15527,7 @@ mod tests {
     #[gpui::test]
     async fn test_no_save_prompt_when_multi_buffer_dirty_items_closed(cx: &mut TestAppContext) {
         init_test(cx);
+        disable_autosave(cx);
 
         let fs = FakeFs::new(cx.background_executor.clone());
         let project = Project::test(fs, [], cx).await;
@@ -15659,6 +15673,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        disable_autosave(cx);
 
         let fs = FakeFs::new(cx.background_executor.clone());
         let project = Project::test(fs, [], cx).await;
@@ -17670,6 +17685,17 @@ mod tests {
                     .map(|path| path.path.display(PathStyle::local()).into_owned())
             })
             .collect()
+    }
+
+    /// Crab autosaves on focus change by default, which closes dirty items without asking.
+    pub fn disable_autosave(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.autosave = Some(AutosaveSetting::Off)
+                })
+            });
+        });
     }
 
     pub fn init_test(cx: &mut TestAppContext) {

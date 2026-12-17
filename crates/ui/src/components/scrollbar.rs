@@ -1420,8 +1420,9 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                 {
                     const MAXIMUM_OPACITY: f32 = 0.7;
                     let (thumb_base_color, hovered) = match thumb_state {
+                        // A dragged thumb stays as plain as a hovered one: the pointer is on it.
                         ThumbState::Dragging(dragged_axis, _) if dragged_axis == axis => {
-                            (colors.scrollbar_thumb_active_background, false)
+                            (colors.scrollbar_thumb_active_background, true)
                         }
                         ThumbState::Hover(hovered_axis) if hovered_axis == axis => {
                             (colors.scrollbar_thumb_hover_background, true)
@@ -1647,7 +1648,7 @@ impl<T: ScrollableHandle> IntoElement for ScrollbarElement<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::point;
+    use gpui::{InputEvent as _, div, point};
 
     #[test]
     fn default_reveal_policy_reveals_for_content_changes() {
@@ -1704,6 +1705,389 @@ mod tests {
         };
 
         assert!(!current.changed_independently_of_content(previous, ScrollbarAxis::Vertical));
+    }
+
+    struct ScrollTestView {
+        handle: ScrollHandle,
+    }
+
+    impl Render for ScrollTestView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(200.)).child(
+                div()
+                    .id("scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .child(div().h(px(2000.)).w_full())
+                    .custom_scrollbars(
+                        Scrollbars::always_visible(ScrollAxes::Vertical)
+                            .tracked_scroll_handle(&self.handle)
+                            .ensure_id(core::panic::Location::caller()),
+                        window,
+                        cx,
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn the_scrollbar_thumb_can_be_dragged(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let handle = ScrollHandle::new();
+        let window = cx.add_window({
+            let handle = handle.clone();
+            move |_, _| ScrollTestView { handle }
+        });
+        let window = gpui::AnyWindowHandle::from(window);
+        let step = |cx: &mut gpui::TestAppContext, event: gpui::PlatformInput| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let thumb = point(px(195.), px(10.));
+        step(
+            cx,
+            gpui::MouseMoveEvent {
+                position: thumb,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+        );
+        step(
+            cx,
+            gpui::MouseDownEvent {
+                position: thumb,
+                button: gpui::MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+        );
+        step(
+            cx,
+            gpui::MouseMoveEvent {
+                position: point(px(195.), px(80.)),
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+        );
+
+        assert!(
+            handle.offset().y < px(0.),
+            "dragging the thumb scrolls the content"
+        );
+    }
+
+    struct TooltipRowsView {
+        handle: ScrollHandle,
+    }
+
+    impl Render for TooltipRowsView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(200.)).child(
+                div()
+                    .id("scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .children((0..60usize).map(|ix| {
+                        div()
+                            .id(("row", ix))
+                            .h(px(28.))
+                            .w_full()
+                            .tooltip(|_, cx| cx.new(|_| gpui::Empty).into())
+                    }))
+                    .custom_scrollbars(
+                        Scrollbars::always_visible(ScrollAxes::Vertical)
+                            .tracked_scroll_handle(&self.handle)
+                            .ensure_id(core::panic::Location::caller()),
+                        window,
+                        cx,
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn the_thumb_can_be_dragged_after_a_row_tooltip_was_shown(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let handle = ScrollHandle::new();
+        let window = cx.add_window({
+            let handle = handle.clone();
+            move |_, _| TooltipRowsView { handle }
+        });
+        let window = gpui::AnyWindowHandle::from(window);
+        let step = |cx: &mut gpui::TestAppContext, event: gpui::PlatformInput| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        let mouse_move = |position| {
+            gpui::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }
+            .to_platform_input()
+        };
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        // Rest on a row until its tooltip shows, then go for the thumb.
+        step(cx, mouse_move(point(px(100.), px(40.))));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let thumb = point(px(195.), px(10.));
+        step(cx, mouse_move(thumb));
+        step(
+            cx,
+            gpui::MouseDownEvent {
+                position: thumb,
+                button: gpui::MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+        );
+        step(
+            cx,
+            gpui::MouseMoveEvent {
+                position: point(px(195.), px(80.)),
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+        );
+
+        assert!(handle.offset().y < px(0.), "the thumb still drags");
+    }
+
+    /// A list inside a flex section with a scrollbar that has a track and the default visibility,
+    /// the way the Git panel's Stashes and Worktrees sections are built.
+    struct SectionListView {
+        handle: ScrollHandle,
+    }
+
+    impl Render for SectionListView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(200.)).flex().flex_col().child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(div().h(px(28.)).w_full())
+                    .child(
+                        div()
+                            .id("rows")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.handle)
+                            .children((0..20usize).map(|ix| {
+                                div().id(("r", ix)).flex_none().h(px(28.)).w_full()
+                            }))
+                            .custom_scrollbars(
+                                Scrollbars::always_visible(ScrollAxes::Vertical)
+                                    .tracked_scroll_handle(&self.handle)
+                                    .with_track_along(ScrollAxes::Vertical, gpui::black()),
+                                window,
+                                cx,
+                            ),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_track_scrollbar_with_default_visibility_shows_and_drags(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let handle = ScrollHandle::new();
+        let window = cx.add_window({
+            let handle = handle.clone();
+            move |_, _| SectionListView { handle }
+        });
+        let window = gpui::AnyWindowHandle::from(window);
+        let step = |cx: &mut gpui::TestAppContext, event: gpui::PlatformInput| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        let mouse_move = |position| {
+            gpui::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }
+            .to_platform_input()
+        };
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert!(
+            handle.max_offset().y > px(0.),
+            "the rows overflow, so the list can scroll"
+        );
+
+        // Hover the list, as the user does, then take the thumb.
+        step(cx, mouse_move(point(px(100.), px(80.))));
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        // The track is the column on the right, and its thumb starts below the 28px header.
+        let thumb = point(px(192.), px(60.));
+        step(cx, mouse_move(thumb));
+        step(
+            cx,
+            gpui::MouseDownEvent {
+                position: thumb,
+                button: gpui::MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+        );
+        step(
+            cx,
+            gpui::MouseMoveEvent {
+                position: point(px(192.), px(100.)),
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+        );
+
+        assert!(handle.offset().y < px(0.), "the thumb is there and drags");
+    }
+
+    struct ListScrollTestView {
+        state: ListState,
+    }
+
+    impl Render for ListScrollTestView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(200.)).child(
+                div()
+                    .size_full()
+                    .child(
+                        gpui::list(self.state.clone(), |_, _, _| {
+                            div().h(px(28.)).w_full().into_any_element()
+                        })
+                        .size_full(),
+                    )
+                    .custom_scrollbars(
+                        Scrollbars::always_visible(ScrollAxes::Vertical)
+                            .tracked_scroll_handle(&self.state)
+                            .ensure_id(core::panic::Location::caller()),
+                        window,
+                        cx,
+                    ),
+            )
+        }
+    }
+
+    /// Drags the thumb of a list's scrollbar and returns how far the list scrolled.
+    fn drag_list_scrollbar(cx: &mut gpui::TestAppContext, overdraw: Pixels) -> Pixels {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let state = ListState::new(500, gpui::ListAlignment::Top, overdraw);
+        let window = cx.add_window({
+            let state = state.clone();
+            move |_, _| ListScrollTestView { state }
+        });
+        let window = gpui::AnyWindowHandle::from(window);
+        let step = |cx: &mut gpui::TestAppContext, event: gpui::PlatformInput| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let thumb = point(px(195.), px(5.));
+        step(
+            cx,
+            gpui::MouseMoveEvent {
+                position: thumb,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+        );
+        step(
+            cx,
+            gpui::MouseDownEvent {
+                position: thumb,
+                button: gpui::MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+        );
+        step(
+            cx,
+            gpui::MouseMoveEvent {
+                position: point(px(195.), px(100.)),
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+        );
+        ScrollableHandle::offset(&state).y.abs()
+    }
+
+    #[gpui::test]
+    fn a_list_scrollbar_thumb_can_be_dragged(cx: &mut gpui::TestAppContext) {
+        assert!(
+            drag_list_scrollbar(cx, px(1000.)) > px(0.),
+            "with a large overdraw"
+        );
+    }
+
+    #[gpui::test]
+    fn a_list_scrollbar_thumb_can_be_dragged_with_a_small_overdraw(cx: &mut gpui::TestAppContext) {
+        assert!(
+            drag_list_scrollbar(cx, px(200.)) > px(0.),
+            "with a small overdraw"
+        );
     }
 
     #[test]

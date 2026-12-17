@@ -674,8 +674,77 @@ async fn test_history_tab_loads_detached_head(cx: &mut TestAppContext) {
             CommitHistory::Loaded(Rc::from([CommitHistoryEntry {
                 sha,
                 tag_names: Vec::new(),
+                ref_names: Vec::new(),
             }]))
         );
+    });
+}
+
+#[gpui::test]
+async fn test_history_loads_in_pages_and_returns_to_top_on_new_commits(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/root", json!({ "project": { ".git": {} } }))
+        .await;
+    let dot_git = Path::new(path!("/root/project/.git"));
+    let set_commits = |numbers: std::ops::Range<usize>| {
+        let commits = numbers
+            .rev()
+            .map(|number| {
+                Arc::new(git::repository::InitialGraphCommitData {
+                    sha: format!("{:040x}", number + 1).parse().unwrap(),
+                    parents: SmallVec::new(),
+                    ref_names: Vec::new(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let head = commits[0].sha.to_string();
+        fs.with_git_state(dot_git, true, |state| {
+            state.current_branch_name = None;
+            state.refs.insert("HEAD".into(), head);
+            state.graph_commits = commits;
+        })
+        .unwrap();
+    };
+    set_commits(0..120);
+
+    let panel = history_panel_for_project(fs.clone(), cx).await;
+    wait_for_commit_history_to_settle(&panel, cx).await;
+
+    panel.update(cx, |panel, cx| {
+        assert_eq!(panel.commit_history_entries().len(), 50);
+        panel.load_more_commit_history(100, cx);
+    });
+    cx.run_until_parked();
+    panel.update(cx, |panel, _| {
+        assert_eq!(panel.commit_history_entries().len(), 100);
+        panel.commit_history_list.scroll_to(ListOffset {
+            item_ix: 60,
+            offset_in_item: px(0.),
+        });
+    });
+
+    // A reload with the same newest commit keeps the pages and the position.
+    set_commits(0..120);
+    cx.run_until_parked();
+    wait_for_commit_history_to_settle(&panel, cx).await;
+    panel.update(cx, |panel, _| {
+        assert_eq!(panel.commit_history_entries().len(), 100);
+        assert_eq!(panel.commit_history_list.logical_scroll_top().item_ix, 60);
+    });
+
+    set_commits(0..130);
+    cx.run_until_parked();
+    wait_for_commit_history_to_settle(&panel, cx).await;
+
+    panel.update(cx, |panel, _| {
+        assert_eq!(panel.commit_history_entries().len(), 50);
+        assert_eq!(
+            panel.commit_history_entries()[0].sha.to_string(),
+            format!("{:040x}", 130)
+        );
+        assert_eq!(panel.commit_history_list.logical_scroll_top().item_ix, 0);
     });
 }
 
@@ -835,6 +904,7 @@ fn test_commit_history_from_response() {
     let entries: Rc<[CommitHistoryEntry]> = Rc::from([CommitHistoryEntry {
         sha,
         tag_names: Vec::new(),
+        ref_names: Vec::new(),
     }]);
     let no_entries: Rc<[CommitHistoryEntry]> = Rc::from([]);
 
@@ -2526,6 +2596,8 @@ async fn test_commit_message_restored_after_reconnect(cx: &mut TestAppContext) {
 
         SerializedGitPanel {
             signoff_enabled: false,
+            section_order: None,
+            section_weights: None,
             commit_messages: panel.serialized_commit_messages(cx),
         }
     });
@@ -2570,6 +2642,8 @@ async fn test_commit_message_restored_after_reconnect(cx: &mut TestAppContext) {
 
     let mismatched_serialized_panel = SerializedGitPanel {
         signoff_enabled: false,
+        section_order: None,
+        section_weights: None,
         commit_messages: BTreeMap::from_iter([(
             path!("/root/other-project").to_string(),
             SerializedCommitMessage {
@@ -2665,6 +2739,8 @@ async fn test_commit_template_applied_fresh_after_template_file_change(cx: &mut 
     .unwrap();
     let serialized_panel = panel.update(cx, |panel, cx| SerializedGitPanel {
         signoff_enabled: false,
+        section_order: None,
+        section_weights: None,
         commit_messages: panel.serialized_commit_messages(cx),
     });
     let buffer = repository.read_with(cx, |repository, _| {
@@ -2760,6 +2836,8 @@ async fn test_user_draft_preserved_when_template_changes(cx: &mut TestAppContext
     .unwrap();
     let serialized_panel = panel.update(cx, |panel, cx| SerializedGitPanel {
         signoff_enabled: false,
+        section_order: None,
+        section_weights: None,
         commit_messages: panel.serialized_commit_messages(cx),
     });
 
@@ -5698,4 +5776,55 @@ fn commit_message_prompt_includes_instructions_and_draft() {
     let bare = build_commit_message_prompt(None, "  ", "DIFF");
     assert!(!bare.contains("<commit_message_instructions>"));
     assert!(!bare.contains("<draft>"));
+}
+
+#[gpui::test]
+async fn test_many_stashes_give_the_stashes_list_a_scrollbar(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(path!("/project"), json!({ ".git": {}, "a.rs": "a" }))
+        .await;
+    fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
+        state.stash_entries = git::stash::GitStash {
+            entries: (0..30)
+                .map(|index| git::stash::StashEntry {
+                    index,
+                    oid: git::Oid::from_bytes(&[index as u8 + 1; 20]).unwrap(),
+                    message: format!("stash {index}"),
+                    branch: Some("main".to_string()),
+                    timestamp: 0,
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        };
+    })
+    .unwrap();
+
+    let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+    let window_handle =
+        cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window_handle
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+    cx.executor().run_until_parked();
+
+    let panel = workspace.update_in(&mut cx, GitPanel::new);
+    await_git_panel_entries(&panel, &mut cx).await;
+    cx.executor().run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.focus_panel::<GitPanel>(window, cx);
+    });
+    cx.executor().run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (max_offset, bounds) = panel.read_with(&cx, |panel, _| {
+        (
+            panel.stashes_scroll_handle.max_offset(),
+            panel.stashes_scroll_handle.bounds(),
+        )
+    });
+    eprintln!("DBG stash max_offset={max_offset:?} bounds={bounds:?}");
+    assert!(max_offset.y > px(0.), "30 stashes do not fit in 500px");
 }

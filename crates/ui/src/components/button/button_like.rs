@@ -510,6 +510,7 @@ pub struct ButtonLike {
     tooltip: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView>>,
     hoverable_tooltip: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView>>,
     cursor_style: CursorStyle,
+    hover_background: Option<Hsla>,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_right_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     a11y_actions: Vec<(
@@ -544,6 +545,7 @@ impl ButtonLike {
             hoverable_tooltip: None,
             children: SmallVec::new(),
             cursor_style: CursorStyle::PointingHand,
+            hover_background: None,
             on_click: None,
             on_right_click: None,
             a11y_actions: Vec::new(),
@@ -551,6 +553,13 @@ impl ButtonLike {
             tab_index: None,
             focus_handle: None,
         }
+    }
+
+    /// Background while the pointer is on the button, for a button that sits on a surface
+    /// which already takes the style's own hover color, where it would not show.
+    pub fn hover_background(mut self, color: Hsla) -> Self {
+        self.hover_background = Some(color);
+        self
     }
 
     pub fn new_rounded_left(id: impl Into<ElementId>) -> Self {
@@ -821,8 +830,9 @@ impl RenderOnce for ButtonLike {
             })
             .when(!self.disabled, |this| {
                 let hovered_style = style.hovered(self.layer, cx);
+                let hovered_background = self.hover_background.unwrap_or(hovered_style.background);
                 let focus_color =
-                    |refinement: StyleRefinement| refinement.bg(hovered_style.background);
+                    |refinement: StyleRefinement| refinement.bg(hovered_background);
 
                 this.cursor(self.cursor_style)
                     .hover(focus_color)

@@ -269,7 +269,9 @@ impl BlameRenderer for GitBlameRenderer {
                             }
                         })
                         .when(!editor.read(cx).has_mouse_context_menu(), |el| {
-                            el.hoverable_tooltip(move |_window, cx| {
+                            // Above the line, so the card does not cover the code of the line
+                            // that was hovered.
+                            el.tooltip_above_element().hoverable_tooltip(move |_window, cx| {
                                 cx.new(|cx| {
                                     CommitTooltip::blame_entry(
                                         &blame_entry,

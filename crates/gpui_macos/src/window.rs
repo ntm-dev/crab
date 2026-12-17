@@ -511,10 +511,7 @@ unsafe fn build_native_context_menu(items: &[NativeMenuItem], target: id) -> id 
                     checked,
                     enabled,
                 } => {
-                    let keystroke = match keystrokes.as_slice() {
-                        [keystroke] => Some(keystroke),
-                        _ => None,
-                    };
+                    let keystroke = keystrokes.first();
                     let key = keystroke
                         .map(|keystroke| key_to_native(keystroke.key()).into_owned())
                         .unwrap_or_default();

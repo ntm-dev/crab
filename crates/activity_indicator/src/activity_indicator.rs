@@ -22,6 +22,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use terminal_view::terminal_panel::TerminalPanel;
 use ui::{ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 use util::truncate_and_trailoff;
 use workspace::{StatusItemView, Workspace, item::ItemHandle};
@@ -41,6 +42,9 @@ pub enum Event {
     ShowStatus {
         server_name: LanguageServerName,
         status: SharedString,
+    },
+    ShowOutput {
+        text: String,
     },
 }
 
@@ -235,7 +239,12 @@ impl ActivityIndicator {
             this
         });
 
-        cx.subscribe_in(&this, window, move |_, _, event, window, cx| match event {
+        cx.subscribe_in(&this, window, move |workspace, _, event, window, cx| match event {
+            Event::ShowOutput { text } => {
+                if !TerminalPanel::show_in_output_tab(workspace, text.clone(), window, cx) {
+                    window.dispatch_action(Box::new(workspace::OpenLog), cx);
+                }
+            }
             Event::ShowStatus {
                 server_name,
                 status,
@@ -262,6 +271,10 @@ impl ActivityIndicator {
                         buffer.set_capability(language::Capability::ReadOnly, cx);
                     });
                     workspace.update_in(cx, |workspace, window, cx| {
+                        let text = buffer.read(cx).text();
+                        if TerminalPanel::show_in_output_tab(workspace, text, window, cx) {
+                            return;
+                        }
                         workspace.add_item_to_active_pane(
                             Box::new(cx.new(|cx| {
                                 let mut editor = Editor::for_buffer(buffer, None, window, cx);
@@ -393,15 +406,17 @@ impl ActivityIndicator {
 
     fn primary_content(&mut self, cx: &mut Context<Self>) -> Option<Content> {
         // Show if any direnv calls failed
-        if let Some(message) = self.pending_environment_error(cx) {
+        if let Some(message) = self.pending_environment_error(cx).cloned() {
             return Some(Content {
                 icon: ActivityIcon::Icon(IconName::Warning),
                 message: message.clone(),
-                on_click: Some(Arc::new(move |this, window, cx| {
+                on_click: Some(Arc::new(move |this, _, cx| {
                     this.project.update(cx, |project, cx| {
                         project.pop_environment_error(cx);
                     });
-                    window.dispatch_action(Box::new(workspace::OpenLog), cx);
+                    cx.emit(Event::ShowOutput {
+                        text: message.clone(),
+                    });
                 })),
                 tooltip_message: None,
             });
@@ -612,6 +627,7 @@ impl ActivityIndicator {
 
         // Show any formatting failure
         if let Some(failure) = self.project.read(cx).last_formatting_failure(cx) {
+            let full_failure = failure.to_string();
             return Some(Content {
                 icon: ActivityIcon::Icon(IconName::Warning),
                 message: t!(
@@ -619,11 +635,13 @@ impl ActivityIndicator {
                     failure = failure
                 )
                 .to_string(),
-                on_click: Some(Arc::new(|indicator, window, cx| {
+                on_click: Some(Arc::new(move |indicator, _, cx| {
                     indicator.project.update(cx, |project, cx| {
                         project.reset_last_formatting_failure(cx);
                     });
-                    window.dispatch_action(Box::new(workspace::OpenLog), cx);
+                    cx.emit(Event::ShowOutput {
+                        text: full_failure.clone(),
+                    });
                 })),
                 tooltip_message: None,
             });
@@ -672,15 +690,19 @@ impl ActivityIndicator {
                 icon: ActivityIcon::Icon(IconName::Warning),
                 message: final_message,
                 tooltip_message,
-                on_click: Some(Arc::new(move |activity_indicator, window, cx| {
-                    if altered_message {
-                        activity_indicator.show_error_message(&ShowErrorMessage, window, cx)
-                    } else {
-                        activity_indicator
-                            .statuses
-                            .retain(|status| status.name != server_name);
-                        cx.notify();
+                on_click: Some(Arc::new(move |activity_indicator, _, cx| {
+                    // Problems are kept readable in the Output tab after the
+                    // status bar message is dismissed.
+                    if health != ServerHealth::Ok {
+                        cx.emit(Event::ShowStatus {
+                            server_name: server_name.clone(),
+                            status: message.clone(),
+                        });
                     }
+                    activity_indicator
+                        .statuses
+                        .retain(|status| status.name != server_name);
+                    cx.notify();
                 })),
             });
         }

@@ -63,6 +63,16 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Where a tooltip that is placed from the mouse starts, relative to it.
+const TOOLTIP_MOUSE_OFFSET: Point<Pixels> = Point {
+    x: px(8.),
+    y: px(10.),
+};
+/// Space between a tooltip and the element it is placed next to.
+const TOOLTIP_ELEMENT_GAP: Pixels = px(2.);
+/// Elements taller than this are regions rather than controls: their tooltip stays at the mouse.
+const TOOLTIP_MAX_ANCHOR_HEIGHT: Pixels = px(120.);
+
 pub(crate) mod a11y;
 mod prompts;
 
@@ -987,7 +997,7 @@ impl TooltipId {
 
 pub(crate) struct TooltipBounds {
     id: TooltipId,
-    bounds: Bounds<Pixels>,
+    pub(crate) bounds: Bounds<Pixels>,
 }
 
 #[derive(Clone)]
@@ -3425,8 +3435,9 @@ impl Window {
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
 
+            // Off the mouse, so the pointer is not on top of the tooltip it opened.
             let mut tooltip_bounds =
-                Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
+                Bounds::new(mouse_position + TOOLTIP_MOUSE_OFFSET, tooltip_size);
             let window_bounds = Bounds {
                 origin: Point::default(),
                 size: self.viewport_size(),
@@ -3451,7 +3462,48 @@ impl Window {
                 }
             }
 
-            if !placed_beside_anchor && tooltip_bounds.right() > window_bounds.right() {
+            // Next to the element rather than at the mouse, so the tooltip never covers what it
+            // describes: below the element, or above it when asked to or when there is no room
+            // below. Only the horizontal position follows the mouse. An element taller than a
+            // few lines is a region rather than a control, and keeps the tooltip at the mouse.
+            let mut placed_by_element = false;
+            if !placed_beside_anchor
+                && let Some(hovered) = tooltip_request.tooltip.hovered_bounds
+                && hovered.size.height <= TOOLTIP_MAX_ANCHOR_HEIGHT
+            {
+                let below_y = hovered.bottom() + TOOLTIP_ELEMENT_GAP;
+                let above_y = hovered.top() - TOOLTIP_ELEMENT_GAP - tooltip_size.height;
+                let fits_below = below_y + tooltip_size.height <= window_bounds.bottom();
+                let fits_above = above_y >= Pixels::ZERO;
+                let y = if tooltip_request.tooltip.place_above {
+                    if fits_above {
+                        Some(above_y)
+                    } else if fits_below {
+                        Some(below_y)
+                    } else {
+                        None
+                    }
+                } else if fits_below {
+                    Some(below_y)
+                } else if fits_above {
+                    Some(above_y)
+                } else {
+                    None
+                };
+                if let Some(y) = y {
+                    tooltip_bounds.origin.y = y;
+                    tooltip_bounds.origin.x = mouse_position
+                        .x
+                        .min(window_bounds.right() - tooltip_size.width)
+                        .max(Pixels::ZERO);
+                    placed_by_element = true;
+                }
+            }
+
+            if !placed_beside_anchor
+                && !placed_by_element
+                && tooltip_bounds.right() > window_bounds.right()
+            {
                 let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
                 if new_x >= Pixels::ZERO {
                     tooltip_bounds.origin.x = new_x;
@@ -3463,7 +3515,10 @@ impl Window {
                 }
             }
 
-            if !placed_beside_anchor && tooltip_bounds.bottom() > window_bounds.bottom() {
+            if !placed_beside_anchor
+                && !placed_by_element
+                && tooltip_bounds.bottom() > window_bounds.bottom()
+            {
                 let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
                 if new_y >= Pixels::ZERO {
                     tooltip_bounds.origin.y = new_y;

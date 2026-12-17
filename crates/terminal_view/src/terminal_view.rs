@@ -1,5 +1,6 @@
 mod persistence;
 mod terminal_choice_picker;
+mod terminal_folder_picker;
 pub use terminal_choice_picker::{TerminalChoiceKind, TerminalChoiceModal};
 use terminal_choice_picker::ansi_theme_color;
 pub mod terminal_element;

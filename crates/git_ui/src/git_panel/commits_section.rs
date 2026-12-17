@@ -61,6 +61,9 @@ impl GitPanel {
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.commits_collapsed = !this.commits_collapsed;
+                if !this.commits_collapsed {
+                    this.reset_commit_history_scroll(cx);
+                }
                 cx.notify();
             }));
 
@@ -201,13 +204,16 @@ impl GitPanel {
                         })
                         .child(
                             h_flex()
+                                .id("commits-merge-actions")
                                 .ml_auto()
                                 .gap_0p5()
-                                .invisible()
-                                .group_hover("commits-merge-row", |style| style.visible())
+                                .w_0()
+                                .overflow_hidden()
+                                .group_hover("commits-merge-row", |style| style.w_auto())
                                 .child(
                                     IconButton::new("merge-continue", IconName::PlayFilled)
                                         .icon_size(IconSize::Small)
+                                        .hover_background(row_action_hover(cx))
                                         .tooltip(Tooltip::text(t!("Continue Merge")))
                                         .on_click(|_, _, cx| {
                                             cx.defer(|cx| {
@@ -218,6 +224,7 @@ impl GitPanel {
                                 .child(
                                     IconButton::new("merge-abort", IconName::XCircle)
                                         .icon_size(IconSize::Small)
+                                        .hover_background(row_action_hover(cx))
                                         .tooltip(Tooltip::text(t!("Abort Merge")))
                                         .on_click({
                                             let repo = repo.clone();
@@ -388,14 +395,17 @@ impl GitPanel {
                                         .gap_0p5()
                                         .child(
                                             h_flex()
-                                                .invisible()
-                                                .group_hover(group.clone(), |style| style.visible())
+                                                .id(ElementId::Name(format!("{group}-actions").into()))
+                                                .w_0()
+                                                .overflow_hidden()
+                                                .group_hover(group.clone(), |style| style.w_auto())
                                                 .child(
                                                     IconButton::new(
                                                         SharedString::from(format!("{group}-open")),
                                                         IconName::File,
                                                     )
                                                     .icon_size(IconSize::Small)
+                                                    .hover_background(row_action_hover(cx))
                                                     .tooltip(Tooltip::text(t!("Open File")))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -438,6 +448,7 @@ impl GitPanel {
                                                         IconName::Diff,
                                                     )
                                                     .icon_size(IconSize::Small)
+                                                    .hover_background(row_action_hover(cx))
                                                     .tooltip(Tooltip::text(t!("Open Changes")))
                                                     .on_click({
                                                         let sha = compare_sha.clone();
@@ -559,16 +570,19 @@ impl GitPanel {
                                     }))
                                     .child(
                                         h_flex()
+                                            .id(("merge-file-actions", ix))
                                             .ml_auto()
                                             .gap_0p5()
-                                            .invisible()
-                                            .group_hover(group.clone(), |style| style.visible())
+                                            .w_0()
+                                            .overflow_hidden()
+                                            .group_hover(group.clone(), |style| style.w_auto())
                                             .child(
                                                 IconButton::new(
                                                     SharedString::from(format!("merge-open-{ix}")),
                                                     IconName::File,
                                                 )
                                                 .icon_size(IconSize::Small)
+                                                .hover_background(row_action_hover(cx))
                                                 .tooltip(Tooltip::text(t!("Open File")))
                                                 .on_click(cx.listener({
                                                     let entry = open_entry.clone();
@@ -587,6 +601,7 @@ impl GitPanel {
                                                     IconName::Diff,
                                                 )
                                                 .icon_size(IconSize::Small)
+                                                .hover_background(row_action_hover(cx))
                                                 .tooltip(Tooltip::text(t!("Open Changes")))
                                                 .on_click(cx.listener({
                                                     let entry = diff_entry.clone();

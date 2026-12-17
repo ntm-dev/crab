@@ -124,6 +124,9 @@ pub(crate) enum SerializedPaneLayout {
 pub(crate) struct SerializedPane {
     pub children: Vec<DebuggerPaneItem>,
     pub active_item: Option<DebuggerPaneItem>,
+    /// Defaulted so layouts saved before this field existed still load.
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 const DEBUGGER_PANEL_PREFIX: &str = "debugger_panel_";
@@ -208,6 +211,7 @@ fn serialize_pane(pane: &Entity<Pane>, cx: &App) -> SerializedPane {
     SerializedPane {
         children,
         active_item,
+        collapsed: pane.fixed_main_size().is_some(),
     }
 }
 
@@ -385,6 +389,9 @@ pub(crate) fn deserialize_pane_layout(
                 }
 
                 pane.activate_item(active_idx, false, false, window, cx);
+                if serialized_pane.collapsed {
+                    pane.set_fixed_main_size(Some(running::COLLAPSED_PANE_SIZE), cx);
+                }
             });
 
             Some(Member::Pane(pane.clone()))

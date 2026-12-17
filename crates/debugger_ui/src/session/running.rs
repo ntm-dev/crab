@@ -81,7 +81,7 @@ pub struct RunningState {
     module_list: Entity<module_list::ModuleList>,
     console: Entity<Console>,
     breakpoint_list: Entity<BreakpointList>,
-    panes: PaneGroup,
+    pub(crate) panes: PaneGroup,
     active_pane: Entity<Pane>,
     pane_close_subscriptions: HashMap<EntityId, Subscription>,
     dock_axis: Axis,
@@ -493,9 +493,13 @@ fn render_debugger_tab(
         )
 }
 
+/// Height of a section whose content is collapsed down to its header.
+pub(crate) const COLLAPSED_PANE_SIZE: gpui::Pixels = gpui::px(22.);
+
 fn render_debugger_tab_bar(
     pane: &mut Pane,
     focus_handle: &FocusHandle,
+    running_state: &WeakEntity<RunningState>,
     window: &mut Window,
     cx: &mut Context<Pane>,
 ) -> gpui::AnyElement {
@@ -585,13 +589,21 @@ fn render_debugger_tab_bar(
                         .when_some(single_label, |this, label| {
                             this.child(Label::section_header(label))
                         })
-                        .on_click(cx.listener(move |pane, _, _, cx| {
-                            let size = if pane.fixed_main_size().is_some() {
-                                None
-                            } else {
-                                Some(gpui::px(22.))
-                            };
-                            pane.set_fixed_main_size(size, cx);
+                        .on_click(cx.listener({
+                            let running_state = running_state.clone();
+                            move |pane, _, window, cx| {
+                                let size = if pane.fixed_main_size().is_some() {
+                                    None
+                                } else {
+                                    Some(COLLAPSED_PANE_SIZE)
+                                };
+                                pane.set_fixed_main_size(size, cx);
+                                running_state
+                                    .update(cx, |running_state, cx| {
+                                        running_state.serialize_layout(window, cx)
+                                    })
+                                    .ok();
+                            }
                         })),
                 )
                 .when(!single_item, |this| this.children(tabs))
@@ -721,7 +733,9 @@ pub(crate) fn new_debugger_pane(
         pane.set_should_display_tab_bar(|_, _| true);
         pane.set_render_tab_bar_buttons(cx, |_, _, _| (None, None));
         pane.set_render_tab_bar(cx, {
-            move |pane, window, cx| render_debugger_tab_bar(pane, &focus_handle, window, cx)
+            move |pane, window, cx| {
+                render_debugger_tab_bar(pane, &focus_handle, &weak_running, window, cx)
+            }
         });
         pane
     })
@@ -1763,6 +1777,11 @@ impl RunningState {
     #[cfg(test)]
     pub(crate) fn variable_list(&self) -> &Entity<VariableList> {
         &self.variable_list
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_list(&self) -> &Entity<VariableList> {
+        &self.watch_list
     }
 
     #[cfg(test)]

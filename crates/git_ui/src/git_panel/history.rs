@@ -588,6 +588,8 @@ impl GitPanel {
         self.pending_history_reveal = Some(sha);
         self.apply_pending_history_reveal(cx);
         if self.pending_history_reveal.is_some() {
+            // The commit may be many pages down.
+            self.commit_history_limit = usize::MAX;
             self.load_commit_history(cx);
         }
     }
@@ -810,6 +812,7 @@ impl GitPanel {
         match tab {
             GitPanelTab::History => {
                 self.load_commit_history(cx);
+                self.reset_commit_history_scroll(cx);
             }
             GitPanelTab::Changes => {}
         }
@@ -872,9 +875,12 @@ impl GitPanel {
         };
         let log_order = LogOrder::DateOrder;
 
-        let (entries, is_loading, error) = active_repository.update(cx, |repository, cx| {
-            let response = repository.graph_data(log_source, log_order, 0..usize::MAX, cx);
-            let entries: Rc<[CommitHistoryEntry]> = response
+        let limit = self.commit_history_limit;
+        let (mut entries, is_loading, error) = active_repository.update(cx, |repository, cx| {
+            // One extra commit tells whether another page exists.
+            let response =
+                repository.graph_data(log_source, log_order, 0..limit.saturating_add(1), cx);
+            let entries: Vec<CommitHistoryEntry> = response
                 .commits
                 .iter()
                 .map(CommitHistoryEntry::from)
@@ -882,13 +888,57 @@ impl GitPanel {
             (entries, response.is_loading, response.error)
         });
 
-        if is_loading && error.is_none() && entries.len() < self.commit_history_entries().len() {
+        let newest = entries.first().map(|entry| entry.sha);
+        // A reload reports no commits until the first ones arrive, which says
+        // nothing about whether the history changed.
+        let history_changed = newest.is_some()
+            && newest != self.commit_history_entries().first().map(|entry| entry.sha);
+        if history_changed {
+            // New commits or another branch start again from the first page,
+            // unless a commit further down is still being looked for.
+            if self.pending_history_reveal.is_none() {
+                self.commit_history_limit = HISTORY_PAGE_SIZE;
+            }
+        } else if is_loading
+            && error.is_none()
+            && entries.len().min(limit) < self.commit_history_entries().len()
+        {
             return;
         }
-        self.set_commit_history(commit_history_from_response(entries, is_loading, error), cx);
+        self.commit_history_has_more = entries.len() > self.commit_history_limit;
+        entries.truncate(self.commit_history_limit);
+        self.set_commit_history(
+            commit_history_from_response(entries.into(), is_loading, error),
+            cx,
+        );
+        if history_changed && self.pending_history_reveal.is_none() {
+            self.scroll_history_to_top();
+        }
         if !is_loading {
             self.pending_history_reveal = None;
         }
+    }
+
+    /// Raises the number of commits shown to `limit`, if there are more.
+    pub(super) fn load_more_commit_history(&mut self, limit: usize, cx: &mut Context<Self>) {
+        if !self.commit_history_has_more || limit <= self.commit_history_limit {
+            return;
+        }
+        self.commit_history_limit = limit;
+        self.fetch_commit_history_entries(cx);
+    }
+
+    /// Goes back to the newest commits, dropping the pages loaded while
+    /// scrolling.
+    pub(super) fn reset_commit_history_scroll(&mut self, cx: &mut Context<Self>) {
+        self.commit_history_limit = HISTORY_PAGE_SIZE;
+        self.fetch_commit_history_entries(cx);
+        self.scroll_history_to_top();
+    }
+
+    fn scroll_history_to_top(&mut self) {
+        self.commit_history_list.scroll_to(ListOffset::default());
+        self.focused_history_entry = (!self.history_rows.is_empty()).then_some(0);
     }
 
     pub(super) fn set_commit_history(
@@ -967,6 +1017,18 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.commit_history_has_more
+            && row_index + HISTORY_LOAD_AHEAD_ROWS >= self.history_rows.len()
+        {
+            let limit = self
+                .commit_history_entries()
+                .len()
+                .saturating_add(HISTORY_PAGE_SIZE);
+            // Deferred because this runs while the list is being laid out.
+            cx.defer_in(window, move |this, _, cx| {
+                this.load_more_commit_history(limit, cx)
+            });
+        }
         match self.history_rows.get(row_index).copied() {
             Some(HistoryRow::Commit(commit)) => {
                 self.render_history_commit_row(row_index, commit, window, cx)
@@ -1190,6 +1252,7 @@ impl GitPanel {
                         this.child(
                             IconButton::new(("commit-history-undo", row_index), IconName::Undo)
                                 .icon_size(IconSize::Medium)
+                                .hover_background(row_action_hover(cx))
                                 .tooltip(Tooltip::text(t!("Undo Commit")))
                                 .on_click(move |_, window, cx| {
                                     window.dispatch_action(git::Uncommit.boxed_clone(), cx);
@@ -1201,6 +1264,7 @@ impl GitPanel {
                         this.child(
                             IconButton::new(("commit-history-push", row_index), IconName::ArrowUp)
                                 .icon_size(IconSize::Medium)
+                                .hover_background(row_action_hover(cx))
                                 .tooltip(Tooltip::text(t!("Push")))
                                 .on_click(move |_, window, cx| {
                                     window.dispatch_action(git::Push.boxed_clone(), cx);
@@ -1214,6 +1278,7 @@ impl GitPanel {
                             IconName::DiffMultiple,
                         )
                         .icon_size(IconSize::Medium)
+                        .hover_background(row_action_hover(cx))
                         .tooltip(Tooltip::text(t!("Open All Changes")))
                         .on_click({
                             let sha = sha_string.clone();
@@ -1236,6 +1301,7 @@ impl GitPanel {
                     .child(
                         IconButton::new(("commit-history-copy", row_index), IconName::Copy)
                             .icon_size(IconSize::Medium)
+                            .hover_background(row_action_hover(cx))
                             .tooltip(Tooltip::text(t!("Copy Commit SHA")))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_sha.clone()));
@@ -1246,6 +1312,7 @@ impl GitPanel {
                         this.child(
                             IconButton::new(("commit-history-remote", row_index), IconName::Globe)
                                 .icon_size(IconSize::Medium)
+                                .hover_background(row_action_hover(cx))
                                 .icon_color(Color::Accent)
                                 .tooltip(Tooltip::text(t!(
                                     "Open Commit on {provider}",
@@ -1387,9 +1454,11 @@ impl GitPanel {
             )
             .child(
                 h_flex()
+                    .id(("commit-history-file-actions", row_index))
                     .flex_none()
-                    .invisible()
-                    .group_hover(row_group, |style| style.visible())
+                    .w_0()
+                    .overflow_hidden()
+                    .group_hover(row_group, |style| style.w_auto())
                     .when(can_open_file, |this| {
                         this.child(
                             IconButton::new(
@@ -1397,6 +1466,7 @@ impl GitPanel {
                                 IconName::File,
                             )
                             .icon_size(IconSize::Small)
+                            .hover_background(row_action_hover(cx))
                             .tooltip(Tooltip::text(t!("Open File")))
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
@@ -1432,6 +1502,7 @@ impl GitPanel {
                     .child(
                         IconButton::new(("commit-history-file-diff", row_index), IconName::Diff)
                             .icon_size(IconSize::Small)
+                            .hover_background(row_action_hover(cx))
                             .tooltip(Tooltip::text(t!("Open Changes")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(commit) = this.history_commit_index(sha) {

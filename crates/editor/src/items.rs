@@ -984,6 +984,7 @@ impl SerializableItem for Editor {
                 }
             });
 
+        let untitled_index = self.buffer().read(cx).untitled_index();
         let db = EditorDb::global(cx);
         Some(cx.background_spawn(async move {
             let (contents, language) = if serialize_dirty_buffers && is_dirty {
@@ -1007,9 +1008,20 @@ impl SerializableItem for Editor {
                 mtime,
             };
             log::debug!("Serializing editor {item_id:?} in workspace {workspace_id:?}");
-            db.save_serialized_editor_with_initial_view(item_id, workspace_id, editor, initial_view)
-                .await
-                .context("failed to save serialized editor")
+            db.save_serialized_editor_with_initial_view(
+                item_id,
+                workspace_id,
+                editor,
+                initial_view,
+            )
+            .await
+            .context("failed to save serialized editor")?;
+            if let Some(untitled_index) = untitled_index {
+                db.save_untitled_index(item_id, workspace_id, untitled_index as i64)
+                    .await
+                    .context("failed to save untitled index")?;
+            }
+            Ok(())
         }))
     }
 
@@ -2671,6 +2683,45 @@ mod tests {
                 path.as_std_path().ends_with("renamed.rs"),
                 "buffer path must reflect the renamed file, got {path:?}"
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_untitled_index_survives_restart(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
+        let workspace_id = db.next_id().await.unwrap();
+        workspace.update(cx, |workspace, _| {
+            workspace.set_database_id(workspace_id);
+        });
+
+        let item_id = 4321 as ItemId;
+        let buffer = project
+            .update(cx, |project, cx| project.create_buffer(None, true, cx))
+            .await
+            .unwrap();
+        let serialize_task = workspace.update_in(cx, |workspace, window, cx| {
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+            editor.update(cx, |editor, cx| {
+                editor
+                    .buffer
+                    .update(cx, |buffer, cx| buffer.set_untitled_index(2, cx));
+                editor.set_text("notes", window, cx);
+                editor.serialize(workspace, item_id, false, cx)
+            })
+        });
+        serialize_task.unwrap().await.unwrap();
+
+        let restored = deserialize_editor(item_id, workspace_id, workspace, project, cx).await;
+
+        restored.read_with(cx, |editor, cx| {
+            assert_eq!(editor.buffer().read(cx).title(cx), "Untitled-2");
         });
     }
 
