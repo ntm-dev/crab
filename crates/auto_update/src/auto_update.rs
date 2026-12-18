@@ -12,7 +12,7 @@ use paths::remote_servers_dir;
 use release_channel::ReleaseChannel;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use settings::{RegisterSetting, Settings, SettingsStore};
+use settings::{RegisterSetting, Settings, SettingsStore, UpdateChannel};
 use sha2::{Digest, Sha256};
 use smol::fs::File;
 use smol::{
@@ -155,6 +155,8 @@ actions!(
         DismissMessage,
         /// Opens the release notes for the current version in a browser.
         ViewReleaseNotes,
+        /// Leaves the beta channel and installs the latest stable release, even when it is older than the running beta.
+        ReturnToStable,
     ]
 );
 
@@ -244,6 +246,30 @@ const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/ntm-dev/crab
 struct GitHubRelease {
     tag_name: String,
     assets: Vec<GitHubReleaseAsset>,
+    #[serde(default)]
+    draft: bool,
+}
+
+impl GitHubRelease {
+    fn version(&self) -> Option<Version> {
+        self.tag_name
+            .strip_prefix('v')
+            .unwrap_or(&self.tag_name)
+            .parse()
+            .ok()
+    }
+}
+
+/// The release a beta follows: the highest version among all published releases, pre-releases
+/// included, so a stable release newer than the beta wins. Drafts and tags that are not a
+/// version are skipped.
+fn newest_release(releases: Vec<GitHubRelease>) -> Option<GitHubRelease> {
+    releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| Some((release.version()?, release)))
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, release)| release)
 }
 
 #[derive(Deserialize)]
@@ -317,6 +343,18 @@ async fn unmount_disk_image(mount_path: &Path) {
 }
 
 #[derive(Clone, Copy, Debug, RegisterSetting)]
+struct UpdateChannelSetting(UpdateChannel);
+
+/// Which releases updates come from.
+///
+/// Default: stable
+impl Settings for UpdateChannelSetting {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self(content.update_channel.unwrap_or_default())
+    }
+}
+
+#[derive(Clone, Copy, Debug, RegisterSetting)]
 struct AutoUpdateSetting(bool);
 
 /// Whether or not to automatically check for updates.
@@ -340,6 +378,12 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
         workspace.register_action(|_, action, _, cx| {
             view_release_notes(action, cx);
         });
+
+        workspace.register_action(|_, _: &ReturnToStable, _, cx| {
+            settings::update_settings_file(<dyn ::fs::Fs>::global(cx), cx, |content, _| {
+                content.update_channel = Some(UpdateChannel::Stable);
+            });
+        });
     })
     .detach();
 
@@ -359,7 +403,15 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
                 .0
                 .then(|| updater.start_polling(cx));
 
+            let mut channel = UpdateChannelSetting::get_global(cx).0;
             cx.observe_global::<SettingsStore>(move |updater: &mut AutoUpdater, cx| {
+                // Choosing another channel checks right away, whether or not updates are
+                // automatic: leaving a beta must not wait for the next poll.
+                let chosen = UpdateChannelSetting::get_global(cx).0;
+                if chosen != channel {
+                    channel = chosen;
+                    updater.poll(UpdateCheckType::Manual, cx);
+                }
                 if AutoUpdateSetting::get_global(cx).0 {
                     if update_subscription.is_none() {
                         update_subscription = Some(updater.start_polling(cx))
@@ -762,12 +814,18 @@ impl AutoUpdater {
         let client = this.read_with(cx, |this, _| this.client.clone());
         let http_client = client.http_client();
 
+        let follows_beta = cx.update(|cx| UpdateChannelSetting::get_global(cx).0)
+            == UpdateChannel::Beta;
+        // `/releases/latest` never returns a pre-release, so a stable client cannot be handed a
+        // beta. A beta client reads the list and takes the newest of every release.
+        let list = version.is_none() && follows_beta;
         let url = match version {
+            // A beta's tag has its pre-release part: `v1.1.0-beta.1`.
             Some(mut version) => {
-                version.pre = semver::Prerelease::EMPTY;
                 version.build = semver::BuildMetadata::EMPTY;
                 format!("{GITHUB_RELEASES_API_URL}/tags/v{version}")
             }
+            None if follows_beta => format!("{GITHUB_RELEASES_API_URL}?per_page=30"),
             None => format!("{GITHUB_RELEASES_API_URL}/latest"),
         };
 
@@ -783,13 +841,23 @@ impl AutoUpdater {
             String::from_utf8_lossy(&body),
         );
 
-        let release: GitHubRelease =
+        let release: GitHubRelease = if list {
+            let releases: Vec<GitHubRelease> = serde_json::from_slice(body.as_slice())
+                .with_context(|| {
+                    format!(
+                        "error deserializing releases {:?}",
+                        String::from_utf8_lossy(&body),
+                    )
+                })?;
+            newest_release(releases).context("no release has been published")?
+        } else {
             serde_json::from_slice(body.as_slice()).with_context(|| {
                 format!(
                     "error deserializing release {:?}",
                     String::from_utf8_lossy(&body),
                 )
-            })?;
+            })?
+        };
 
         let asset_name = github_asset_name(asset, os, arch)?;
         let asset = release
@@ -843,10 +911,12 @@ impl AutoUpdater {
         let fetched_release_data =
             Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
         let fetched_version = fetched_release_data.clone().version;
+        let channel = cx.update(|cx| UpdateChannelSetting::get_global(cx).0);
         let newer_version = Self::check_if_fetched_version_is_newer(
             installed_version,
             fetched_version,
             previous_status.clone(),
+            channel,
         )?;
 
         let Some(newer_version) = newer_version else {
@@ -946,6 +1016,7 @@ impl AutoUpdater {
         installed_version: Version,
         fetched_version: String,
         status: AutoUpdateStatus,
+        channel: UpdateChannel,
     ) -> Result<Option<Version>> {
         let fetched_version = fetched_version.parse::<Version>()?;
         let current_version = if let AutoUpdateStatus::Updated { version } = status {
@@ -956,6 +1027,7 @@ impl AutoUpdater {
         Ok(Self::check_if_fetched_version_is_newer_non_nightly(
             current_version,
             fetched_version,
+            channel,
         ))
     }
 
@@ -1019,14 +1091,20 @@ impl AutoUpdater {
         }
     }
 
+    /// The version to install, if any. The pre-release part counts: `1.1.0-beta.2` is newer than
+    /// `1.1.0-beta.1` and older than `1.1.0`. A stable channel running a beta is the way back:
+    /// it installs the stable release it is offered even when that is older than the beta.
     fn check_if_fetched_version_is_newer_non_nightly(
         mut installed_version: Version,
         fetched_version: Version,
+        channel: UpdateChannel,
     ) -> Option<Version> {
-        // For non-nightly releases, ignore build and pre-release fields as they're not provided by our endpoints right now.
-        installed_version.pre = semver::Prerelease::EMPTY;
         installed_version.build = semver::BuildMetadata::EMPTY;
-        (fetched_version > installed_version).then_some(fetched_version)
+        let leaving_beta = channel == UpdateChannel::Stable
+            && !installed_version.pre.is_empty()
+            && fetched_version.pre.is_empty();
+        (fetched_version > installed_version || (leaving_beta && fetched_version != installed_version))
+            .then_some(fetched_version)
     }
 
     pub fn set_should_show_update_notification(
@@ -1749,6 +1827,7 @@ mod tests {
             installed_version,
             fetched_version.to_string(),
             status,
+            UpdateChannel::Stable,
         );
 
         assert_eq!(newer_version.unwrap(), None);
@@ -1764,6 +1843,7 @@ mod tests {
             installed_version,
             fetched_version.to_string(),
             status,
+            UpdateChannel::Stable,
         );
 
         assert_eq!(newer_version.unwrap(), Some(fetched_version));
@@ -1781,6 +1861,7 @@ mod tests {
             installed_version,
             fetched_version.to_string(),
             status,
+            UpdateChannel::Stable,
         );
 
         assert_eq!(newer_version.unwrap(), None);
@@ -1798,8 +1879,68 @@ mod tests {
             installed_version,
             fetched_version.to_string(),
             status,
+            UpdateChannel::Stable,
         );
 
         assert_eq!(newer_version.unwrap(), Some(fetched_version));
+    }
+
+    fn newer(installed: &str, fetched: &str, channel: UpdateChannel) -> Option<String> {
+        AutoUpdater::check_if_fetched_version_is_newer(
+            installed.parse().unwrap(),
+            fetched.to_string(),
+            AutoUpdateStatus::Idle,
+            channel,
+        )
+        .unwrap()
+        .map(|version| version.to_string())
+    }
+
+    #[test]
+    fn test_beta_updates_to_a_newer_beta_and_then_to_the_stable_release() {
+        let beta = UpdateChannel::Beta;
+        assert_eq!(newer("1.1.0-beta.1", "1.1.0-beta.2", beta).as_deref(), Some("1.1.0-beta.2"));
+        assert_eq!(newer("1.1.0-beta.2", "1.1.0-beta.2", beta), None);
+        assert_eq!(newer("1.1.0-beta.2", "1.1.0-beta.1", beta), None);
+        assert_eq!(newer("1.1.0-beta.2", "1.1.0", beta).as_deref(), Some("1.1.0"));
+        assert_eq!(newer("1.0.8", "1.1.0-beta.1", beta).as_deref(), Some("1.1.0-beta.1"));
+    }
+
+    #[test]
+    fn test_stable_returns_from_a_beta_even_to_an_older_stable_release() {
+        let stable = UpdateChannel::Stable;
+        assert_eq!(newer("1.1.0-beta.3", "1.0.8", stable).as_deref(), Some("1.0.8"));
+        assert_eq!(newer("1.1.0-beta.3", "1.1.0", stable).as_deref(), Some("1.1.0"));
+        // Once back on stable there is nothing more to do.
+        assert_eq!(newer("1.0.8", "1.0.8", stable), None);
+        // A stable install is never taken down to an older stable release.
+        assert_eq!(newer("1.0.9", "1.0.8", stable), None);
+    }
+
+    fn release(tag: &str, draft: bool) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: tag.into(),
+            assets: Vec::new(),
+            draft,
+        }
+    }
+
+    #[test]
+    fn test_beta_follows_the_highest_published_version() {
+        let releases = vec![
+            release("v1.0.8", false),
+            release("v1.1.0-beta.2", false),
+            release("v1.1.0-beta.10", false),
+            release("v9.9.9", true),
+            release("nightly", false),
+        ];
+        assert_eq!(newest_release(releases).unwrap().tag_name, "v1.1.0-beta.10");
+
+        // A stable release that supersedes the beta wins over it.
+        let releases = vec![release("v1.1.0-beta.2", false), release("v1.1.0", false)];
+        assert_eq!(newest_release(releases).unwrap().tag_name, "v1.1.0");
+
+        assert!(newest_release(vec![release("v2.0.0", true)]).is_none());
+        assert!(newest_release(Vec::new()).is_none());
     }
 }

@@ -4,6 +4,8 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+- Settings has an **Update Channel** option. Choose **Beta** to receive pre-releases with features that are still being tested; Crab checks for them right away. Choose **Stable** (or run the `auto update: return to stable` command) to go back: Crab installs the latest stable release even when it is older than the beta you are running.
+
 ## 1.0.8 - 2026-12-17
 
 - Clicking a line on the old side of a split diff, such as a deleted line, shows the commit that introduced it, like the blame of an editor. It works in the file diff, in the project, branch, staged and unstaged diffs, and in the commit, stash and file history diffs.
