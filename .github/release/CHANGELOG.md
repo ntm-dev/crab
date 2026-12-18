@@ -4,6 +4,9 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+- Fixed the scrollbar of the Stashes and Worktrees lists in the Git panel: after you scrolled the list, the thumb jumped to the top and could not be dragged. It now stays where the scroll position puts it.
+- The terminal tooltip shows the full working directory of the terminal right above the shell integration line, and not only with Show Details. The text in the tooltip can be selected and copied. Tabs and the header still show the folder name.
+
 ## 1.0.8 - 2026-12-17
 
 - Clicking a line on the old side of a split diff, such as a deleted line, shows the commit that introduced it, like the blame of an editor. It works in the file diff, in the project, branch, staged and unstaged diffs, and in the commit, stash and file history diffs.
