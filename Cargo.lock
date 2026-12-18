@@ -861,6 +861,7 @@ dependencies = [
  "clock",
  "ctor",
  "db",
+ "fs",
  "futures",
  "futures-lite 1.13.0",
  "gpui",

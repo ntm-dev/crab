@@ -3,7 +3,13 @@
 # Cuts a release: bumps the version, dates the changelog, commits, tags, and
 # pushes. Pushing the tag starts the release workflow.
 #
+# A version with a pre-release part (1.1.0-beta.1) is a beta: the release workflow publishes
+# it as a pre-release, so only installs that chose the beta update channel receive it. A beta
+# may be cut from any branch, and copies the Unreleased notes instead of moving them, so the
+# stable release that follows still has them.
+#
 # Usage: script/release 1.0.8 [--no-push]
+#        script/release 1.1.0-beta.1 [--no-push]
 
 set -euo pipefail
 
@@ -27,17 +33,40 @@ fail() {
   exit 1
 }
 
-if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  fail "version must look like 1.2.3, got '$version'"
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+  fail "version must look like 1.2.3 or 1.2.3-beta.1, got '$version'"
+fi
+beta=false
+if [[ "$version" == *-* ]]; then
+  beta=true
 fi
 
 current=$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1)
-if [[ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -1)" != "$version" || "$current" == "$version" ]]; then
+
+# Semver order: 1.1.0-beta.1 < 1.1.0-beta.2 < 1.1.0, which `sort -V` does not give.
+is_newer() {
+  local new=$1 old=$2
+  local new_base=${new%%-*} old_base=${old%%-*}
+  if [[ "$new_base" != "$old_base" ]]; then
+    [[ "$(printf '%s\n%s\n' "$old_base" "$new_base" | sort -V | tail -1)" == "$new_base" ]]
+    return
+  fi
+  # Same base: a release is newer than any of its betas, and betas go by number.
+  if [[ "$new" == "$new_base" ]]; then
+    [[ "$old" != "$old_base" ]]
+  elif [[ "$old" == "$old_base" ]]; then
+    return 1
+  else
+    (( ${new##*.} > ${old##*.} ))
+  fi
+}
+if ! is_newer "$version" "$current"; then
   fail "version $version is not newer than the current version $current"
 fi
 
-if [[ "$(git branch --show-current)" != "main" ]]; then
-  fail "releases are cut from main, current branch is $(git branch --show-current)"
+branch=$(git branch --show-current)
+if [[ "$beta" == false && "$branch" != "main" ]]; then
+  fail "releases are cut from main, current branch is $branch"
 fi
 
 if [[ -n "$(git status --porcelain)" ]]; then
@@ -45,8 +74,12 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 git fetch --quiet origin
-if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
-  fail "main is not in sync with origin/main; pull or push first"
+if git rev-parse --quiet --verify "refs/remotes/origin/$branch" >/dev/null; then
+  if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "origin/$branch")" ]]; then
+    fail "$branch is not in sync with origin/$branch; pull or push first"
+  fi
+elif [[ "$beta" == false ]]; then
+  fail "origin has no $branch branch"
 fi
 
 if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
@@ -65,16 +98,33 @@ if ! script/changelog-section Unreleased >/dev/null 2>&1; then
 fi
 
 today=$(date +%F)
-awk -v heading="## $version - $today" '
-  /^## Unreleased$/ && !done {
-    print
-    print ""
-    print heading
-    done = 1
-    next
-  }
-  { print }
-' "$changelog" > "$changelog.tmp"
+if [[ "$beta" == true ]]; then
+  # Keep the Unreleased notes for the stable release: the beta's section is a copy.
+  notes=$(script/changelog-section Unreleased)
+  awk -v heading="## $version - $today" -v notes="$notes" '
+    /^## Unreleased$/ && !done {
+      print
+      print ""
+      print heading
+      print ""
+      print notes
+      done = 1
+      next
+    }
+    { print }
+  ' "$changelog" > "$changelog.tmp"
+else
+  awk -v heading="## $version - $today" '
+    /^## Unreleased$/ && !done {
+      print
+      print ""
+      print heading
+      done = 1
+      next
+    }
+    { print }
+  ' "$changelog" > "$changelog.tmp"
+fi
 mv "$changelog.tmp" "$changelog"
 
 sed "s/^version = \"$current\"/version = \"$version\"/" "$manifest" > "$manifest.tmp"
@@ -92,10 +142,10 @@ git tag "$tag"
 echo "Committed $(git rev-parse --short HEAD) and tagged $tag."
 
 if [[ "$push" == false ]]; then
-  echo "Not pushing. When ready: git push origin main && git push origin $tag"
+  echo "Not pushing. When ready: git push origin $branch && git push origin $tag"
   exit 0
 fi
 
-git push --quiet origin main
+git push --quiet origin "$branch"
 git push --quiet origin "$tag"
 echo "Pushed. Watch the release at https://github.com/ntm-dev/crab/actions/workflows/release.yml"
