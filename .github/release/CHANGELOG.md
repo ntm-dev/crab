@@ -5,6 +5,8 @@ All notable user-facing changes to Crab are listed here, newest first.
 ## Unreleased
 
 - Settings has an **Update Channel** option. Choose **Beta** to receive pre-releases with features that are still being tested; Crab checks for them right away. Choose **Stable** (or run the `auto update: return to stable` command) to go back: Crab installs the latest stable release even when it is older than the beta you are running.
+- Fixed the scrollbar of the Stashes and Worktrees lists in the Git panel: after you scrolled the list, the thumb jumped to the top and could not be dragged. It now stays where the scroll position puts it.
+- The terminal tooltip shows the full working directory of the terminal right above the shell integration line, and not only with Show Details. The text in the tooltip can be selected and copied. Tabs and the header still show the folder name.
 
 ## 1.0.8 - 2026-12-17
 

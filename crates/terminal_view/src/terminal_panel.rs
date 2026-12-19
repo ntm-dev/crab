@@ -18,6 +18,7 @@ use gpui::{
 };
 use i18n::{n, t, tc};
 use itertools::Itertools;
+use markdown::{Markdown, MarkdownElement};
 use project::{Fs, Project};
 
 use settings::{Settings, TerminalDockPosition, WorkingDirectory};
@@ -2213,7 +2214,7 @@ impl TerminalPanel {
                 .and_then(|view| terminal_directory_name(view, cx));
             let tooltip_info = TerminalInfoTooltip {
                 title: title.clone(),
-                directory_name: row_directory_name.clone(),
+                text: None,
                 pid: None,
                 command_line: None,
                 working_directory: None,
@@ -3164,8 +3165,6 @@ fn open_environment_changes(
 #[derive(Clone)]
 struct TerminalInfoTooltip {
     title: SharedString,
-    /// Name of the folder the terminal runs in, shown after the title.
-    directory_name: Option<SharedString>,
     pid: Option<u32>,
     command_line: Option<String>,
     working_directory: Option<String>,
@@ -3174,13 +3173,62 @@ struct TerminalInfoTooltip {
     seen_sequences: Vec<&'static str>,
     show_details: bool,
     on_show_environment: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    /// The popup's text, drawn as Markdown so it can be selected and copied. Made on first render.
+    text: Option<Entity<Markdown>>,
+}
+
+impl TerminalInfoTooltip {
+    /// The popup's text, one paragraph per fact. The full working directory comes right above
+    /// the shell integration line and does not wait for "Show Details".
+    fn source(&self) -> String {
+        let mode = if self.shell_integration { "Rich" } else { "None" };
+        let mut lines: Vec<String> = vec![self.title.to_string()];
+        if let Some(pid) = self.pid {
+            lines.push(t!("Process ID (PID): {pid}", pid = pid).to_string());
+        }
+        if let Some(command) = &self.command_line {
+            lines.push(t!("Command line: {command}", command = command).to_string());
+        }
+        if let Some(cwd) = &self.working_directory {
+            lines.push(t!("Current working directory: {path}", path = cwd).to_string());
+        }
+        lines.push(t!("Shell integration: {mode}", mode = mode).to_string());
+        if self.show_details {
+            if let Some(shell) = &self.shell_type {
+                lines.push(t!("Shell type: {shell}", shell = shell).to_string());
+            }
+            if !self.seen_sequences.is_empty() {
+                lines.push(
+                    t!(
+                        "Seen sequences: {sequences}",
+                        sequences = self.seen_sequences.join(", ")
+                    )
+                    .to_string(),
+                );
+            }
+        }
+        lines.join("\n\n")
+    }
 }
 
 impl Render for TerminalInfoTooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors().clone();
+        let source: SharedString = self.source().into();
+        let text = match self.text.clone() {
+            Some(text) => {
+                text.update(cx, |text, cx| text.reset(source, cx));
+                text
+            }
+            None => {
+                let text = cx.new(|cx| Markdown::new_text(source, cx));
+                self.text = Some(text.clone());
+                text
+            }
+        };
+        let mut text_style = editor::hover_popover::hover_markdown_style(window, cx);
+        text_style.base_text_style.color = colors.text;
         let ui_font = theme_settings::ThemeSettings::get_global(cx).ui_font.clone();
-        let mode = if self.shell_integration { "Rich" } else { "None" };
         let link = |id: &'static str, label: SharedString, color: gpui::Hsla| {
             div()
                 .id(id)
@@ -3230,48 +3278,10 @@ impl Render for TerminalInfoTooltip {
                 .max_w(px(520.))
                 .overflow_hidden()
                 .child(
-                    v_flex()
-                        .gap_3()
+                    div()
                         .px_3()
                         .py_2p5()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().child(self.title.clone()))
-                                .when_some(self.directory_name.clone(), |this, name| {
-                                    this.child(div().text_color(colors.text_muted).child(name))
-                                }),
-                        )
-                        .when_some(self.pid, |this, pid| {
-                            this.child(div().child(t!("Process ID (PID): {pid}", pid = pid)))
-                        })
-                        .when_some(self.command_line.clone(), |this, command| {
-                            this.child(div().child(t!("Command line: {command}", command = command)))
-                        })
-                        .child(div().child(t!("Shell integration: {mode}", mode = mode)))
-                        .when(self.show_details, |this| {
-                            this.child(
-                                v_flex()
-                                    .when_some(self.shell_type.clone(), |this, shell| {
-                                        this.child(div().child(t!(
-                                            "Shell type: {shell}",
-                                            shell = shell
-                                        )))
-                                    })
-                                    .when_some(self.working_directory.clone(), |this, cwd| {
-                                        this.child(div().child(t!(
-                                            "Current working directory: {path}",
-                                            path = cwd
-                                        )))
-                                    })
-                                    .when(!self.seen_sequences.is_empty(), |this| {
-                                        this.child(div().child(t!(
-                                            "Seen sequences: {sequences}",
-                                            sequences = self.seen_sequences.join(", ")
-                                        )))
-                                    }),
-                            )
-                        }),
+                        .child(MarkdownElement::new(text, text_style)),
                 )
                 .child(
                     h_flex()
@@ -5763,6 +5773,40 @@ mod tests {
         terminal_panel.read_with(cx, |panel, cx| {
             assert_eq!(panel.present_terminal_ids(cx).len(), 2);
         });
+    }
+
+    fn info(show_details: bool) -> TerminalInfoTooltip {
+        TerminalInfoTooltip {
+            title: "zsh".into(),
+            text: None,
+            pid: Some(42),
+            command_line: Some("zsh -l".into()),
+            working_directory: Some("/Users/me/Work/some_project/sub_dir".into()),
+            shell_integration: true,
+            shell_type: Some("zsh".into()),
+            seen_sequences: vec!["OSC 133"],
+            show_details,
+            on_show_environment: std::rc::Rc::new(|_, _| {}),
+        }
+    }
+
+    #[test]
+    fn the_popup_shows_the_full_directory_right_above_the_shell_integration_line() {
+        let source = info(false).source();
+        let paragraphs: Vec<&str> = source.split("\n\n").collect();
+        let cwd = paragraphs
+            .iter()
+            .position(|line| line.contains("/Users/me/Work/some_project/sub_dir"))
+            .expect("the full working directory is in the popup without Show Details");
+        assert!(paragraphs[cwd + 1].contains("Shell integration"));
+        assert!(!source.contains("Shell type"), "details stay hidden");
+    }
+
+    #[test]
+    fn the_popup_details_add_the_shell_type_and_sequences() {
+        let source = info(true).source();
+        assert!(source.contains("Shell type"));
+        assert!(source.contains("OSC 133"));
     }
 
     fn set_max_tabs(cx: &mut TestAppContext, value: Option<usize>) {
