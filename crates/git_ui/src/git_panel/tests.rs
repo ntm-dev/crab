@@ -5828,3 +5828,95 @@ async fn test_many_stashes_give_the_stashes_list_a_scrollbar(cx: &mut TestAppCon
     eprintln!("DBG stash max_offset={max_offset:?} bounds={bounds:?}");
     assert!(max_offset.y > px(0.), "30 stashes do not fit in 500px");
 }
+
+#[gpui::test]
+async fn test_scrolled_stashes_keep_their_scrollbar_thumb_in_place(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(path!("/project"), json!({ ".git": {}, "a.rs": "a" }))
+        .await;
+    fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
+        state.stash_entries = git::stash::GitStash {
+            entries: (0..30)
+                .map(|index| git::stash::StashEntry {
+                    index,
+                    oid: git::Oid::from_bytes(&[index as u8 + 1; 20]).unwrap(),
+                    message: format!("stash {index}"),
+                    branch: Some("main".to_string()),
+                    timestamp: 0,
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        };
+    })
+    .unwrap();
+
+    let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+    let window_handle =
+        cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window_handle
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+    cx.executor().run_until_parked();
+
+    let panel = workspace.update_in(&mut cx, GitPanel::new);
+    await_git_panel_entries(&panel, &mut cx).await;
+    cx.executor().run_until_parked();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.focus_panel::<GitPanel>(window, cx);
+    });
+    cx.executor().run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let handle = panel.read_with(&cx, |panel, _| panel.stashes_scroll_handle.clone());
+    let max = handle.max_offset().y;
+    assert!(max > px(0.));
+    // Scroll with the wheel, which also brings the auto-hiding scrollbar into view.
+    let viewport = handle.bounds();
+    for _ in 0..4 {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: viewport.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-60.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let wheeled = handle.offset().y;
+    assert!(wheeled < px(0.), "the wheel scrolls the stashes: {wheeled:?}");
+
+    // Where the thumb is for that position: in a track padded 4px inside the viewport, the
+    // share of the way down the content, in the column on the right edge.
+    let track_top = viewport.origin.y + px(4.);
+    let track_height = viewport.size.height - px(8.);
+    let thumb_share = (viewport.size.height * (viewport.size.height / (viewport.size.height + max)))
+        .max(px(25.))
+        / viewport.size.height;
+    let thumb_height = track_height * thumb_share;
+    let thumb_top = track_top + (track_height - thumb_height) * (-wheeled / max);
+    // The 6px thumb is 3px from the right edge; aim at its middle.
+    let on_thumb = gpui::point(viewport.right() - px(7.), thumb_top + thumb_height / 2.);
+    let before = handle.offset().y;
+    cx.simulate_mouse_move(on_thumb, None, Modifiers::default());
+    cx.simulate_mouse_down(on_thumb, gpui::MouseButton::Left, Modifiers::default());
+    assert_eq!(
+        handle.offset().y,
+        before,
+        "grabbing the thumb, where the scroll position puts it, does not move the content"
+    );
+
+    // Dragging it down scrolls further, and the position survives the next frames.
+    let dragged_to = gpui::point(on_thumb.x, on_thumb.y + px(10.));
+    cx.simulate_mouse_move(dragged_to, gpui::MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let dragged = handle.offset().y;
+    assert!(dragged < before, "dragging the thumb down scrolls down: {dragged:?} vs {before:?}");
+    cx.simulate_mouse_up(dragged_to, gpui::MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(handle.offset().y, dragged, "the scroll position stays after the drag");
+}
