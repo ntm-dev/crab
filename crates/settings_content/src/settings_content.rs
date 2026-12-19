@@ -237,6 +237,13 @@ pub struct SettingsContent {
     /// Default: true
     pub auto_update: Option<bool>,
 
+    /// Which releases updates come from. "beta" follows pre-releases as well as stable ones;
+    /// switching back to "stable" installs the latest stable release even when it is older than
+    /// the beta that is running.
+    ///
+    /// Default: "stable"
+    pub update_channel: Option<UpdateChannel>,
+
     /// This base keymap settings adjusts the default keybindings in Crab to be similar
     /// to other common code editors. By default, Crab's keymap closely follows VSCode's
     /// keymap, with minor adjustments, this corresponds to the "VSCode" setting.
@@ -357,7 +364,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
     options: {
         agent_chat, call_hierarchy, file_finder, git_panel, tabs, tab_bar, status_bar, activity_bar,
         preview_tabs,
-        auto_update, base_keymap, debugger, diagnostics,
+        auto_update, update_channel, base_keymap, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, hide_mouse,
         log, line_indicator_format, outline_panel, project_panel, search_panel,
@@ -1339,6 +1346,31 @@ pub enum AgentChatWhileWorking {
     Queue,
     /// The message is sent right away, so the agent sees it mid-task.
     Steer,
+}
+
+/// Which GitHub releases the updater follows.
+#[with_fallible_options]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Only stable releases.
+    #[default]
+    Stable,
+    /// Stable releases and pre-releases (betas), whichever is newest.
+    Beta,
 }
 
 #[with_fallible_options]

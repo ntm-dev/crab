@@ -182,6 +182,7 @@ impl VsCodeSettings {
         SettingsContent {
             agent_chat: None,
             auto_update: None,
+            update_channel: None,
             base_keymap: Some(BaseKeymapContent::VSCode),
             credentials_url: None,
             debugger: self.side_bar_on_right().then(|| DebuggerSettingsContent {
