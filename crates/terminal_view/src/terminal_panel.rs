@@ -92,7 +92,8 @@ pub struct TerminalPanel {
     active: bool,
     selected_terminals: Vec<EntityId>,
     selection_anchor: Option<EntityId>,
-    groups: Vec<Vec<EntityId>>,
+    pub(crate) groups: Vec<Vec<EntityId>>,
+    pub(crate) restored_item_ids: HashMap<u64, EntityId>,
     displayed: Vec<EntityId>,
     pending_split_source: Option<EntityId>,
     terminal_list_width: Option<Pixels>,
@@ -117,8 +118,8 @@ fn format_problem_count(count: usize) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PanelTab {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) enum PanelTab {
     Terminal,
     Problems,
     Output,
@@ -242,6 +243,7 @@ impl TerminalPanel {
 
     fn toggle_tab_icons(&mut self, cx: &mut Context<Self>) {
         self.show_tab_icons = !self.show_tab_icons;
+        self.serialize(cx);
         cx.notify();
     }
 
@@ -249,6 +251,7 @@ impl TerminalPanel {
         if !self.hidden_tabs.remove(&tab) {
             self.hidden_tabs.insert(tab);
         }
+        self.serialize(cx);
         cx.notify();
     }
 
@@ -271,6 +274,7 @@ impl TerminalPanel {
             selected_terminals: Vec::new(),
             selection_anchor: None,
             groups: Vec::new(),
+            restored_item_ids: HashMap::default(),
             displayed: Vec::new(),
             pending_split_source: None,
             terminal_list_width: None,
@@ -466,7 +470,6 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<WeakEntity<Terminal>>>> {
         self.restoring = false;
-        self.groups.clear();
         self.displayed.clear();
         self.sync_groups(cx);
         self.displayed = self.pane_active_ids(cx);
@@ -522,6 +525,14 @@ impl TerminalPanel {
                 .log_err()
                 .flatten()
         {
+            terminal_panel.update(cx, |terminal_panel, cx| {
+                if let Some(hidden_tabs) = &serialized_panel.hidden_tabs {
+                    terminal_panel.hidden_tabs = hidden_tabs.iter().copied().collect();
+                }
+                terminal_panel.show_tab_icons = serialized_panel.show_tab_icons;
+                cx.notify();
+            })?;
+
             let started_at = std::time::Instant::now();
             let deserialized = workspace
                 .update_in(cx, |workspace, window, cx| {
@@ -1327,13 +1338,21 @@ impl TerminalPanel {
                 .timer(Duration::from_millis(50))
                 .await;
             let terminal_panel = terminal_panel.upgrade()?;
-            let items = terminal_panel.update(cx, |terminal_panel, cx| {
-                SerializedItems::WithSplits(serialize_pane_group(
-                    &terminal_panel.center,
-                    &terminal_panel.active_pane,
-                    cx,
-                ))
-            });
+            let (items, groups, hidden_tabs, show_tab_icons) =
+                terminal_panel.update(cx, |terminal_panel, cx| {
+                    let groups = terminal_panel
+                        .groups
+                        .iter()
+                        .map(|group| group.iter().map(|id| id.as_u64()).collect())
+                        .collect();
+                    let items = SerializedItems::WithSplits(serialize_pane_group(
+                        &terminal_panel.center,
+                        &terminal_panel.active_pane,
+                        cx,
+                    ));
+                    let hidden_tabs = terminal_panel.hidden_tabs.iter().copied().collect();
+                    (items, groups, hidden_tabs, terminal_panel.show_tab_icons)
+                });
             cx.background_spawn(
                 async move {
                     kvp.write_kvp(
@@ -1341,6 +1360,9 @@ impl TerminalPanel {
                         serde_json::to_string(&SerializedTerminalPanel {
                             items,
                             active_item_id: None,
+                            groups,
+                            hidden_tabs: Some(hidden_tabs),
+                            show_tab_icons,
                         })?,
                     )
                     .await?;
@@ -4348,6 +4370,9 @@ mod tests {
                     SerializedTerminalPanel {
                         items: SerializedItems::NoSplits(vec![12345]),
                         active_item_id: Some(12345),
+                        groups: Vec::new(),
+                        hidden_tabs: None,
+                        show_tab_icons: false,
                     },
                     terminal_panel.downgrade(),
                     window,
@@ -4433,6 +4458,9 @@ mod tests {
                             },
                         )),
                         active_item_id: None,
+                        groups: Vec::new(),
+                        hidden_tabs: None,
+                        show_tab_icons: false,
                     },
                     terminal_panel.downgrade(),
                     window,

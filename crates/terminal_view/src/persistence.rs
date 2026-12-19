@@ -21,7 +21,7 @@ use workspace::{
 
 use crate::{
     TerminalView, default_working_directory,
-    terminal_panel::{TerminalPanel, new_terminal_pane},
+    terminal_panel::{PanelTab, TerminalPanel, new_terminal_pane},
 };
 
 pub(crate) fn serialize_pane_group(
@@ -110,6 +110,7 @@ pub(crate) fn deserialize_terminal_panel(
                 let restored_items = items.len();
                 let active_item = serialized_panel.active_item_id;
                 terminal_panel.update_in(cx, |terminal_panel, window, cx| {
+                    let items = items.into_iter().map(|(_, view)| view).collect();
                     terminal_panel.active_pane.update(cx, |pane, cx| {
                         populate_pane_items(pane, items, active_item, window, cx);
                     });
@@ -140,6 +141,19 @@ pub(crate) fn deserialize_terminal_panel(
                             .find(|pane| pane.read(cx).has_focus(window, cx))
                             .cloned();
                         terminal_panel.center = PaneGroup::with_root(center_group);
+                        terminal_panel.groups = serialized_panel
+                            .groups
+                            .iter()
+                            .map(|group| {
+                                group
+                                    .iter()
+                                    .filter_map(|id| terminal_panel.restored_item_ids.get(id))
+                                    .copied()
+                                    .collect::<Vec<_>>()
+                            })
+                            .filter(|group| !group.is_empty())
+                            .collect();
+                        terminal_panel.restored_item_ids.clear();
                         terminal_panel.active_pane =
                             active_pane.unwrap_or_else(|| terminal_panel.center.first_pane());
                         let restored_items = terminal_panel
@@ -269,9 +283,20 @@ async fn deserialize_pane_group(
             );
             cx.spawn({
                 let pane = pane.downgrade();
+                let panel = panel.clone();
                 async move |cx| {
                     let new_items = new_items.await;
 
+                    panel
+                        .update(cx, |terminal_panel, _| {
+                            for (serialized_id, view) in &new_items {
+                                terminal_panel
+                                    .restored_item_ids
+                                    .insert(*serialized_id, view.entity_id());
+                            }
+                        })
+                        .log_err();
+                    let new_items = new_items.into_iter().map(|(_, view)| view).collect();
                     let items = pane.update_in(cx, |pane, window, cx| {
                         populate_pane_items(pane, new_items, active_item, window, cx);
                         pane.set_pinned_count(pinned_count.min(pane.items_len()));
@@ -321,19 +346,21 @@ fn deserialize_terminal_views(
     workspace: WeakEntity<Workspace>,
     item_ids: &[u64],
     cx: &mut AsyncWindowContext,
-) -> impl Future<Output = Vec<Entity<TerminalView>>> + use<> {
+) -> impl Future<Output = Vec<(u64, Entity<TerminalView>)>> + use<> {
     let deserialized_items = join_all(item_ids.iter().filter_map(|item_id| {
+        let item_id = *item_id;
         cx.update(|window, cx| {
             TerminalView::deserialize(
                 project.clone(),
                 workspace.clone(),
                 workspace_id,
-                *item_id,
+                item_id,
                 window,
                 cx,
             )
         })
         .ok()
+        .map(|task| async move { task.await.map(|view| (item_id, view)) })
     }));
     async move {
         deserialized_items
@@ -349,6 +376,13 @@ pub(crate) struct SerializedTerminalPanel {
     pub items: SerializedItems,
     // A deprecated field, kept for backwards compatibility for the code before terminal splits were introduced.
     pub active_item_id: Option<u64>,
+    #[serde(default)]
+    pub groups: Vec<Vec<u64>>,
+    // `None` for data saved before tab visibility was persisted, so the defaults are kept.
+    #[serde(default)]
+    pub hidden_tabs: Option<Vec<PanelTab>>,
+    #[serde(default)]
+    pub show_tab_icons: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
