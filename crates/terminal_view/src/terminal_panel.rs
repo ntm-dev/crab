@@ -2,6 +2,7 @@ use std::{cmp, path::PathBuf, process::ExitStatus, sync::Arc, time::Duration};
 
 use crate::{
     TerminalChoiceKind, TerminalChoiceModal, TerminalView, default_working_directory,
+    output_view::{self, ChannelChanged, OutputCommand, OutputView},
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
@@ -25,7 +26,7 @@ use settings::{Settings, TerminalDockPosition, WorkingDirectory};
 use task::{RevealStrategy, RevealTarget, Shell, ShellBuilder, SpawnInTerminal, TaskId};
 use terminal::{Terminal, terminal_settings::TerminalSettings};
 use ui::{
-    ButtonLike, Clickable, CommonAnimationExt, ContextMenu, FluentBuilder, PopoverMenu,
+    ButtonLike, ButtonStyle, Clickable, CommonAnimationExt, ContextMenu, FluentBuilder, PopoverMenu,
     SplitButton, Toggleable, Tooltip, prelude::*, right_click_menu,
 };
 use util::{ResultExt, TryFutureExt, defer};
@@ -54,9 +55,50 @@ actions!(
     ]
 );
 
+fn register_output_action<A: Action>(workspace: &mut Workspace, command: OutputCommand) {
+    workspace.register_action(move |workspace, _: &A, window, cx| {
+        if let Some(panel) = workspace.focus_panel::<TerminalPanel>(window, cx) {
+            panel.update(cx, |panel, cx| {
+                panel.run_output_command(command, window, cx)
+            });
+        }
+    });
+}
+
 pub fn init(cx: &mut App) {
+    output_view::apply_default_log_level(cx);
     cx.observe_new(
         |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
+            register_output_action::<output_view::ClearOutput>(workspace, OutputCommand::Clear);
+            register_output_action::<output_view::ToggleOutputAutoScroll>(
+                workspace,
+                OutputCommand::ToggleAutoScroll,
+            );
+            register_output_action::<output_view::OpenOutputInEditor>(
+                workspace,
+                OutputCommand::OpenInEditor,
+            );
+            register_output_action::<output_view::OpenOutputInNewWindow>(
+                workspace,
+                OutputCommand::OpenInNewWindow,
+            );
+            register_output_action::<output_view::SaveOutputAs>(workspace, OutputCommand::SaveAs);
+            register_output_action::<output_view::ExportLogs>(workspace, OutputCommand::Export);
+            register_output_action::<output_view::ImportLog>(workspace, OutputCommand::Import);
+            register_output_action::<output_view::AddCompoundLog>(
+                workspace,
+                OutputCommand::AddCompound,
+            );
+            register_output_action::<output_view::RemoveOutput>(workspace, OutputCommand::Remove);
+            register_output_action::<output_view::ShowOutputChannels>(
+                workspace,
+                OutputCommand::ShowChannels,
+            );
+            register_output_action::<output_view::ShowLogs>(workspace, OutputCommand::ShowLogs);
+            register_output_action::<output_view::OpenLogChannel>(
+                workspace,
+                OutputCommand::OpenLog,
+            );
             workspace.register_action(TerminalPanel::new_terminal);
             workspace.register_action(TerminalPanel::open_terminal);
             workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
@@ -76,7 +118,6 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-struct PortsTabToast;
 
 pub struct TerminalPanel {
     pub(crate) active_pane: Entity<Pane>,
@@ -98,14 +139,15 @@ pub struct TerminalPanel {
     pending_split_source: Option<EntityId>,
     terminal_list_width: Option<Pixels>,
     list_width_before_fit: Option<Option<Pixels>>,
-    show_problems: bool,
+    active_tab: PanelTab,
+    tabs_width: Option<Pixels>,
+    project: Entity<Project>,
     problems_view: Option<Entity<diagnostics::ProblemsTable>>,
     debug_console_view: Option<AnyView>,
     debug_log_view: Option<AnyView>,
-    show_debug_console: bool,
     show_debug_logs: bool,
-    output_view: Option<Entity<editor::Editor>>,
-    show_output: bool,
+    output_view: Option<Entity<OutputView>>,
+    pub(crate) output_channel: Option<String>,
     hidden_tabs: HashSet<PanelTab>,
     show_tab_icons: bool,
 }
@@ -174,9 +216,7 @@ impl TerminalPanel {
                 cx,
             ));
         }
-        self.show_problems = true;
-        self.show_debug_console = false;
-        self.show_output = false;
+        self.active_tab = PanelTab::Problems;
         cx.notify();
     }
 
@@ -184,6 +224,7 @@ impl TerminalPanel {
     /// the workspace has no terminal panel, so the caller can show it elsewhere.
     pub fn show_in_output_tab(
         workspace: &mut Workspace,
+        channel: SharedString,
         text: String,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -191,25 +232,23 @@ impl TerminalPanel {
         let Some(panel) = workspace.focus_panel::<Self>(window, cx) else {
             return false;
         };
-        panel.update(cx, |panel, cx| panel.show_output(text, window, cx));
+        panel.update(cx, |panel, cx| {
+            panel.show_output(channel, &text, window, cx)
+        });
         true
     }
 
-    pub fn show_output(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let buffer = cx.new(|cx| language::Buffer::local(text, cx));
-        buffer.update(cx, |buffer, cx| {
-            buffer.set_capability(language::Capability::ReadOnly, cx);
-        });
-        let editor = cx.new(|cx| {
-            let mut editor = editor::Editor::for_buffer(buffer, None, window, cx);
-            editor.set_read_only(true);
-            editor
-        });
-        self.output_view = Some(editor);
-        self.hidden_tabs.remove(&PanelTab::Output);
-        self.show_output = true;
-        self.show_problems = false;
-        self.show_debug_console = false;
+    pub fn show_output(
+        &mut self,
+        channel: SharedString,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_output_view(window, cx)
+            .update(cx, |view, cx| view.append(channel, text, window, cx));
+        self.unhide_tab(PanelTab::Output, cx);
+        self.active_tab = PanelTab::Output;
         cx.notify();
     }
 
@@ -220,9 +259,8 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         if console.is_some() {
-            self.hidden_tabs.remove(&PanelTab::DebugConsole);
+            self.unhide_tab(PanelTab::DebugConsole, cx);
         } else {
-            self.show_debug_console = false;
             self.show_debug_logs = false;
         }
         self.debug_console_view = console;
@@ -234,9 +272,7 @@ impl TerminalPanel {
         if self.debug_console_view.is_none() {
             return;
         }
-        self.show_problems = false;
-        self.show_output = false;
-        self.show_debug_console = true;
+        self.active_tab = PanelTab::DebugConsole;
         self.show_debug_logs = logs && self.debug_log_view.is_some();
         cx.notify();
     }
@@ -247,9 +283,18 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    fn unhide_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        if self.hidden_tabs.remove(&tab) {
+            self.serialize(cx);
+        }
+    }
+
     fn toggle_tab_visibility(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
         if !self.hidden_tabs.remove(&tab) {
             self.hidden_tabs.insert(tab);
+            if self.active_tab == tab {
+                self.active_tab = PanelTab::Terminal;
+            }
         }
         self.serialize(cx);
         cx.notify();
@@ -279,14 +324,15 @@ impl TerminalPanel {
             pending_split_source: None,
             terminal_list_width: None,
             list_width_before_fit: None,
-            show_problems: false,
+            active_tab: PanelTab::Terminal,
+            tabs_width: None,
+            project: project.clone(),
             problems_view: None,
             debug_console_view: None,
             debug_log_view: None,
-            show_debug_console: false,
             show_debug_logs: false,
             output_view: None,
-            show_output: false,
+            output_channel: None,
             hidden_tabs: HashSet::from_iter([
                 PanelTab::Output,
                 PanelTab::Ports,
@@ -530,6 +576,7 @@ impl TerminalPanel {
                     terminal_panel.hidden_tabs = hidden_tabs.iter().copied().collect();
                 }
                 terminal_panel.show_tab_icons = serialized_panel.show_tab_icons;
+                terminal_panel.output_channel = serialized_panel.active_output_channel.clone();
                 cx.notify();
             })?;
 
@@ -1338,7 +1385,7 @@ impl TerminalPanel {
                 .timer(Duration::from_millis(50))
                 .await;
             let terminal_panel = terminal_panel.upgrade()?;
-            let (items, groups, hidden_tabs, show_tab_icons) =
+            let (items, groups, hidden_tabs, show_tab_icons, active_output_channel) =
                 terminal_panel.update(cx, |terminal_panel, cx| {
                     let groups = terminal_panel
                         .groups
@@ -1351,7 +1398,13 @@ impl TerminalPanel {
                         cx,
                     ));
                     let hidden_tabs = terminal_panel.hidden_tabs.iter().copied().collect();
-                    (items, groups, hidden_tabs, terminal_panel.show_tab_icons)
+                    (
+                        items,
+                        groups,
+                        hidden_tabs,
+                        terminal_panel.show_tab_icons,
+                        terminal_panel.output_channel.clone(),
+                    )
                 });
             cx.background_spawn(
                 async move {
@@ -1363,6 +1416,7 @@ impl TerminalPanel {
                             groups,
                             hidden_tabs: Some(hidden_tabs),
                             show_tab_icons,
+                            active_output_channel,
                         })?,
                     )
                     .await?;
@@ -2668,6 +2722,251 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    fn render_tabs(
+        &self,
+        problem_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors().clone();
+        let show_tab_icons = self.show_tab_icons;
+        let (shown, overflowed) = self.split_tabs(problem_count, window);
+
+        let mut tabs = Vec::with_capacity(shown.len());
+        for tab in shown {
+            let active = tab == self.active_tab;
+            tabs.push(
+                div()
+                    .id(("panel-tab", tab as usize))
+                    .h_full()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .px(ui::scaled_px(10.))
+                    .cursor_pointer()
+                    .text_size(ui::scaled_px(13.))
+                    .map(|element| {
+                        if active {
+                            element
+                                .rounded_t(px(4.))
+                                .bg(colors.panel_background)
+                                .text_color(colors.tab_active_foreground)
+                        } else {
+                            element
+                                .text_color(colors.text_muted)
+                                .hover(|style| style.text_color(colors.text))
+                        }
+                    })
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.activate_tab(tab, window, cx)
+                    }))
+                    .map(|element| {
+                        if show_tab_icons {
+                            element.child(Icon::new(tab.icon()).size(IconSize::Small))
+                        } else {
+                            element.child(tab.label())
+                        }
+                    })
+                    .when(tab == PanelTab::Problems && problem_count > 0, |element| {
+                        element.child(
+                            div()
+                                .ml(px(6.))
+                                .px(px(5.))
+                                .h(ui::scaled_px(16.))
+                                .rounded(px(10.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(ui::scaled_px(10.))
+                                .bg(colors.tab_active_foreground)
+                                .text_color(colors.title_bar_background)
+                                .child(format_problem_count(problem_count)),
+                        )
+                    }),
+            );
+        }
+
+        let overflow_menu = (!overflowed.is_empty()).then(|| {
+            let panel = cx.weak_entity();
+            PopoverMenu::new("panel-tab-overflow")
+                .trigger(
+                    IconButton::new("panel-tab-overflow-button", IconName::Ellipsis)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(t!("More Views"))),
+                )
+                .menu(move |window, cx| {
+                    let panel = panel.clone();
+                    let overflowed = overflowed.clone();
+                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        for tab in overflowed {
+                            let panel = panel.clone();
+                            menu = menu.entry(tab.label(), None, move |window, cx| {
+                                panel
+                                    .update(cx, |panel, cx| panel.activate_tab(tab, window, cx))
+                                    .log_err();
+                            });
+                        }
+                        menu
+                    }))
+                })
+        });
+
+        let panel = cx.weak_entity();
+        let known_width = self.tabs_width;
+        // Records how much room the tabs have, to decide which ones move into the menu.
+        let measure = gpui::canvas(
+            move |bounds, _, cx| {
+                let width = bounds.size.width;
+                if known_width != Some(width) {
+                    cx.defer(move |cx| {
+                        panel
+                            .update(cx, |panel, cx| {
+                                panel.tabs_width = Some(width);
+                                cx.notify();
+                            })
+                            .log_err();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
+        h_flex()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .relative()
+            .child(measure)
+            .children(tabs)
+            .children(overflow_menu)
+            .into_any_element()
+    }
+
+    fn split_tabs(
+        &self,
+        problem_count: usize,
+        window: &mut Window,
+    ) -> (Vec<PanelTab>, Vec<PanelTab>) {
+        let tabs = PanelTab::all()
+            .into_iter()
+            .filter(|tab| !self.hidden_tabs.contains(tab))
+            .collect::<Vec<_>>();
+        let Some(available) = self.tabs_width else {
+            return (tabs, Vec::new());
+        };
+        let rem_size = window.rem_size();
+        let scaled = |value: f32| ui::scaled_px(value).to_pixels(rem_size);
+        let widths = tabs
+            .iter()
+            .map(|tab| {
+                let content = if self.show_tab_icons {
+                    scaled(16.)
+                } else {
+                    let label = tab.label();
+                    let run = window.text_style().to_run(label.len());
+                    window
+                        .text_system()
+                        .shape_line(label, scaled(13.), &[run], None)
+                        .width
+                };
+                let badge = if *tab == PanelTab::Problems && problem_count > 0 {
+                    scaled(30.)
+                } else {
+                    px(0.)
+                };
+                content + badge + scaled(20.)
+            })
+            .collect::<Vec<_>>();
+        if widths.iter().fold(px(0.), |total, width| total + *width) <= available {
+            return (tabs, Vec::new());
+        }
+
+        // The active tab always stays visible, so its width is reserved first.
+        let mut used = scaled(28.)
+            + tabs
+                .iter()
+                .zip(&widths)
+                .find(|(tab, _)| **tab == self.active_tab)
+                .map_or(px(0.), |(_, width)| *width);
+        let mut full = false;
+        let mut shown = Vec::new();
+        let mut overflowed = Vec::new();
+        for (tab, width) in tabs.into_iter().zip(widths) {
+            if tab == self.active_tab {
+                shown.push(tab);
+            } else if !full && used + width <= available {
+                used += width;
+                shown.push(tab);
+            } else {
+                full = true;
+                overflowed.push(tab);
+            }
+        }
+        (shown, overflowed)
+    }
+
+    fn activate_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
+            PanelTab::Problems => self.show_problems_view(window, cx),
+            PanelTab::Output => {
+                self.ensure_output_view(window, cx);
+            }
+            PanelTab::Terminal | PanelTab::Ports | PanelTab::DebugConsole => {}
+        }
+        self.active_tab = tab;
+        cx.notify();
+    }
+
+    fn ensure_output_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<OutputView> {
+        if let Some(view) = &self.output_view {
+            return view.clone();
+        }
+        let workspace = self.workspace.clone();
+        let project = self.project.clone();
+        let fs = self.fs.clone();
+        let restored_channel = self.output_channel.clone();
+        let view = cx.new(|cx| {
+            OutputView::new(workspace, project, fs, restored_channel, window, cx)
+        });
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&view, |panel, view, _: &ChannelChanged, cx| {
+            panel.output_channel = view.read(cx).channel_id(cx);
+            panel.serialize(cx);
+        })
+        .detach();
+        self.output_view = Some(view.clone());
+        view
+    }
+
+    fn run_output_command(
+        &mut self,
+        command: OutputCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.unhide_tab(PanelTab::Output, cx);
+        self.active_tab = PanelTab::Output;
+        self.ensure_output_view(window, cx)
+            .update(cx, |view, cx| view.run(command, window, cx));
+        cx.notify();
+    }
+
+    fn render_placeholder(message: SharedString) -> Div {
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(Label::new(message).color(Color::Muted))
+    }
+
     fn render_panel_header(
         &self,
         window: &mut Window,
@@ -2678,20 +2977,16 @@ impl TerminalPanel {
                 .workspace
                 .upgrade()
                 .is_some_and(|workspace| workspace.read(cx).is_bottom_dock_maximized());
-        let showing_output = self.show_output && self.output_view.is_some();
-        let showing_problems = self.show_problems;
-        let showing_debug = self.show_debug_console && self.debug_console_view.is_some();
+        let active_tab = self.active_tab;
+        let showing_problems = active_tab == PanelTab::Problems;
+        let showing_debug =
+            active_tab == PanelTab::DebugConsole && self.debug_console_view.is_some();
         let showing_logs = showing_debug && self.show_debug_logs;
-        let show_tab_icons = self.show_tab_icons;
-        let tab_content = move |tab: PanelTab| -> AnyElement {
-            if show_tab_icons {
-                Icon::new(tab.icon())
-                    .size(IconSize::Small)
-                    .into_any_element()
-            } else {
-                div().child(tab.label()).into_any_element()
-            }
-        };
+        let output_toolbar = self
+            .output_view
+            .clone()
+            .filter(|_| active_tab == PanelTab::Output)
+            .map(|view| view.update(cx, |view, cx| view.render_toolbar(cx)));
         let problems_toolbar = self
             .problems_view
             .clone()
@@ -2713,8 +3008,8 @@ impl TerminalPanel {
                 summary.error_count + summary.warning_count
             })
             .unwrap_or(0);
-        let hidden_tabs = self.hidden_tabs.clone();
         let colors = cx.theme().colors().clone();
+        let tabs = self.render_tabs(problem_count, window, cx);
         let item_count: usize = self
             .center
             .panes()
@@ -2749,178 +3044,14 @@ impl TerminalPanel {
             .bg(colors.panel_background)
             .border_b_1()
             .border_color(colors.border)
+            .child(tabs)
             .child(
                 h_flex()
-                    .h_full()
-                    .child(
-                        div()
-                            .id("panel-tab-terminal")
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .px(ui::scaled_px(10.))
-                            .cursor_pointer()
-                            .text_size(ui::scaled_px(13.))
-                            .when(hidden_tabs.contains(&PanelTab::Terminal), |tab| tab.hidden())
-                            .map(|tab| {
-                                if showing_problems || showing_debug || showing_output {
-                                    tab.text_color(colors.text_muted)
-                                        .hover(|style| style.text_color(colors.text))
-                                } else {
-                                    tab.rounded_t(px(4.))
-                                        .bg(colors.panel_background)
-                                        .text_color(colors.tab_active_foreground)
-                                }
-                            })
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.show_problems = false;
-                                panel.show_debug_console = false;
-                                panel.show_output = false;
-                                cx.notify();
-                            }))
-                            .child(tab_content(PanelTab::Terminal)),
-                    )
-                    .child(
-                        div()
-                            .id("panel-tab-problems")
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .px(ui::scaled_px(10.))
-                            .cursor_pointer()
-                            .text_size(ui::scaled_px(13.))
-                            .when(hidden_tabs.contains(&PanelTab::Problems), |tab| tab.hidden())
-                            .map(|tab| {
-                                if showing_problems {
-                                    tab.rounded_t(px(4.))
-                                        .bg(colors.panel_background)
-                                        .text_color(colors.tab_active_foreground)
-                                } else {
-                                    tab.text_color(colors.text_muted)
-                                        .hover(|style| style.text_color(colors.text))
-                                }
-                            })
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.show_problems_view(window, cx);
-                            }))
-                            .child(tab_content(PanelTab::Problems))
-                            .when(problem_count > 0, |tab| {
-                                tab.child(
-                                    div()
-                                        .ml(px(6.))
-                                        .px(px(5.))
-                                        .h(ui::scaled_px(16.))
-                                        .rounded(px(10.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(ui::scaled_px(10.))
-                                        .bg(colors.tab_active_foreground)
-                                        .text_color(colors.title_bar_background)
-                                        .child(format_problem_count(problem_count)),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("panel-tab-output")
-                            .h_full()
-                            .flex()
-                            .when(hidden_tabs.contains(&PanelTab::Output), |tab| tab.hidden())
-                            .items_center()
-                            .px(ui::scaled_px(10.))
-                            .cursor_pointer()
-                            .text_size(ui::scaled_px(13.))
-                            .map(|tab| {
-                                if showing_output {
-                                    tab.rounded_t(px(4.))
-                                        .bg(colors.panel_background)
-                                        .text_color(colors.tab_active_foreground)
-                                } else {
-                                    tab.text_color(colors.text_muted)
-                                        .hover(|style| style.text_color(colors.text))
-                                }
-                            })
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                if panel.output_view.is_some() {
-                                    panel.show_output = true;
-                                    panel.show_problems = false;
-                                    panel.show_debug_console = false;
-                                    cx.notify();
-                                } else {
-                                    window.dispatch_action(workspace::OpenLog.boxed_clone(), cx);
-                                }
-                            }))
-                            .child(tab_content(PanelTab::Output)),
-                    )
-                    .child(
-                        div()
-                            .id("panel-tab-ports")
-                            .h_full()
-                            .flex()
-                            .when(hidden_tabs.contains(&PanelTab::Ports), |tab| tab.hidden())
-                            .items_center()
-                            .px(ui::scaled_px(10.))
-                            .cursor_pointer()
-                            .text_size(ui::scaled_px(13.))
-                            .text_color(colors.text_muted)
-                            .hover(|style| style.text_color(colors.text))
-                            .tooltip(Tooltip::text(t!("Incoming")))
-                            .on_click({
-                                let workspace = self.workspace.clone();
-                                move |_, _, cx| {
-                                    workspace
-                                        .update(cx, |workspace, cx| {
-                                            workspace.show_toast(
-                                                workspace::Toast::new(
-                                                    workspace::notifications::NotificationId::unique::<PortsTabToast>(),
-                                                    t!("Ports is not available yet").to_string(),
-                                                ),
-                                                cx,
-                                            );
-                                        })
-                                        .ok();
-                                }
-                            })
-                            .child(tab_content(PanelTab::Ports)),
-                    )
-                    .child(
-                        div()
-                            .id("panel-tab-debug-console")
-                            .h_full()
-                            .flex()
-                            .when(hidden_tabs.contains(&PanelTab::DebugConsole), |tab| tab.hidden())
-                            .items_center()
-                            .px(ui::scaled_px(10.))
-                            .cursor_pointer()
-                            .text_size(ui::scaled_px(13.))
-                            .map(|tab| {
-                                if showing_debug {
-                                    tab.rounded_t(px(4.))
-                                        .bg(colors.panel_background)
-                                        .text_color(colors.tab_active_foreground)
-                                } else {
-                                    tab.text_color(colors.text_muted)
-                                        .hover(|style| style.text_color(colors.text))
-                                }
-                            })
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                if panel.debug_console_view.is_some() {
-                                    panel.show_debug_console(false, cx);
-                                } else if let Ok(action) =
-                                    cx.build_action("debug_panel::ToggleFocus", None)
-                                {
-                                    window.dispatch_action(action, cx);
-                                }
-                            }))
-                            .child(tab_content(PanelTab::DebugConsole)),
-                    ),
-            )
-            .child(
-                h_flex()
+                    .flex_none()
                     .gap_0p5()
                     .items_center()
                     .children(problems_toolbar)
+                    .children(output_toolbar)
                     .when(showing_debug, |this| {
                         this.child(
                             h_flex()
@@ -2951,7 +3082,7 @@ impl TerminalPanel {
                         h_flex()
                     .gap_0p5()
                     .items_center()
-                    .when(showing_problems || showing_debug, |this| this.hidden())
+                    .when(active_tab != PanelTab::Terminal, |this| this.hidden())
                     .when_some(single_title, |this, title| {
                         this.child(
                             h_flex()
@@ -3456,56 +3587,53 @@ impl Render for TerminalPanel {
                     .into()
                 })
         };
-        let problems_overlay = self
-            .show_problems
-            .then(|| self.problems_view.clone())
-            .flatten()
-            .map(|view| {
-                div()
-                    .absolute()
-                    .top(ui::scaled_px(32.))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .occlude()
-                    .bg(cx.theme().colors().panel_background)
-                    .child(view)
-            });
-        let output_overlay = self
-            .show_output
-            .then(|| self.output_view.clone())
-            .flatten()
-            .map(|view| {
-                div()
-                    .absolute()
-                    .top(ui::scaled_px(32.))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .occlude()
-                    .bg(cx.theme().colors().panel_background)
-                    .child(view)
-            });
-        let debug_overlay = (self.show_debug_console && !self.show_problems)
-            .then(|| {
-                if self.show_debug_logs {
+        let tab_view: Option<AnyElement> = match self.active_tab {
+            PanelTab::Terminal => None,
+            PanelTab::Problems => self
+                .problems_view
+                .clone()
+                .map(IntoElement::into_any_element),
+            PanelTab::Output => self.output_view.clone().map(IntoElement::into_any_element),
+            PanelTab::Ports => Some(
+                Self::render_placeholder(t!("Ports is not available yet")).into_any_element(),
+            ),
+            PanelTab::DebugConsole => {
+                let view = if self.show_debug_logs {
                     self.debug_log_view.clone()
                 } else {
                     self.debug_console_view.clone()
-                }
-            })
-            .flatten()
-            .map(|view| {
-                div()
-                    .absolute()
-                    .top(ui::scaled_px(32.))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .occlude()
-                    .bg(cx.theme().colors().panel_background)
-                    .child(view)
-            });
+                };
+                Some(view.map_or_else(
+                    || {
+                        Self::render_placeholder(t!("No active debug session"))
+                            .child(
+                                Button::new("debug-console-start", t!("Start Debugging"))
+                                    .style(ButtonStyle::Filled)
+                                    .on_click(|_, window, cx| {
+                                        if let Some(action) =
+                                            cx.build_action("debugger::Start", None).log_err()
+                                        {
+                                            window.dispatch_action(action, cx);
+                                        }
+                                    }),
+                            )
+                            .into_any_element()
+                    },
+                    IntoElement::into_any_element,
+                ))
+            }
+        };
+        let tab_overlay = tab_view.map(|view| {
+            div()
+                .absolute()
+                .top(ui::scaled_px(32.))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .occlude()
+                .bg(cx.theme().colors().panel_background)
+                .child(view)
+        });
         let show_terminal_list = self
             .center
             .panes()
@@ -3573,9 +3701,7 @@ impl Render for TerminalPanel {
                         ),
                     )
                     .children(restoring_placeholder)
-                    .children(problems_overlay)
-                    .children(debug_overlay)
-                    .children(output_overlay)
+                    .children(tab_overlay)
             })
             .ok()
             .map(|div| {
@@ -4373,6 +4499,7 @@ mod tests {
                         groups: Vec::new(),
                         hidden_tabs: None,
                         show_tab_icons: false,
+                        active_output_channel: None,
                     },
                     terminal_panel.downgrade(),
                     window,
@@ -4461,6 +4588,7 @@ mod tests {
                         groups: Vec::new(),
                         hidden_tabs: None,
                         show_tab_icons: false,
+                        active_output_channel: None,
                     },
                     terminal_panel.downgrade(),
                     window,

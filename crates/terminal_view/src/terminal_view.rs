@@ -1,3 +1,4 @@
+mod output_view;
 mod persistence;
 mod terminal_choice_picker;
 mod terminal_folder_picker;

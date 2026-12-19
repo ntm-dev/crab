@@ -12320,6 +12320,7 @@ dependencies = [
  "anyhow",
  "async-recursion",
  "breadcrumbs",
+ "chrono",
  "collections",
  "crab_actions",
  "db",
@@ -12327,13 +12328,16 @@ dependencies = [
  "dirs",
  "editor",
  "futures",
+ "git",
  "gpui",
  "i18n",
  "itertools 0.14.0",
  "language",
  "log",
+ "lsp",
  "markdown",
  "menu",
+ "paths",
  "picker",
  "pretty_assertions",
  "project",
@@ -12355,6 +12359,7 @@ dependencies = [
  "ui",
  "util",
  "workspace",
+ "zlog",
 ]
 
 [[package]]

@@ -459,7 +459,11 @@ impl LanguageServerState {
                                         workspace.update(cx, |workspace, cx| {
                                             let text = buffer.read(cx).text();
                                             if TerminalPanel::show_in_output_tab(
-                                                workspace, text, window, cx,
+                                                workspace,
+                                                t!("Language Servers"),
+                                                text,
+                                                window,
+                                                cx,
                                             ) {
                                                 return;
                                             }

@@ -67,6 +67,12 @@ pub struct LogMessage {
     typ: MessageType,
 }
 
+impl LogMessage {
+    pub fn message_type(&self) -> MessageType {
+        self.typ
+    }
+}
+
 impl AsRef<str> for LogMessage {
     fn as_ref(&self) -> &str {
         &self.message

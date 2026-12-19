@@ -55,6 +55,27 @@ pub fn init_env_filter(filter: env_config::EnvFilter) {
     }
 }
 
+pub fn global_level() -> log::LevelFilter {
+    let level = LEVEL_ENABLED_MAX_STATIC.load(Ordering::Acquire);
+    log::LevelFilter::iter()
+        .find(|filter| *filter as u8 == level)
+        .unwrap_or(log::LevelFilter::Info)
+}
+
+pub fn set_global_level(level: log::LevelFilter) {
+    LEVEL_ENABLED_MAX_STATIC.store(level as u8, Ordering::Release);
+    let scope_map = SCOPE_MAP.read().unwrap_or_else(|err| {
+        SCOPE_MAP.clear_poison();
+        err.into_inner()
+    });
+    let level_enabled_max = scope_map
+        .entries
+        .iter()
+        .filter_map(|entry| entry.enabled)
+        .fold(level as u8, |maximum, enabled| maximum.max(enabled as u8));
+    LEVEL_ENABLED_MAX_CONFIG.store(level_enabled_max, Ordering::Release);
+}
+
 pub fn is_possibly_enabled_level(level: log::Level) -> bool {
     level as u8 <= LEVEL_ENABLED_MAX_CONFIG.load(Ordering::Acquire)
 }

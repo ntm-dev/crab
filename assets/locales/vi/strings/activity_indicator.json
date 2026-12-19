@@ -13,5 +13,6 @@
   "Partial file index": "Chỉ mục tệp chưa đầy đủ",
   "Removing {extension_id} extension…": "Đang gỡ tiện ích mở rộng {extension_id}…",
   "Updating {extension_id} extension…": "Đang cập nhật tiện ích mở rộng {extension_id}…",
-  "{message} + {count} more": "{message} + {count} mục khác"
+  "{message} + {count} more": "{message} + {count} mục khác",
+  "Language Servers": "Máy chủ ngôn ngữ"
 }
