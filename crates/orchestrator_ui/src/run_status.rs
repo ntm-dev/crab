@@ -330,6 +330,13 @@ impl DiagramView {
                 .size(LabelSize::Small)
                 .color(Color::Muted),
             ))
+            .when_some(crate::run::spent_label(&run.total_spent()), |pill, spent| {
+                pill.child(dot()).child(fixed(
+                    Label::new(spent)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                ))
+            })
             .when(failed > 0, |pill| {
                 pill.child(dot()).child(fixed(
                     Label::new(t!("{count} failed", count = failed))

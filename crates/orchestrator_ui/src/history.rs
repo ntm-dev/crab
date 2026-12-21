@@ -102,6 +102,10 @@ fn run_detail(run: &Run, live: bool) -> String {
         detail.push_str(" · ");
         detail.push_str(&t!("{count} failed", count = failed));
     }
+    if let Some(spent) = crate::run::spent_label(&run.total_spent()) {
+        detail.push_str(" · ");
+        detail.push_str(&spent);
+    }
     if !run.is_finished() {
         detail.push_str(" · ");
         // Not finished and not going on: Crab closed while it ran.

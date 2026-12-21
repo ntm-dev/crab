@@ -14,7 +14,7 @@ use crate::{
 use agent_chat::{PastRun, RunHandle};
 use gpui::{App, Context, Hsla, ScrollHandle, SharedString, Subscription, Task, Window};
 use i18n::t;
-use orchestrator::{Diagram, Run, Status, Workflow};
+use orchestrator::{Diagram, Run, Spent, Status, Workflow};
 use settings::SettingsStore;
 use std::rc::Rc;
 use ui::{prelude::*, rems_from_px};
@@ -210,6 +210,32 @@ fn status_badge_color(status: NodeStatus) -> Color {
     }
 }
 
+/// What an agent used, such as `12.3k tokens · $0.04`; `None` when nothing is known.
+pub(crate) fn spent_label(spent: &Spent) -> Option<SharedString> {
+    if spent.is_empty() {
+        return None;
+    }
+    let tokens = spent.tokens();
+    let amount = if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 1_000_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    };
+    let mut label = t!("{amount} tokens", amount = amount).to_string();
+    if spent.micro_usd > 0 {
+        let dollars = spent.usd();
+        label.push_str(" · ");
+        label.push_str(&if dollars < 0.01 {
+            format!("${dollars:.4}")
+        } else {
+            format!("${dollars:.2}")
+        });
+    }
+    Some(label.into())
+}
+
 /// How task `id` is doing in `run`; `None` when the run has no such task (the node was added
 /// after the run started).
 pub(crate) fn node_run(run: &Run, id: &str) -> Option<NodeRun> {
@@ -226,6 +252,12 @@ pub(crate) fn node_run(run: &Run, id: &str) -> Option<NodeRun> {
     if state.attempts > 1 {
         badges.push(NodeBadge {
             label: t!("Attempt {count}", count = state.attempts),
+            color: Color::Muted,
+        });
+    }
+    if let Some(label) = spent_label(&run.spent_by(id)) {
+        badges.push(NodeBadge {
+            label,
             color: Color::Muted,
         });
     }
@@ -566,6 +598,54 @@ pub(crate) mod tests {
     }
 
     /// "plan" then "build", both with a prompt.
+    #[test]
+    fn what_a_task_used_is_a_badge_and_the_run_total_is_labelled() {
+        let mut run = Run::new(runnable().to_workflow().unwrap()).unwrap();
+        let plan = run.workflow.tasks[0].id.clone();
+        assert_eq!(spent_label(&Spent::default()), None);
+        assert!(
+            node_run(&run, &plan)
+                .unwrap()
+                .badges
+                .iter()
+                .all(|badge| !badge.label.contains("tokens"))
+        );
+
+        run.start(&plan).unwrap();
+        run.set_spent(
+            &plan,
+            Spent {
+                input_tokens: 9_000,
+                output_tokens: 3_300,
+                micro_usd: 36_134,
+            },
+        );
+        let badges = node_run(&run, &plan).unwrap().badges;
+        assert!(
+            badges
+                .iter()
+                .any(|badge| badge.label == "12.3k tokens · $0.04")
+        );
+        assert_eq!(
+            spent_label(&run.total_spent()).as_deref(),
+            Some("12.3k tokens · $0.04")
+        );
+        let small = Spent {
+            input_tokens: 40,
+            output_tokens: 2,
+            micro_usd: 1_500,
+        };
+        assert_eq!(
+            spent_label(&small).as_deref(),
+            Some("42 tokens · $0.0015")
+        );
+        let no_cost = Spent {
+            input_tokens: 2_500_000,
+            ..Spent::default()
+        };
+        assert_eq!(spent_label(&no_cost).as_deref(), Some("2.5M tokens"));
+    }
+
     pub(crate) fn runnable() -> Diagram {
         let mut diagram = Diagram::new("Release");
         let plan = diagram.add_node("Plan", 0., 0.);

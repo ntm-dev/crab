@@ -148,6 +148,7 @@
   "binary": "nhị phân",
   "{count} day": "{count} ngày",
   "{count} days": "{count} ngày",
+  "{amount} tokens": "{amount} token",
   "{count} failed": "{count} thất bại",
   "{count} hour": "{count} giờ",
   "{count} hours": "{count} giờ",
