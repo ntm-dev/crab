@@ -212,6 +212,16 @@ fn task_prompt(run: &Run, id: &str, run_path: &Path, command: &Path) -> String {
             prompt.push_str(&format!("## Task `{earlier}` failed\n{}\n\n", error.trim()));
         }
     }
+    if task.integrator {
+        prompt.push_str(
+            "You integrate this workflow: every other task has ended, and you run last. Their \
+             results are above, and the code the finished ones left is merged in your working \
+             directory. Check that the pieces fit: resolve any conflict, remove what is \
+             duplicated, and make the project build and its tests pass. A task that failed left \
+             nothing, so see whether what it was for is missing. End with your report: what each \
+             task did, what you had to fix or resolve, and what is still open.\n\n",
+        );
+    }
     let siblings = run.workflow.siblings(id);
     if !siblings.is_empty() && !task.coordinator {
         let (command, run_path) = (command.display(), run_path.display());
@@ -2091,6 +2101,35 @@ mod tests {
     }
 
     #[test]
+    fn only_an_integrator_is_told_to_gather_what_the_others_left() {
+        let mut run = Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"a\"\nprompt = \"one\"\n\
+                 [[task]]\nid = \"b\"\nprompt = \"two\"\n\
+                 [[task]]\nid = \"gather\"\nprompt = \"put together\"\nintegrator = true\n\
+                 after = [\"a\", \"b\"]\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let prompt_of = |run: &Run, id: &str| {
+            task_prompt(run, id, Path::new("/runs/one.json"), Path::new("/bin/crab-workflow"))
+        };
+        run.start("a").unwrap();
+        run.start("b").unwrap();
+        run.set_result("a", TaskResult { commit: "c1".into(), summary: "did A".into(), ..Default::default() }).unwrap();
+        run.finish("a").unwrap();
+        run.fail("b", "broke").unwrap();
+        assert_eq!(run.status("gather"), Some(Status::Ready), "both ended, one failed");
+
+        let prompt = prompt_of(&run, "gather");
+        assert!(prompt.contains("You integrate this workflow"));
+        assert!(prompt.contains("## Task `a`\ndid A"));
+        assert!(prompt.contains("## Task `b` failed\nbroke"));
+        assert!(!prompt_of(&run, "a").contains("You integrate"));
+    }
+
+    #[test]
     fn only_a_coordinator_is_told_how_to_control_the_workflow() {
         let run = Run::new(
             Workflow::parse(
@@ -2156,6 +2195,7 @@ mod tests {
             after: Vec::new(),
             retries: 0,
             coordinator: false,
+            integrator: false,
             settings: TaskSettings::default(),
         }
     }

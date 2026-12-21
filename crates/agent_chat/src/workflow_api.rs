@@ -674,6 +674,7 @@ mod tests {
             after: Vec::new(),
             retries: 0,
             coordinator: false,
+            integrator: false,
             settings: Default::default(),
         }
     }

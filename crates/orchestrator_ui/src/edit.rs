@@ -338,8 +338,32 @@ impl DiagramView {
                 for node in &mut diagram.nodes {
                     if node.id == id {
                         node.coordinator = on;
+                        // A node is one or the other.
+                        node.integrator &= !on;
                     } else if on {
                         node.coordinator = false;
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Makes `id` the integrator, or (with `on` false) clears it. Turning it on takes the flag
+    /// from every other node, and from the node the coordinator mark, so a diagram never has
+    /// two integrators, or one node that is both. One undoable edit.
+    pub fn set_integrator(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        if !self.diagram.nodes.iter().any(|node| node.id == id) {
+            return;
+        }
+        self.edit(
+            |diagram| {
+                for node in &mut diagram.nodes {
+                    if node.id == id {
+                        node.integrator = on;
+                        node.coordinator &= !on;
+                    } else if on {
+                        node.integrator = false;
                     }
                 }
             },

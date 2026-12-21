@@ -158,6 +158,8 @@
   "{names}: {text}": "{names}: {text}",
   "Message sent to {count} tasks": "Đã gửi tin cho {count} tác vụ",
   "Not sent to: {names}": "Không gửi được cho: {names}",
+  "Integrator": "Tổng hợp",
+  "Runs last, after every other node, and gathers what they left": "Chạy cuối cùng, sau mọi node khác, và gom lại những gì chúng để lại",
   "Open terminal": "Mở terminal",
   "{amount} tokens": "{amount} token",
   "{files} also changed by {task}": "{files} cũng bị {task} sửa",

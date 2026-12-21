@@ -52,6 +52,7 @@ fn run(arguments: Vec<String>) -> Result<()> {
                     .unwrap_or(0),
                 after: Vec::new(),
                 coordinator: false,
+                integrator: false,
                 settings: Default::default(),
             };
             let title = options.get("title");

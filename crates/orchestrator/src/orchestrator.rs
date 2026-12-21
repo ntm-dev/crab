@@ -67,6 +67,12 @@ pub struct TaskSpec {
     /// A coordinator is told how to add tasks and message other tasks while the workflow runs.
     #[serde(default)]
     pub coordinator: bool,
+    /// An integrator runs last, when every other task has ended, and gathers what they left:
+    /// it is told every result and failure, and its working directory holds the code they
+    /// left merged, conflicts to resolve included. A diagram makes it wait for all other tasks;
+    /// in a workflow file, list what it waits for. At most one, and no task waits for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub integrator: bool,
     /// How the task's chat runs.
     #[serde(default, skip_serializing_if = "TaskSettings::is_empty")]
     pub settings: TaskSettings,
@@ -252,6 +258,21 @@ impl Workflow {
                 );
             }
         }
+        if let Some(integrator) = self.tasks.iter().find(|task| task.integrator) {
+            ensure!(
+                self.tasks.iter().filter(|task| task.integrator).count() == 1,
+                "only one task can integrate"
+            );
+            ensure!(!integrator.coordinator, "the coordinator cannot be the integrator");
+            ensure!(
+                self.tasks
+                    .iter()
+                    .all(|task| task.id == integrator.id
+                        || task.waits_for().all(|waited| *waited != integrator.id)),
+                "the integrator runs last: no task can wait for `{}`",
+                integrator.id
+            );
+        }
         if let Some(cycle) = self.find_cycle() {
             bail!("tasks wait for each other in a loop: {}", cycle.join(" → "));
         }
@@ -293,6 +314,15 @@ impl Workflow {
                         .is_none_or(|task| !task.coordinator)
                 }),
                 "the coordinator cannot be inside a loop"
+            );
+            ensure!(
+                self.loop_body(repeat).into_iter().all(|id| {
+                    self.tasks
+                        .iter()
+                        .find(|task| task.id == id)
+                        .is_none_or(|task| !task.integrator)
+                }),
+                "the integrator cannot be inside a loop"
             );
         }
         Ok(())
@@ -1440,6 +1470,7 @@ depends_on = ["api", "ui"]
             after: Vec::new(),
             retries: 0,
             coordinator: false,
+            integrator: false,
             settings: TaskSettings::default(),
         }
     }

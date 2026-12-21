@@ -854,6 +854,7 @@ mod tests {
             height: None,
             settings: Default::default(),
             coordinator: false,
+            integrator: false,
         };
         let mut settings = DiagramSettings::default();
         assert_eq!(node_color(&node, &settings), None);
@@ -880,6 +881,7 @@ mod tests {
             height: None,
             settings: Default::default(),
             coordinator: false,
+            integrator: false,
         }
     }
 
@@ -937,6 +939,7 @@ mod tests {
             color,
             background,
             coordinator: false,
+            integrator: false,
             added: false,
             bounds: crate::geometry::Rect::default(),
         }

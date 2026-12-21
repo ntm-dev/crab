@@ -428,6 +428,24 @@ impl DiagramView {
                 .ok();
         });
 
+        let this = cx.entity().downgrade();
+        let switch_id = id.clone();
+        let integrator = Switch::new(
+            "diagram-inspector-integrator-switch",
+            if node.integrator {
+                ToggleState::Selected
+            } else {
+                ToggleState::Unselected
+            },
+        )
+        .label(t!("Integrator"))
+        .label_position(SwitchLabelPosition::End)
+        .on_click(move |state, _, cx| {
+            let on = *state == ToggleState::Selected;
+            this.update(cx, |view, cx| view.set_integrator(&switch_id, on, cx))
+                .ok();
+        });
+
         let chat_buttons = self.render_node_chat_buttons(&id, cx);
         let result = self.render_node_result(&id, palette, window, cx);
         let delete =Button::new("diagram-inspector-delete", t!("Delete node"))
@@ -502,6 +520,15 @@ impl DiagramView {
                     div()
                         .debug_selector(|| "diagram-inspector-coordinator".into())
                         .child(coordinator),
+                )
+                .child(
+                    div()
+                        .id("diagram-inspector-integrator")
+                        .debug_selector(|| "diagram-inspector-integrator".into())
+                        .tooltip(ui::Tooltip::text(t!(
+                            "Runs last, after every other node, and gathers what they left"
+                        )))
+                        .child(integrator),
                 )
                 .children(result)
                 .child(
@@ -724,6 +751,50 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("color-picker").is_none());
         assert!(cx.debug_bounds("diagram-inspector").is_some());
+    }
+
+    #[gpui::test]
+    async fn an_integrator_is_one_node_that_is_not_also_the_coordinator(cx: &mut TestAppContext) {
+        let diagram = two_nodes();
+        let (_directory, store) = saved(&diagram);
+        init(cx);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
+        cx.run_until_parked();
+        let flags = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.diagram
+                    .nodes
+                    .iter()
+                    .map(|node| (node.id.clone(), node.coordinator, node.integrator))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(cx.debug_bounds("diagram-integrator-badge-plan").is_none());
+
+        view.update(cx, |view, cx| view.set_integrator("plan", true, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-integrator-badge-plan").is_some());
+
+        view.update(cx, |view, cx| view.set_integrator("build", true, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            flags(cx),
+            [("plan".into(), false, false), ("build".into(), false, true)]
+        );
+
+        view.update(cx, |view, cx| view.set_coordinator("build", true, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            flags(cx),
+            [("plan".into(), false, false), ("build".into(), true, false)],
+            "the coordinator mark takes the integrator mark from the same node"
+        );
+        view.update(cx, |view, cx| view.set_integrator("build", true, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            flags(cx),
+            [("plan".into(), false, false), ("build".into(), false, true)]
+        );
     }
 
     #[gpui::test]

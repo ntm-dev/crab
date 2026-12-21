@@ -155,6 +155,7 @@ fn keep_into(
         diagram.nodes.push(Node {
             id: id.clone(),
             coordinator: false,
+            integrator: false,
             ..node.clone()
         });
         given.push((node.id.clone(), id));
@@ -311,6 +312,7 @@ mod tests {
             after: Vec::new(),
             retries: 0,
             coordinator: false,
+            integrator: false,
             settings: Default::default(),
         }
     }

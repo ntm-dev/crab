@@ -319,6 +319,7 @@ mod tests {
             height: None,
             settings: Default::default(),
             coordinator: false,
+            integrator: false,
         }
     }
 

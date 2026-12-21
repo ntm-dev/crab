@@ -129,6 +129,10 @@ pub struct Node {
     /// The task is the run's coordinator (see [`TaskSpec::coordinator`]). At most one per diagram.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coordinator: bool,
+    /// The task is the run's integrator (see [`TaskSpec::integrator`]): it waits for every other
+    /// node. At most one per diagram.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub integrator: bool,
 }
 
 impl Node {
@@ -385,6 +389,7 @@ impl Diagram {
             height: None,
             settings: TaskSettings::default(),
             coordinator: false,
+            integrator: false,
         });
         id
     }
@@ -557,22 +562,33 @@ impl Diagram {
 
     /// The workflow without checking it, which is enough to find the layers.
     fn unchecked_workflow(&self) -> Workflow {
+        let mut tasks: Vec<TaskSpec> = self
+            .nodes
+            .iter()
+            .map(|node| TaskSpec {
+                id: node.id.clone(),
+                agent: node.agent.clone(),
+                prompt: node.prompt.clone(),
+                depends_on: self.sources_of(&node.id, EdgeKind::AfterSuccess),
+                after: self.sources_of(&node.id, EdgeKind::AfterFinish),
+                retries: 0,
+                coordinator: node.coordinator,
+                integrator: node.integrator,
+                settings: node.settings.clone(),
+            })
+            .collect();
+        let ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
+        for task in tasks.iter_mut().filter(|task| task.integrator) {
+            let waited: Vec<String> = ids
+                .iter()
+                .filter(|id| **id != task.id && !task.waits_for().any(|waited| waited == *id))
+                .cloned()
+                .collect();
+            task.after.extend(waited);
+        }
         Workflow {
             name: self.title.clone(),
-            tasks: self
-                .nodes
-                .iter()
-                .map(|node| TaskSpec {
-                    id: node.id.clone(),
-                    agent: node.agent.clone(),
-                    prompt: node.prompt.clone(),
-                    depends_on: self.sources_of(&node.id, EdgeKind::AfterSuccess),
-                    after: self.sources_of(&node.id, EdgeKind::AfterFinish),
-                    retries: 0,
-                    coordinator: node.coordinator,
-                    settings: node.settings.clone(),
-                })
-                .collect(),
+            tasks,
             loops: self
                 .edges
                 .iter()
@@ -668,6 +684,7 @@ impl Diagram {
                 height: None,
                 settings: task.settings.clone(),
                 coordinator: task.coordinator,
+                integrator: task.integrator,
             });
         }
         let arrow = |diagram: &mut Diagram, from: &String, to: &str, kind: EdgeKind| {
@@ -754,6 +771,7 @@ impl Diagram {
             height: None,
             settings: task.settings.clone(),
             coordinator: false,
+            integrator: false,
         });
         let edge = |from: &str, kind: EdgeKind| Edge {
             from: from.to_string(),
@@ -841,6 +859,47 @@ mod tests {
     }
 
     #[test]
+    fn an_integrator_node_waits_for_every_other_node() {
+        let (mut diagram, ids) = diagram_with(&["one", "two", "gather"]);
+        for node in &mut diagram.nodes {
+            node.prompt = "p".into();
+        }
+        diagram.nodes[2].integrator = true;
+        diagram.connect(&ids[0], &ids[2]).unwrap();
+        let workflow = diagram.to_workflow().unwrap();
+        let gather = &workflow.tasks[2];
+        assert!(gather.integrator);
+        assert_eq!(gather.depends_on, [ids[0].clone()], "its own arrow stays as it is");
+        assert_eq!(gather.after, [ids[1].clone()], "and it waits for the rest too");
+        assert!(workflow.tasks[0].after.is_empty() && workflow.tasks[1].after.is_empty());
+        assert!(
+            !serde_json::to_string(&diagram.nodes[0]).unwrap().contains("integrator"),
+            "only an integrator is saved, so old files stay as they were"
+        );
+    }
+
+    #[test]
+    fn an_integrator_that_cannot_run_last_is_refused() {
+        let (mut diagram, ids) = diagram_with(&["a", "b"]);
+        for node in &mut diagram.nodes {
+            node.prompt = "p".into();
+            node.integrator = true;
+        }
+        let error = diagram.to_workflow().unwrap_err().to_string();
+        assert!(error.contains("only one task can integrate"), "{error}");
+
+        diagram.nodes[1].integrator = false;
+        diagram.nodes[0].coordinator = true;
+        let error = diagram.to_workflow().unwrap_err().to_string();
+        assert!(error.contains("the coordinator cannot be the integrator"), "{error}");
+
+        diagram.nodes[0].coordinator = false;
+        diagram.connect(&ids[0], &ids[1]).unwrap();
+        let error = diagram.to_workflow().unwrap_err().to_string();
+        assert!(error.contains("no task can wait for"), "{error}");
+    }
+
+    #[test]
     fn a_diagram_with_two_coordinators_is_refused() {
         let (mut diagram, _) = diagram_with(&["a", "b"]);
         for node in &mut diagram.nodes {
@@ -879,6 +938,7 @@ mod tests {
             after: Vec::new(),
             retries: 0,
             coordinator: false,
+            integrator: false,
             settings: Default::default(),
         };
 
@@ -1272,6 +1332,7 @@ stop_when = "LGTM"
                 height: None,
                 settings: TaskSettings::default(),
                 coordinator: false,
+                integrator: false,
             })
             .collect();
         diagram.edges = edges

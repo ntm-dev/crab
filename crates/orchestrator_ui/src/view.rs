@@ -98,6 +98,8 @@ pub(crate) struct NodeCard {
     pub background: Option<Hsla>,
     /// The node coordinates a run: its card carries a badge.
     pub coordinator: bool,
+    /// The node integrates a run, running last: its card carries a badge.
+    pub integrator: bool,
     /// The run's coordinator added the node: its card carries a badge and a muted background.
     /// Set where the cards are drawn, which can read the run (see [`DiagramView::is_added`]).
     pub added: bool,
@@ -137,6 +139,7 @@ pub(crate) fn node_cards(diagram: &Diagram, view: &Viewport) -> Vec<NodeCard> {
                 color: node_color(node, &diagram.settings),
                 background: node_background(node, &diagram.settings),
                 coordinator: node.coordinator,
+                integrator: node.integrator,
                 added: false,
                 bounds: Rect {
                     origin: to_screen(view, world.origin),
@@ -1393,6 +1396,29 @@ pub(crate) fn render_card(
                     .color(Color::Accent),
             )
     });
+    // An integrator's badge takes the same place: a node is never both.
+    let integrator_badge = card.integrator.then(|| {
+        let id = card.id.clone();
+        let size = NODE_MARK_SIZE * zoom;
+        div()
+            .debug_selector(move || format!("diagram-integrator-badge-{id}"))
+            .absolute()
+            .top(px(-size / 2.))
+            .left(px(NODE_MARK_INSET * zoom))
+            .size(px(size))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(palette.controls_background)
+            .border(px(CONTROL_SEPARATOR_WIDTH))
+            .border_color(palette.controls_separator)
+            .child(
+                Icon::new(IconName::GitBranch)
+                    .size(IconSize::Custom(rems_from_px(size * 0.7)))
+                    .color(Color::Accent),
+            )
+    });
     // A node the run's coordinator added says so in the same place: it is never a coordinator.
     let added_badge = card.added.then(|| {
         let id = card.id.clone();
@@ -1417,6 +1443,7 @@ pub(crate) fn render_card(
     });
     card_div
         .children(coordinator_badge)
+        .children(integrator_badge)
         .children(added_badge)
         .children(run.and_then(|run| render_corner_mark(&card.id, run, zoom, cx)))
         .children(run.map(|run| render_run_badges(&card.id, run, zoom, cx)))
