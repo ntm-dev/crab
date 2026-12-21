@@ -149,6 +149,8 @@
   "{count} day": "{count} ngày",
   "{count} days": "{count} ngày",
   "{amount} tokens": "{amount} token",
+  "{files} also changed by {task}": "{files} cũng bị {task} sửa",
+  "{files} and {count} more also changed by {task}": "{files} và {count} file khác cũng bị {task} sửa",
   "{count} failed": "{count} thất bại",
   "{count} hour": "{count} giờ",
   "{count} hours": "{count} giờ",

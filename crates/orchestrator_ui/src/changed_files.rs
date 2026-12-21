@@ -23,29 +23,67 @@ impl DiagramView {
             .clone()
     }
 
-    /// Starts reading the files the selected task changed, once per result.
+    /// Starts reading the files each finished task changed, once per result.
     pub(crate) fn sync_changed_files(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected().map(str::to_string) else {
+        let Some(handle) = self.run_handle() else {
             return;
         };
-        let Some(result) = self.finished_result(&id, cx) else {
-            return;
-        };
-        if result.base.is_none() || self.running.changed_files.contains_key(&result.commit) {
-            return;
-        }
-        let commit = result.commit.clone();
-        self.running.changed_files.insert(commit.clone(), None);
-        let reading = agent_chat::task_changed_files(&result, cx);
-        cx.spawn(async move |this, cx| {
-            let files = reading.await.log_err().unwrap_or_default();
-            this.update(cx, |this, cx| {
-                this.running.changed_files.insert(commit, Some(files));
-                cx.notify();
+        let results: Vec<TaskResult> = handle
+            .run(cx)
+            .states
+            .values()
+            .filter_map(|state| state.result.clone())
+            .filter(|result| {
+                result.base.is_some() && !self.running.changed_files.contains_key(&result.commit)
             })
-            .ok();
-        })
-        .detach();
+            .collect();
+        for result in results {
+            let commit = result.commit.clone();
+            self.running.changed_files.insert(commit.clone(), None);
+            let reading = agent_chat::task_changed_files(&result, cx);
+            cx.spawn(async move |this, cx| {
+                let files = reading.await.log_err().unwrap_or_default();
+                this.update(cx, |this, cx| {
+                    this.running.changed_files.insert(commit, Some(files));
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// The warnings task `id` gets for a file another task changed too, one per such task.
+    pub(crate) fn file_clash_warnings(&self, id: &str, cx: &App) -> Vec<SharedString> {
+        let Some(handle) = self.run_handle() else {
+            return Vec::new();
+        };
+        let run = handle.run(cx);
+        let changed = |task: &str| -> Option<Vec<&str>> {
+            let result = run.states.get(task)?.result.as_ref()?;
+            let files = self.running.changed_files.get(&result.commit)?.as_ref()?;
+            Some(files.iter().map(|file| file.path.as_str()).collect())
+        };
+        run.file_clashes(id, changed)
+            .into_iter()
+            .map(|(other, files)| {
+                let title = self
+                    .canvas_nodes()
+                    .find(|node| node.id == other)
+                    .map(|node| crate::view::display_title(&node.title))
+                    .unwrap_or_else(|| other.clone().into());
+                let shown = files.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+                match files.len() {
+                    0..=2 => t!("{files} also changed by {task}", files = shown, task = title),
+                    more => t!(
+                        "{files} and {count} more also changed by {task}",
+                        files = shown,
+                        count = more - 2,
+                        task = title
+                    ),
+                }
+            })
+            .collect()
     }
 
     fn open_changed_file(&mut self, result: TaskResult, path: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -183,6 +221,74 @@ mod tests {
     };
     use gpui::TestAppContext;
     use orchestrator::Run;
+
+    #[gpui::test]
+    async fn tasks_side_by_side_that_changed_one_file_warn_each_other(cx: &mut TestAppContext) {
+        let mut diagram = orchestrator::Diagram::new("Clash");
+        let left = diagram.add_node("Left", 0., 0.);
+        let right = diagram.add_node("Right", 400., 0.);
+        let after = diagram.add_node("After", 800., 0.);
+        diagram.connect(&left, &after).unwrap();
+        for node in &mut diagram.nodes {
+            node.prompt = format!("do {}", node.id);
+        }
+        init(cx);
+        let (_directory, store) = saved(&diagram);
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram.clone(), store, cx));
+        let mut run = Run::new(diagram.to_workflow().unwrap()).unwrap();
+        for id in [&left, &right, &after] {
+            run.start(id).unwrap();
+            run.set_result(
+                id,
+                TaskResult {
+                    commit: format!("commit-{id}"),
+                    base: Some("before".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            run.finish(id).unwrap();
+        }
+        view.update(cx, |view, cx| {
+            view.show_run(agent_chat::RunHandle::from_saved(run), cx);
+            let file = |path: &str| ChangedFile {
+                path: path.into(),
+                added: None,
+                removed: None,
+            };
+            for (id, paths) in [
+                (&left, vec!["shared.rs", "left.rs"]),
+                (&right, vec!["shared.rs"]),
+                (&after, vec!["shared.rs"]),
+            ] {
+                view.running.changed_files.insert(
+                    format!("commit-{id}"),
+                    Some(paths.into_iter().map(file).collect()),
+                );
+            }
+        });
+        let warnings = |cx: &mut gpui::VisualTestContext, id: &str| {
+            view.read_with(cx, |view, cx| view.file_clash_warnings(id, cx))
+        };
+        assert_eq!(
+            warnings(cx, &left),
+            vec![SharedString::from("shared.rs also changed by Right")]
+        );
+        let mut beside_right = warnings(cx, &right);
+        beside_right.sort();
+        assert_eq!(
+            beside_right,
+            vec![
+                SharedString::from("shared.rs also changed by After"),
+                SharedString::from("shared.rs also changed by Left"),
+            ],
+            "Right runs beside both: After only waits for Left"
+        );
+        assert_eq!(
+            warnings(cx, &after),
+            vec![SharedString::from("shared.rs also changed by Right")]
+        );
+    }
 
     #[gpui::test]
     async fn a_finished_task_lists_the_files_it_changed(cx: &mut TestAppContext) {

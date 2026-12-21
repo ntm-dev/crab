@@ -417,6 +417,12 @@ impl DiagramView {
                 color: Color::Error,
             });
         }
+        for warning in self.file_clash_warnings(id, cx) {
+            run.badges.push(NodeBadge {
+                label: warning,
+                color: Color::Warning,
+            });
+        }
         // A running card glows and its border moves: "Running" is written only when it can't.
         if run.status == NodeStatus::Running
             && self.drawn().settings.animation

@@ -982,6 +982,61 @@ impl Run {
         total
     }
 
+    /// Whether `later` waits for `earlier`, directly or through other tasks.
+    fn waits_through(&self, later: &str, earlier: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![later];
+        while let Some(id) = pending.pop() {
+            let Ok(spec) = self.spec(id) else {
+                continue;
+            };
+            for dependency in spec.waits_for() {
+                if dependency == earlier {
+                    return true;
+                }
+                if seen.insert(dependency.as_str()) {
+                    pending.push(dependency);
+                }
+            }
+        }
+        false
+    }
+
+    /// The other tasks that changed a file task `id` changed too, with those files, sorted. Only
+    /// tasks that could run side by side count: one that waits for the other, even through
+    /// others, started from what the other left. `changed` gives the files a task changed, or
+    /// `None` while they are not known.
+    pub fn file_clashes<'a>(
+        &self,
+        id: &str,
+        changed: impl Fn(&str) -> Option<Vec<&'a str>>,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut clashes = BTreeMap::new();
+        let Some(mine) = changed(id) else {
+            return clashes;
+        };
+        for other in self.workflow.tasks.iter().map(|task| task.id.as_str()) {
+            if other == id || self.waits_through(id, other) || self.waits_through(other, id) {
+                continue;
+            }
+            let Some(theirs) = changed(other) else {
+                continue;
+            };
+            let shared: BTreeSet<&str> = mine
+                .iter()
+                .copied()
+                .filter(|path| theirs.contains(path))
+                .collect();
+            if !shared.is_empty() {
+                clashes.insert(
+                    other.to_string(),
+                    shared.into_iter().map(str::to_string).collect(),
+                );
+            }
+        }
+        clashes
+    }
+
     /// Stores what a running task left behind; call before `finish`.
     pub fn set_result(&mut self, id: &str, result: TaskResult) -> Result<()> {
         self.expect_running(id)?;
@@ -1271,6 +1326,35 @@ depends_on = ["api", "ui"]
         assert_eq!(run.spent_by("docs"), Spent::default());
         assert_eq!(run.total_spent().input_tokens, 35);
         assert_eq!(run.total_spent().micro_usd, 1200);
+    }
+
+    #[test]
+    fn tasks_that_could_run_side_by_side_clash_on_a_shared_file() {
+        let mut workflow = Workflow::parse(SOURCE).unwrap();
+        let mut side = workflow.tasks[0].clone();
+        side.id = "side".into();
+        side.depends_on.clear();
+        workflow.tasks.push(side);
+        let run = Run::new(workflow).unwrap();
+        let files = |id: &str| -> Option<Vec<&'static str>> {
+            match id {
+                "api" | "ui" | "docs" => Some(vec!["a.rs", "shared.rs"]),
+                "side" => Some(vec!["shared.rs", "z.rs"]),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            run.file_clashes("api", files),
+            BTreeMap::from([("side".to_string(), vec!["shared.rs".to_string()])]),
+            "api, ui and docs wait for each other, so only side runs beside api"
+        );
+        assert_eq!(run.file_clashes("side", files).len(), 3);
+        assert!(run.file_clashes("api", |_| None).is_empty());
+        assert!(
+            run.file_clashes("api", |id| (id == "api").then(|| vec!["a.rs"]))
+                .is_empty(),
+            "a task whose files are not known clashes with nothing"
+        );
     }
 
     #[test]
