@@ -11,6 +11,7 @@ use std::{
 
 pub mod diagram;
 pub mod diagram_store;
+mod mcp;
 mod node_task;
 
 pub use diagram::{
@@ -20,6 +21,7 @@ pub use diagram::{
 pub use diagram_store::{
     DiagramStore, DiagramSummary, LoadError, diagrams_directory, scratch_key, scratch_root,
 };
+pub use mcp::serve_mcp;
 pub use node_task::{NodeBrief, brief_for_node, explain_prompt, render_task};
 
 /// How a task's chat runs: its model, effort, permission and the agent's own options, each
@@ -143,6 +145,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// Starts a failed task over (see [`Run::retry`]).
+    Rerun { task: String },
 }
 
 /// Where the requests for the run saved at `run_path` are left for the app to pick up.
@@ -169,6 +173,33 @@ pub fn write_request(directory: &Path, request: &Request) -> Result<std::path::P
     let path = directory.join(format!("{name}.json"));
     std::fs::rename(&temporary, &path)?;
     Ok(path)
+}
+
+/// How long [`send_request`] waits for the app to answer.
+pub const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Leaves `request` for the app that carries out the run saved at `run_file`, and waits for its
+/// answer: `Ok` when it was done, or the reason it was refused. Fails too when the app does not
+/// answer in time, such as when the run is not going on.
+pub fn send_request(run_file: &Path, request: &Request) -> Result<()> {
+    let request_file = write_request(&requests_directory(run_file), request)?;
+    let answer_file = request_file.with_extension("result");
+    let started = std::time::Instant::now();
+    while started.elapsed() < ANSWER_WITHIN {
+        if let Ok(answer) = std::fs::read_to_string(&answer_file) {
+            std::fs::remove_file(&answer_file).ok();
+            return match answer.strip_prefix("error: ") {
+                Some(reason) => bail!("{reason}"),
+                None => Ok(()),
+            };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    std::fs::remove_file(&request_file).ok();
+    bail!(
+        "Crab did not answer within {} seconds; is the workflow still running?",
+        ANSWER_WITHIN.as_secs()
+    )
 }
 
 /// Takes the pending requests, oldest first, removing their files. A file that cannot be read
@@ -1067,6 +1098,23 @@ impl Run {
         clashes
     }
 
+    /// Starts failed task `id` over: it is ready again, and what waited for it may start once it
+    /// is done. Refused for a run the user stopped, and for a task that did not fail.
+    pub fn retry(&mut self, id: &str) -> Result<()> {
+        ensure!(!self.stopped, "the run was stopped");
+        self.spec(id)?;
+        let state = self.states.get_mut(id).context("unknown task")?;
+        ensure!(
+            state.status == Status::Failed,
+            "task `{id}` is {:?}, not failed",
+            state.status
+        );
+        state.status = Status::Ready;
+        state.error = None;
+        self.ended_at = None;
+        Ok(())
+    }
+
     /// Stores what a running task left behind; call before `finish`.
     pub fn set_result(&mut self, id: &str, result: TaskResult) -> Result<()> {
         self.expect_running(id)?;
@@ -1385,6 +1433,30 @@ depends_on = ["api", "ui"]
                 .is_empty(),
             "a task whose files are not known clashes with nothing"
         );
+    }
+
+    #[test]
+    fn a_failed_task_can_be_started_over_and_frees_what_waited_for_it() {
+        let mut run = run();
+        run.start("api").unwrap();
+        run.fail("api", "no").unwrap();
+        run.start("api").unwrap();
+        run.fail("api", "no again").unwrap();
+        assert_eq!(run.status("api"), Some(Status::Failed));
+        assert!(run.retry("ui").unwrap_err().to_string().contains("not failed"));
+        assert!(run.retry("ghost").is_err());
+
+        run.retry("api").unwrap();
+        assert_eq!(run.status("api"), Some(Status::Ready));
+        assert_eq!(run.states["api"].error, None);
+        run.start("api").unwrap();
+        run.finish("api").unwrap();
+        assert_eq!(run.status("ui"), Some(Status::Ready), "it was waiting for api");
+
+        let mut stopped = Run::new(Workflow::parse(SOURCE).unwrap()).unwrap();
+        stopped.start("api").unwrap();
+        stopped.stop();
+        assert!(stopped.retry("api").unwrap_err().to_string().contains("stopped"));
     }
 
     #[test]

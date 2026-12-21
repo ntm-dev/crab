@@ -937,24 +937,17 @@ fn start_driver(
     cx.global_mut::<Drivers>().0.push(driver.clone());
     driver.update(cx, |driver, cx| {
         driver.advance(cx);
-        // Only a workflow with a coordinator, or with tasks that run side by side and may
-        // message each other, is asked for things while it runs.
-        let workflow = &driver.run.workflow;
-        if workflow
-            .tasks
-            .iter()
-            .any(|task| task.coordinator || !workflow.siblings(&task.id).is_empty())
-        {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(REQUEST_INTERVAL).await;
-                    if this.update(cx, |this, cx| this.answer_requests(cx)).is_err() {
-                        break;
-                    }
+        // Any run may be asked for things while it goes on: by a coordinator, by tasks that run
+        // side by side, or by an agent outside the run through `crab-workflow mcp`.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REQUEST_INTERVAL).await;
+                if this.update(cx, |this, cx| this.answer_requests(cx)).is_err() {
+                    break;
                 }
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
     });
     driver
 }
@@ -1053,6 +1046,11 @@ impl Driver {
                         added |= outcome.is_ok();
                         outcome
                     }
+                }
+                Ok(Request::Rerun { task }) => {
+                    let outcome = self.run.retry(&task).map_err(|error| format!("{error:#}"));
+                    added |= outcome.is_ok();
+                    outcome
                 }
                 Ok(Request::Message { to, text, from }) => {
                     let text = match from {

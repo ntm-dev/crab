@@ -3,8 +3,9 @@
 
 use orchestrator::{Request, Run, Workflow, requests_directory, take_requests, write_result};
 use std::{
+    io::{BufRead as _, BufReader, Write as _},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -38,6 +39,9 @@ fn pretend_to_be_the_app(run_file: &Path, run: Run, stop: Arc<AtomicBool>) -> th
                         run.add_task(task).map_err(|error| format!("{error:#}"))
                     }
                     Ok(Request::Message { to, .. }) => Err(format!("task `{to}` is not running")),
+                    Ok(Request::Rerun { task }) => {
+                        run.retry(&task).map_err(|error| format!("{error:#}"))
+                    }
                     Err(error) => Err(format!("{error:#}")),
                 };
                 write_result(&path, &outcome);
@@ -134,4 +138,76 @@ fn mistakes_in_the_command_line_are_explained() {
 
     let usage = command(&[]);
     assert!(text(&usage.stderr).contains("usage:"));
+}
+
+/// An agent outside the run reads its state and adds a task through `crab-workflow mcp`, and the
+/// run the app keeps has the task afterwards.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn an_outside_agent_reads_the_run_and_adds_a_task_over_mcp() {
+    let directory = tempfile::tempdir().unwrap();
+    let run_file = directory.path().join("run.json");
+    let run = Run::new(
+        Workflow::parse("name = \"w\"\n[[task]]\nid = \"api\"\nprompt = \"p\"\n").unwrap(),
+    )
+    .unwrap();
+    run.save(&run_file).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let app = pretend_to_be_the_app(&run_file, run, stop.clone());
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_crab-workflow"))
+        .args(["mcp", &run_file.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut input = server.stdin.take().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    let mut ask = |message: serde_json::Value| -> serde_json::Value {
+        writeln!(input, "{message}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let call = |id: u32, name: &str, arguments: serde_json::Value| {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                            "params": { "name": name, "arguments": arguments } })
+    };
+
+    let hello = ask(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+    assert_eq!(hello["result"]["serverInfo"]["name"], "crab-workflow");
+
+    let status = ask(call(2, "workflow_status", serde_json::json!({})));
+    let status = status["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(status.contains("\"total\": 1"), "{status}");
+    assert!(status.contains("\"id\": \"api\""), "{status}");
+
+    let added = ask(call(
+        3,
+        "add_task",
+        serde_json::json!({ "id": "review", "prompt": "review it", "depends_on": ["api"] }),
+    ));
+    assert_eq!(added["result"]["isError"], false, "{added}");
+
+    let refused = ask(call(
+        4,
+        "add_task",
+        serde_json::json!({ "id": "x", "prompt": "p", "depends_on": ["ghost"] }),
+    ));
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(
+        refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("`ghost`, which does not exist")
+    );
+
+    drop(input);
+    assert!(server.wait().unwrap().success(), "it ends when its input does");
+    stop.store(true, Ordering::Relaxed);
+    let run = app.join().unwrap();
+    assert_eq!(run.workflow.tasks.len(), 2);
+    assert_eq!(run.workflow.tasks[1].id, "review");
+    assert_eq!(run.workflow.tasks[1].depends_on, ["api"]);
 }

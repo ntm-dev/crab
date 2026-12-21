@@ -3,18 +3,18 @@
 //!     crab-workflow status  <run.json>
 //!     crab-workflow add-task <run.json> --id ID --prompt TEXT [--depends-on a,b] [--agent claude] [--title TEXT]
 //!     crab-workflow message <run.json> --to TASK --text TEXT
+//!     crab-workflow rerun <run.json> --task TASK
+//!     crab-workflow mcp <run.json>
 //!
-//! `status` reads the saved run. The other two leave a request for Crab, which answers within a
+//! `mcp` serves the same over the Model Context Protocol on standard input and output, for an
+//! agent that is not one of the run's own to read the run and add tasks to it.
+//!
+//! `status` reads the saved run. The others leave a request for Crab, which answers within a
 //! few seconds; the command prints the answer and fails if the request was refused.
 
 use anyhow::{Context as _, Result, bail};
-use orchestrator::{Request, Run, TaskSpec, requests_directory, write_request};
-use std::{
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
-
-const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+use orchestrator::{Request, Run, TaskSpec, send_request, serve_mcp};
+use std::path::{Path, PathBuf};
 
 fn main() {
     if let Err(error) = run(std::env::args().skip(1).collect()) {
@@ -25,7 +25,7 @@ fn main() {
 
 fn run(arguments: Vec<String>) -> Result<()> {
     let [command, run_file, rest @ ..] = arguments.as_slice() else {
-        bail!("usage: crab-workflow <status|add-task|message> <run.json> [options]");
+        bail!("usage: crab-workflow <status|add-task|message|rerun|mcp> <run.json> [options]");
     };
     let run_file = PathBuf::from(run_file);
     match command.as_str() {
@@ -69,6 +69,11 @@ fn run(arguments: Vec<String>) -> Result<()> {
                 },
             )
         }
+        "rerun" => {
+            let options = Options::parse(rest)?;
+            send(&run_file, &Request::Rerun { task: options.required("task")? })
+        }
+        "mcp" => serve_mcp(&run_file, std::io::stdin().lock(), std::io::stdout().lock()),
         other => bail!("unknown command `{other}`"),
     }
 }
@@ -100,24 +105,9 @@ fn status(run_file: &Path) -> Result<()> {
 }
 
 fn send(run_file: &Path, request: &Request) -> Result<()> {
-    let request_file = write_request(&requests_directory(run_file), request)?;
-    let answer_file = request_file.with_extension("result");
-    let started = Instant::now();
-    while started.elapsed() < ANSWER_WITHIN {
-        if let Ok(answer) = std::fs::read_to_string(&answer_file) {
-            std::fs::remove_file(&answer_file).ok();
-            return match answer.strip_prefix("error: ") {
-                Some(reason) => bail!("{reason}"),
-                None => {
-                    println!("ok");
-                    Ok(())
-                }
-            };
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    std::fs::remove_file(&request_file).ok();
-    bail!("Crab did not answer within {} seconds; is the workflow still running?", ANSWER_WITHIN.as_secs())
+    send_request(run_file, request)?;
+    println!("ok");
+    Ok(())
 }
 
 struct Options(Vec<(String, String)>);
