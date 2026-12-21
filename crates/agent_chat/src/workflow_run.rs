@@ -1445,6 +1445,10 @@ impl Driver {
             if this.active.get(&id) != Some(&watched.entity_id()) {
                 return;
             }
+            let spent = watched.read(cx).metadata().spent;
+            if this.run.set_spent(&id, spent) {
+                cx.notify();
+            }
             match event {
                 SessionEvent::Finished { errored: true } => {
                     // The chat's own error says why, such as an agent that is not installed.

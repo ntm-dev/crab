@@ -177,6 +177,8 @@ pub(crate) struct ResultFrame {
     #[serde(default)]
     pub usage: UsageBody,
     #[serde(default)]
+    pub total_cost_usd: Option<f64>,
+    #[serde(default)]
     pub session_id: Option<String>,
 }
 

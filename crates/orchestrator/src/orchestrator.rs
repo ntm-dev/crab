@@ -478,6 +478,40 @@ pub struct TaskState {
     pub tries: Vec<Try>,
 }
 
+/// What an agent used: tokens read and written, and what that cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spent {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// In millionths of a US dollar; zero for an agent that doesn't report a cost.
+    #[serde(default)]
+    pub micro_usd: u64,
+}
+
+impl Spent {
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens + self.output_tokens
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn usd(&self) -> f64 {
+        self.micro_usd as f64 / 1_000_000.0
+    }
+}
+
+impl std::ops::AddAssign for Spent {
+    fn add_assign(&mut self, other: Self) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.micro_usd += other.micro_usd;
+    }
+}
+
 /// One start of a task, for showing when and how it ran.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Try {
@@ -497,6 +531,9 @@ pub struct Try {
     /// The whole prompt the agent was sent, with what the caller added to the task's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// What the chat that ran it used, as far as it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent: Option<Spent>,
 }
 
 /// Now, in milliseconds since the Unix epoch.
@@ -805,6 +842,7 @@ impl Run {
             error: None,
             chat: None,
             prompt: None,
+            spent: None,
         });
         Ok(())
     }
@@ -907,6 +945,41 @@ impl Run {
         }
         state.chat = Some(chat);
         Ok(())
+    }
+
+    /// Remembers what the chat of the latest try of `id` has used so far. Returns whether that
+    /// changed anything.
+    pub fn set_spent(&mut self, id: &str, spent: Spent) -> bool {
+        let Some(latest) = self
+            .states
+            .get_mut(id)
+            .and_then(|state| state.tries.last_mut())
+        else {
+            return false;
+        };
+        if latest.spent == Some(spent) {
+            return false;
+        }
+        latest.spent = Some(spent);
+        true
+    }
+
+    /// What every try of task `id` used, retries and loop rounds included.
+    pub fn spent_by(&self, id: &str) -> Spent {
+        let mut total = Spent::default();
+        for attempt in self.states.get(id).into_iter().flat_map(|state| &state.tries) {
+            total += attempt.spent.unwrap_or_default();
+        }
+        total
+    }
+
+    /// What the whole run used.
+    pub fn total_spent(&self) -> Spent {
+        let mut total = Spent::default();
+        for id in self.states.keys() {
+            total += self.spent_by(id);
+        }
+        total
     }
 
     /// Stores what a running task left behind; call before `finish`.
@@ -1167,6 +1240,37 @@ depends_on = ["api", "ui"]
 
     fn ready_ids(run: &Run) -> Vec<&str> {
         run.ready().iter().map(|task| task.id.as_str()).collect()
+    }
+
+    #[test]
+    fn what_each_try_used_adds_up_over_tasks_and_the_run() {
+        let spent = |input_tokens, micro_usd| Spent {
+            input_tokens,
+            output_tokens: 1,
+            micro_usd,
+        };
+        let mut run = run();
+        assert!(!run.set_spent("api", spent(1, 1)), "no try has started");
+        run.start("api").unwrap();
+        assert!(run.set_spent("api", spent(10, 500)));
+        assert!(!run.set_spent("api", spent(10, 500)));
+        run.fail("api", "again").unwrap();
+        run.start("api").unwrap();
+        assert!(run.set_spent("api", spent(20, 700)));
+        run.finish("api").unwrap();
+        run.start("ui").unwrap();
+        assert!(run.set_spent("ui", spent(5, 0)));
+        assert_eq!(
+            run.spent_by("api"),
+            Spent {
+                input_tokens: 30,
+                output_tokens: 2,
+                micro_usd: 1200
+            }
+        );
+        assert_eq!(run.spent_by("docs"), Spent::default());
+        assert_eq!(run.total_spent().input_tokens, 35);
+        assert_eq!(run.total_spent().micro_usd, 1200);
     }
 
     #[test]

@@ -221,6 +221,7 @@ mod tests {
             error: None,
             chat: None,
             prompt: None,
+            spent: None,
         };
         run.states.get_mut("plan").unwrap().tries = vec![attempt(plan, Status::Done)];
         run.states.get_mut("build").unwrap().tries = vec![attempt(build, build_outcome)];

@@ -260,6 +260,7 @@ mod tests {
             error: None,
             chat: None,
             prompt: None,
+            spent: None,
         }
     }
 

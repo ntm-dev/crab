@@ -737,6 +737,7 @@ impl Normalizer {
                 if let Some(id) = &f.session_id {
                     self.session_id = Some(id.clone());
                 }
+                let total_cost_usd = f.total_cost_usd;
                 let usage = AgentEvent::Usage {
                     input_tokens: f.usage.input_tokens,
                     output_tokens: f.usage.output_tokens,
@@ -798,7 +799,13 @@ impl Normalizer {
                         window: Some(window),
                     });
                 }
-                out.extend([usage, done]);
+                out.push(usage);
+                if let Some(cost) = total_cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0) {
+                    out.push(AgentEvent::Cost {
+                        total_micro_usd: (cost * 1_000_000.0).round() as u64,
+                    });
+                }
+                out.push(done);
                 out
             }
 

@@ -11,6 +11,7 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, SharedSt
 use i18n::{n, t};
 use language::LanguageRegistry;
 use markdown::Markdown;
+use orchestrator::Spent;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use std::{
@@ -218,6 +219,8 @@ pub struct SessionMetadata {
     #[serde(default)]
     pub context: Option<ContextSnapshot>,
     #[serde(default)]
+    pub spent: Spent,
+    #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -257,6 +260,7 @@ impl SessionMetadata {
             native_session_id: None,
             settings,
             context: None,
+            spent: Spent::default(),
             pinned: false,
             parent_id: None,
             side_chat: false,
@@ -810,6 +814,8 @@ pub struct AgentSession {
     restart_on_next_send: bool,
     native_fork_prompt: Option<Prompt>,
     native_fork_failed: bool,
+    /// The last running cost the agent reported, to add only what it grew by.
+    last_cost_total: Option<u64>,
     native_fork_errors: Vec<String>,
     metadata: SessionMetadata,
     transcript: Transcript,
@@ -878,6 +884,7 @@ impl AgentSession {
             restart_on_next_send: false,
             native_fork_prompt: None,
             native_fork_failed: false,
+            last_cost_total: None,
             native_fork_errors: Vec::new(),
             metadata,
             transcript,
@@ -1981,6 +1988,7 @@ impl AgentSession {
                 // After /compact the Claude process keeps the old history in memory; a resume loads the new one.
                 if manual && self.metadata.kind == AgentKind::Claude {
                     self.restart_on_next_send = true;
+                    self.last_cost_total = None;
                 }
                 let mut context = self.metadata.context.unwrap_or_default();
                 if context.tokens != tokens {
@@ -2003,8 +2011,26 @@ impl AgentSession {
                     self.save_metadata(cx);
                 }
             }
-            AgentEvent::Usage { .. }
-            | AgentEvent::AvailableCommands { .. }
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                self.metadata.spent.input_tokens += input_tokens;
+                self.metadata.spent.output_tokens += output_tokens;
+                self.save_metadata(cx);
+            }
+            AgentEvent::Cost { total_micro_usd } => {
+                let growth = match self.last_cost_total {
+                    Some(last) if total_micro_usd >= last => total_micro_usd - last,
+                    _ => total_micro_usd,
+                };
+                self.last_cost_total = Some(total_micro_usd);
+                if growth > 0 {
+                    self.metadata.spent.micro_usd += growth;
+                    self.save_metadata(cx);
+                }
+            }
+            AgentEvent::AvailableCommands { .. }
             | AgentEvent::InputRequested { .. }
             | AgentEvent::InputResolved { .. }
             | AgentEvent::UserMessage { .. } => {}
