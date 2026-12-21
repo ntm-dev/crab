@@ -32,7 +32,7 @@ pub use commit_message::{
 pub use workflow_api::{
     ChangedFile, DiagramRuns, PastRun, RunHandle, WorkflowAgent, WorkflowChoice, WorkflowModel,
     WorkflowOption, load_workflow_models, observe_workflow_agents, open_chat_with_prompt,
-    open_task_chat, open_task_file_diff, run_diagram, run_for_diagram, run_loaded_workflow,
+    open_task_chat, open_task_file_diff, open_task_terminal, run_diagram, run_for_diagram, run_loaded_workflow,
     runs_of_diagram, runs_of_diagrams, task_changed_files, workflow_agent_ids, workflow_agents,
 };
 

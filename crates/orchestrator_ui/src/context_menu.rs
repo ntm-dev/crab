@@ -93,6 +93,7 @@ impl DiagramView {
         cx: &mut Context<Self>,
     ) -> Entity<ContextMenu> {
         let chats = self.can_open_node_chats();
+        let started = self.node_has_chat(id, cx);
         let resized = self
             .diagram
             .nodes
@@ -119,6 +120,13 @@ impl DiagramView {
                     .disabled(!chats)
                     .handler(on(|view, id, window, cx| {
                         view.open_chat_about_node(id, NodeChat::Explain, window, cx)
+                    })),
+            )
+            .item(
+                ContextMenuEntry::new(t!("Open terminal"))
+                    .disabled(!started)
+                    .handler(on(|view, id, window, cx| {
+                        view.open_node_terminal(id, window, cx);
                     })),
             )
             .separator()

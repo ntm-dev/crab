@@ -283,6 +283,47 @@ pub fn open_task_chat(
     true
 }
 
+/// Opens a terminal in the folder task `task_id` works in (its worktree), to follow what it does
+/// or step in. Returns whether the task has a chat to take the folder from: it has started at
+/// least once and agent chat is on.
+pub fn open_task_terminal(
+    workspace: &mut Workspace,
+    handle: &RunHandle,
+    task_id: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    if !agent_chat_enabled(cx) {
+        return false;
+    }
+    let Some(chat) = handle
+        .run(cx)
+        .states
+        .get(task_id)
+        .and_then(|state| state.chat.clone())
+    else {
+        return false;
+    };
+    let store = store_for(workspace, cx);
+    let opening = store.update(cx, |store, cx| store.open_session(&chat, cx));
+    cx.spawn_in(window, async move |workspace, cx| {
+        let session = opening.await?;
+        let working_directory = session.read_with(cx, |session, _| session.metadata().cwd.clone());
+        workspace.update_in(cx, |_, window, cx| {
+            window.dispatch_action(
+                gpui::Action::boxed_clone(&workspace::OpenTerminal {
+                    working_directory,
+                    local: false,
+                }),
+                cx,
+            )
+        })?;
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+    true
+}
+
 /// A file a finished task changed, with the lines it added and removed; `None` counts for a
 /// binary file.
 #[derive(Clone, Debug, PartialEq, Eq)]

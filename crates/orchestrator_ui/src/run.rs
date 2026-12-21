@@ -61,6 +61,16 @@ pub trait RunStarter {
         cx: &mut Context<Workspace>,
     ) -> bool;
 
+    /// Opens a terminal in the folder task `task_id` works in; returns whether it has a chat.
+    fn open_task_terminal(
+        &self,
+        workspace: &mut Workspace,
+        run: &RunHandle,
+        task_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> bool;
+
     /// Every run of diagram `diagram_id`, newest first.
     fn history(&self, diagram_id: &str, cx: &App) -> gpui::Task<Vec<PastRun>>;
 }
@@ -89,6 +99,17 @@ impl RunStarter for AgentChatRuns {
         cx: &mut Context<Workspace>,
     ) -> bool {
         agent_chat::open_task_chat(workspace, run, task_id, window, cx)
+    }
+
+    fn open_task_terminal(
+        &self,
+        workspace: &mut Workspace,
+        run: &RunHandle,
+        task_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> bool {
+        agent_chat::open_task_terminal(workspace, run, task_id, window, cx)
     }
 
     fn history(&self, diagram_id: &str, cx: &App) -> gpui::Task<Vec<PastRun>> {
@@ -511,6 +532,45 @@ impl DiagramView {
         });
     }
 
+    /// Whether node `id`'s task has started in the run shown, and so has a chat and a folder.
+    pub(crate) fn node_has_chat(&self, id: &str, cx: &App) -> bool {
+        self.running.handle.as_ref().is_some_and(|handle| {
+            handle
+                .run(cx)
+                .states
+                .get(id)
+                .is_some_and(|state| state.chat.is_some())
+        })
+    }
+
+    /// Opens a terminal in the folder node `id`'s task works in, if it has started. Returns
+    /// whether it has.
+    pub(crate) fn open_node_terminal(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(handle) = self.running.handle.clone() else {
+            return false;
+        };
+        let Some(workspace) = self.workspace.clone().filter(|_| self.node_has_chat(id, cx)) else {
+            return false;
+        };
+        self.editing.gesture = None;
+        let starter = self.running.starter.clone();
+        let id = id.to_string();
+        // Deferred like opening a chat: the terminal takes the focus.
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    starter.open_task_terminal(workspace, &handle, &id, window, cx)
+                })
+                .ok();
+        });
+        true
+    }
+
     /// Opens the chat of node `id`'s task, if it has one. Returns whether it does.
     pub(crate) fn open_node_chat(
         &mut self,
@@ -562,6 +622,7 @@ pub(crate) mod tests {
     pub(crate) struct FakeStarter {
         started: RefCell<Vec<(String, Workflow)>>,
         opened: RefCell<Vec<String>>,
+        terminals: RefCell<Vec<String>>,
         /// What [`RunStarter::history`] answers.
         pub(crate) history: RefCell<Vec<PastRun>>,
     }
@@ -592,6 +653,21 @@ pub(crate) mod tests {
             cx: &mut Context<Workspace>,
         ) -> bool {
             self.opened.borrow_mut().push(task_id.to_string());
+            run.run(cx)
+                .states
+                .get(task_id)
+                .is_some_and(|state| state.chat.is_some())
+        }
+
+        fn open_task_terminal(
+            &self,
+            _: &mut Workspace,
+            run: &RunHandle,
+            task_id: &str,
+            _: &mut Window,
+            cx: &mut Context<Workspace>,
+        ) -> bool {
+            self.terminals.borrow_mut().push(task_id.to_string());
             run.run(cx)
                 .states
                 .get(task_id)
@@ -1191,5 +1267,30 @@ pub(crate) mod tests {
         // "build" has not started, so it has no chat.
         double_click(build, cx);
         assert_eq!(*starter.opened.borrow(), ["plan"]);
+    }
+
+    #[gpui::test]
+    async fn a_node_that_started_can_open_a_terminal_and_one_that_did_not_cannot(
+        cx: &mut TestAppContext,
+    ) {
+        let starter = Rc::new(FakeStarter::default());
+        let (view, _directory, cx) = open_in_workspace(runnable(), starter.clone(), cx).await;
+        let open = |id: &'static str, cx: &mut VisualTestContext| {
+            let opened =
+                view.update_in(cx, |view, window, cx| view.open_node_terminal(id, window, cx));
+            cx.run_until_parked();
+            opened
+        };
+        assert!(!open("plan", cx), "no run yet");
+
+        view.update(cx, |view, cx| {
+            view.show_run(run_with_plan(Status::Running, 1, None), cx)
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, cx| view.node_has_chat("plan", cx)));
+        assert!(!view.read_with(cx, |view, cx| view.node_has_chat("build", cx)));
+        assert!(open("plan", cx));
+        assert!(!open("build", cx), "build has not started");
+        assert_eq!(*starter.terminals.borrow(), ["plan"]);
     }
 }
