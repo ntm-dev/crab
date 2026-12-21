@@ -84,6 +84,8 @@ pub(crate) struct Drawer {
     _loading: Option<Task<()>>,
     /// The field for the note of the run shown.
     pub(crate) note: Option<NoteField>,
+    /// The field for a message to the running tasks (see [`crate::broadcast`]).
+    pub(crate) message: Option<gpui::Entity<editor::Editor>>,
 }
 
 impl Drawer {

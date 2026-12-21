@@ -54,10 +54,11 @@ pub(crate) fn run_start(run: &Run) -> Option<u64> {
 impl DiagramView {
     /// Gives the drawer's note field the note of the run shown, made anew when that run changes.
     pub(crate) fn sync_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let drawer = &self.running.drawer;
-        if !drawer.open {
+        if !self.running.drawer.open {
             return;
         }
+        self.sync_broadcast_field(window, cx);
+        let drawer = &self.running.drawer;
         let Some(handle) = self.run_handle() else {
             self.running.drawer.note = None;
             return;
@@ -182,6 +183,12 @@ impl DiagramView {
             .child(row(t!("Duration"), duration, "diagram-overview-duration"))
             .child(row(t!("Tasks"), tasks, "diagram-overview-tasks"))
             .children(self.render_added_row(cx))
+            .child(
+                div()
+                    .max_w(px(560.))
+                    .pt_1()
+                    .children(self.render_broadcast(palette, cx)),
+            )
             .child(div().max_w(px(560.)).pt_1().children(note))
             .into_any_element()
     }

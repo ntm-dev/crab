@@ -162,6 +162,8 @@ pub(crate) struct Running {
     pub(crate) added: crate::added_nodes::AddedNodes,
     /// The added tasks kept in the diagram, by run (see [`crate::added_nodes::KeptIds`]).
     pub(crate) kept: crate::added_nodes::KeptIds,
+    /// The nodes picked to get a message (see [`crate::broadcast`]).
+    pub(crate) picked: std::collections::BTreeSet<String>,
 }
 
 impl Default for Running {
@@ -189,6 +191,7 @@ impl Default for Running {
             drawer: Default::default(),
             added: Default::default(),
             kept: Default::default(),
+            picked: Default::default(),
         }
     }
 }
@@ -398,6 +401,7 @@ impl DiagramView {
         let live = handle.is_live();
         self.running._observation = Some(handle.observe(cx));
         self.running.handle = Some(handle);
+        self.running.picked.clear();
         self.sync_added_nodes(cx);
         // A run just started belongs at the top of an open history.
         if live && self.running.history.is_some() {
@@ -409,6 +413,7 @@ impl DiagramView {
     /// Shows no run on the nodes.
     pub(crate) fn clear_run(&mut self, cx: &mut Context<Self>) {
         self.running.handle = None;
+        self.running.picked.clear();
         self.running._observation = None;
         self.sync_added_nodes(cx);
         cx.notify();
@@ -436,6 +441,12 @@ impl DiagramView {
             run.badges.push(NodeBadge {
                 label: t!("Interrupted"),
                 color: Color::Error,
+            });
+        }
+        if self.running.picked.contains(id) {
+            run.badges.push(NodeBadge {
+                label: t!("Picked for a message"),
+                color: Color::Info,
             });
         }
         for warning in self.file_clash_warnings(id, cx) {

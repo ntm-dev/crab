@@ -119,6 +119,13 @@ impl DiagramView {
         self.clear_message(cx);
         let position = self.local(event.position);
         self.pan = None;
+        if event.modifiers.shift
+            && let Some(id) = node_at(self.drawn(), &self.diagram.viewport, position)
+            && self.run_handle().is_some_and(|handle| handle.is_live())
+        {
+            self.toggle_picked(&id, cx);
+            return;
+        }
         if !self.press_on_diagram(position, cx) {
             self.pan = Some(Pan::new(position, self.diagram.viewport));
         }

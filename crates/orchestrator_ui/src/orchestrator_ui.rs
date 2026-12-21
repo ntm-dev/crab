@@ -1,5 +1,6 @@
 mod added_nodes;
 mod appearance;
+mod broadcast;
 mod changed_files;
 mod color_picker;
 mod context_menu;

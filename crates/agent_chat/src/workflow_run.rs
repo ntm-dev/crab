@@ -1045,33 +1045,49 @@ impl Driver {
                     }
                 }
                 Ok(Request::Message { to, text, from }) => {
-                    let to_coordinator = self.run.workflow.coordinator() == Some(to.as_str());
-                    if !self.chats.contains_key(&to)
-                        || self.run.status(&to) != Some(Status::Running)
-                    {
-                        Err(format!("task `{to}` is not running"))
-                    } else if to_coordinator && !self.coordinators.takes_turns(&to) {
-                        Err(format!("task `{to}` has had all its turns"))
-                    } else {
-                        let text = match from {
-                            Some(from) => format!(
-                                "Message from task `{from}` of the workflow, which works in \
-                                 parallel with you (no reply needed unless it asks):\n\n{text}"
-                            ),
-                            None => text,
-                        };
-                        self.inbox.entry(to.clone()).or_default().push(text);
-                        if to_coordinator && !woken.contains(&to) {
-                            woken.push(to);
-                        }
-                        Ok(())
-                    }
+                    let text = match from {
+                        Some(from) => format!(
+                            "Message from task `{from}` of the workflow, which works in \
+                             parallel with you (no reply needed unless it asks):\n\n{text}"
+                        ),
+                        None => text,
+                    };
+                    self.leave_message(&to, text, &mut woken)
                 }
             };
             write_result(&path, &outcome);
         }
-        // A coordinator waiting for what it added reads its messages at once, all of this
-        // batch in one turn.
+        self.wake_coordinators(woken, cx);
+        if added {
+            self.advance(cx);
+        }
+    }
+
+    /// Leaves `text` for running task `to`, which reads it in one more turn after the one it is
+    /// in. A coordinator that gets one is added to `woken`.
+    fn leave_message(
+        &mut self,
+        to: &str,
+        text: String,
+        woken: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let to_coordinator = self.run.workflow.coordinator() == Some(to);
+        if !self.chats.contains_key(to) || self.run.status(to) != Some(Status::Running) {
+            return Err(format!("task `{to}` is not running"));
+        }
+        if to_coordinator && !self.coordinators.takes_turns(to) {
+            return Err(format!("task `{to}` has had all its turns"));
+        }
+        self.inbox.entry(to.to_string()).or_default().push(text);
+        if to_coordinator && !woken.iter().any(|woken| woken == to) {
+            woken.push(to.to_string());
+        }
+        Ok(())
+    }
+
+    /// A coordinator waiting for what it added reads its messages at once, all of a batch in
+    /// one turn.
+    fn wake_coordinators(&mut self, woken: Vec<String>, cx: &mut Context<Self>) {
         for coordinator in woken {
             self.note_user_turn(&coordinator, cx);
             let step = self
@@ -1079,9 +1095,26 @@ impl Driver {
                 .message_arrived(&self.run, &coordinator, &mut self.inbox);
             self.take_step(&coordinator, step, cx);
         }
-        if added {
-            self.advance(cx);
-        }
+    }
+
+    /// Leaves `text` for each of the tasks `ids`, as the user's own words. Returns what became
+    /// of each: a task that has ended, or never started, refuses.
+    pub(crate) fn message_tasks(
+        &mut self,
+        ids: &[String],
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, Result<(), String>)> {
+        let mut woken = Vec::new();
+        let outcomes = ids
+            .iter()
+            .map(|id| {
+                let outcome = self.leave_message(id, text.to_string(), &mut woken);
+                (id.clone(), outcome)
+            })
+            .collect();
+        self.wake_coordinators(woken, cx);
+        outcomes
     }
 
     /// Carries out what [`Coordinators`] decided for `coordinator`.

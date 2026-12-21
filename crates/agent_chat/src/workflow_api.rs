@@ -73,6 +73,29 @@ impl RunHandle {
         }
     }
 
+    /// Sends `text` to the chats of the running tasks `ids`, each reading it in one more turn
+    /// after the one it is in. Returns the ids it was not left for, each with why: a task that
+    /// ended or never started refuses, and so does any task of a run that is not being carried
+    /// out.
+    pub fn message_tasks(
+        &self,
+        ids: &[String],
+        text: &str,
+        cx: &mut App,
+    ) -> Vec<(String, String)> {
+        let StatusSource::Live(driver) = &self.0 else {
+            return ids
+                .iter()
+                .map(|id| (id.clone(), "the run is not going on".to_string()))
+                .collect();
+        };
+        driver
+            .update(cx, |driver, cx| driver.message_tasks(ids, text, cx))
+            .into_iter()
+            .filter_map(|(id, outcome)| outcome.err().map(|error| (id, error)))
+            .collect()
+    }
+
     /// Stops a run being carried out (see [`orchestrator::Run::stop`]). A saved run is left as
     /// it is.
     pub fn stop(&self, cx: &mut App) {
