@@ -75,6 +75,12 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// The tab title of one file's changes in a commit, written as VS Code writes a file diff:
+/// the file at the commit's parent, then at the commit.
+fn file_revisions_title(file_name: &str, short_sha: &str) -> String {
+    format!("{file_name} ({short_sha}^) ↔ {file_name} ({short_sha})")
+}
+
 pub struct CommitView {
     commit: CommitDetails,
     editor: Entity<SplittableEditor>,
@@ -1502,6 +1508,13 @@ impl Item for CommitView {
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
         let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
+        if let Some(file_name) = self
+            .file_filter
+            .as_ref()
+            .and_then(|path| path.as_ref().file_name())
+        {
+            return file_revisions_title(file_name, short_sha).into();
+        }
         let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
         format!("{short_sha} — {subject}").into()
     }
@@ -1847,6 +1860,14 @@ fn stash_matches_index(sha: &str, stash_index: usize, repo: &Repository) -> bool
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_file_of_a_commit_is_titled_like_a_file_diff() {
+        assert_eq!(
+            super::file_revisions_title("main.rs", "abc1234"),
+            "main.rs (abc1234^) ↔ main.rs (abc1234)"
+        );
+    }
+
     use super::*;
     use gpui::{EmptyView, TestAppContext};
     use indoc::indoc;
