@@ -6,10 +6,10 @@ use gpui::{
 };
 use i18n::t;
 use settings::{ActivityBarPosition, Settings as _, SettingsStore};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use ui::{
-    ButtonSize, ContextMenu, CountBadge, Icon, IconButton, IconName, IconSize, PopoverMenu,
-    Tooltip, prelude::*, right_click_menu,
+    ButtonSize, ContextMenu, CountBadge, Icon, IconButton, IconName, IconPosition, IconSize,
+    PopoverMenu, Tooltip, prelude::*, right_click_menu,
 };
 use util::ResultExt as _;
 
@@ -60,6 +60,7 @@ const DEFAULT_ORDER: [&str; 6] = [
 ];
 
 const ORDER_KEY: &str = "activity_bar_order";
+const HIDDEN_KEY: &str = "activity_bar_hidden";
 
 /// A vertical bar on the left edge of the window with one button per left or right
 /// dock panel, like the activity bar in VS Code.
@@ -68,7 +69,11 @@ pub struct ActivityBar {
     left_dock: Entity<Dock>,
     right_dock: Entity<Dock>,
     order: Vec<String>,
+    /// The keys of the entries the user turned off. Their panels still work from the keyboard
+    /// and the menus; only the buttons are gone.
+    hidden: BTreeSet<String>,
     _serialization: Task<()>,
+    _hidden_serialization: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -102,6 +107,12 @@ impl ActivityBarEntry {
     pub fn key(&self) -> &'static str {
         match self {
             ActivityBarEntry::Panel { panel, .. } => panel.panel_key(),
+        }
+    }
+
+    fn label(&self) -> SharedString {
+        match self {
+            ActivityBarEntry::Panel { icon_tooltip, .. } => i18n::translate(icon_tooltip),
         }
     }
 
@@ -142,19 +153,30 @@ impl ActivityBar {
         ];
         let kvp = db::kvp::KeyValueStore::global(cx);
         cx.spawn(async move |this, cx| {
-            let stored_order = cx
-                .background_spawn(async move { kvp.read_kvp(ORDER_KEY) })
-                .await
-                .log_err()
-                .flatten()
-                .and_then(|json| serde_json::from_str::<Vec<String>>(&json).log_err());
-            if let Some(order) = stored_order {
-                this.update(cx, |this, cx| {
-                    this.order = order;
-                    cx.notify();
+            let (stored_order, stored_hidden) = cx
+                .background_spawn(async move {
+                    let read = |key: &str| {
+                        kvp.read_kvp(key)
+                            .log_err()
+                            .flatten()
+                            .and_then(|json| serde_json::from_str::<Vec<String>>(&json).log_err())
+                    };
+                    (read(ORDER_KEY), read(HIDDEN_KEY))
                 })
-                .ok();
-            }
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(order) = stored_order {
+                    this.order = order;
+                }
+                // A choice made before the stored one was read stays.
+                if let Some(hidden) = stored_hidden
+                    && this.hidden.is_empty()
+                {
+                    this.hidden = hidden.into_iter().collect();
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
         Self {
@@ -162,7 +184,9 @@ impl ActivityBar {
             left_dock,
             right_dock,
             order: DEFAULT_ORDER.iter().map(|key| key.to_string()).collect(),
+            hidden: BTreeSet::new(),
             _serialization: Task::ready(()),
+            _hidden_serialization: Task::ready(()),
             _subscriptions: subscriptions,
         }
     }
@@ -201,6 +225,38 @@ impl ActivityBar {
             }
         });
         cx.notify();
+    }
+
+    pub fn is_entry_hidden(&self, key: &str) -> bool {
+        self.hidden.contains(key)
+    }
+
+    /// Shows or hides the button of the entry with `key`, and remembers it across restarts.
+    pub fn set_entry_hidden(&mut self, key: &str, hidden: bool, cx: &mut Context<Self>) {
+        let changed = if hidden {
+            self.hidden.insert(key.to_string())
+        } else {
+            self.hidden.remove(key)
+        };
+        if !changed {
+            return;
+        }
+        let json = serde_json::to_string(&self.hidden).log_err();
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        self._hidden_serialization = cx.background_spawn(async move {
+            if let Some(json) = json {
+                kvp.write_kvp(HIDDEN_KEY.to_string(), json).await.log_err();
+            }
+        });
+        cx.notify();
+    }
+
+    /// The entries whose buttons are shown, in order.
+    pub fn visible_entry_keys(&self, window: &Window, cx: &App) -> Vec<&'static str> {
+        self.entry_keys(window, cx)
+            .into_iter()
+            .filter(|key| !self.hidden.contains(*key))
+            .collect()
     }
 
     pub fn entries(&self, window: &Window, cx: &App) -> Vec<ActivityBarEntry> {
@@ -386,8 +442,11 @@ impl Render for ActivityBar {
             .bg(background);
         let mut buttons = Vec::new();
         for entry in self.entries(window, cx) {
-            buttons.push(self.render_entry(entry, window, cx));
+            if !self.hidden.contains(entry.key()) {
+                buttons.push(self.render_entry(entry, window, cx));
+            }
         }
+        let empty_area = self.render_empty_area(cx);
         v_flex()
             .flex_none()
             .h_full()
@@ -400,13 +459,61 @@ impl Render for ActivityBar {
                     .rounded_tl(px(8.))
                     .rounded_bl(px(8.))
                     .children(buttons)
-                    .child(div().flex_1())
+                    .child(empty_area)
                     .child(self.render_settings_menu(window, cx)),
             )
     }
 }
 
 impl ActivityBar {
+    /// The space between the buttons and the settings button. A right click on it opens the list
+    /// of entries, each with a check mark, to turn their buttons on and off. It does not wrap
+    /// the whole bar: a menu on the bar would answer before the menu of a button does.
+    fn render_empty_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let bar = cx.entity().downgrade();
+        let (anchor, attach) = menu_anchors(true, cx);
+        right_click_menu("activity-bar-empty-area")
+            .menu(move |window, cx| {
+                let items: Vec<(&'static str, SharedString, bool)> = bar
+                    .upgrade()
+                    .map(|bar| {
+                        let bar = bar.read(cx);
+                        bar.entries(window, cx)
+                            .iter()
+                            .map(|entry| {
+                                (entry.key(), entry.label(), bar.is_entry_hidden(entry.key()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let bar = bar.clone();
+                ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    for (key, label, hidden) in items {
+                        let bar = bar.clone();
+                        menu = menu.toggleable_entry(
+                            label,
+                            !hidden,
+                            IconPosition::Start,
+                            None,
+                            move |_, cx| {
+                                bar.update(cx, |bar, cx| bar.set_entry_hidden(key, !hidden, cx))
+                                    .ok();
+                            },
+                        );
+                    }
+                    menu
+                })
+            })
+            .anchor(anchor)
+            .attach(attach)
+            .trigger(|_, _, _| {
+                div()
+                    .id("activity-bar-empty-area-trigger")
+                    .flex_1()
+                    .w_full()
+            })
+    }
+
     fn render_settings_menu(&self, window: &Window, cx: &App) -> impl IntoElement {
         PopoverMenu::new("activity-bar-settings-menu")
             .trigger_with_tooltip(
@@ -670,5 +777,57 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(stored, r#"["OutlinePanel","ProjectPanel"]"#);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .activity_bar()
+                .clone()
+                .update(cx, |activity_bar, cx| {
+                    activity_bar.set_entry_hidden("OutlinePanel", true, cx);
+                    assert!(activity_bar.is_entry_hidden("OutlinePanel"));
+                    assert_eq!(
+                        activity_bar.visible_entry_keys(window, cx),
+                        vec!["ProjectPanel"]
+                    );
+                    assert_eq!(
+                        activity_bar.entry_keys(window, cx),
+                        vec!["OutlinePanel", "ProjectPanel"],
+                        "a hidden entry is still an entry, so its panel keeps working"
+                    );
+                    assert!(activity_bar.activate_entry("OutlinePanel", window, cx));
+                });
+        });
+        cx.run_until_parked();
+        let is_open =
+            workspace.read_with(cx, |workspace, cx| workspace.left_dock().read(cx).is_open());
+        assert!(is_open, "a hidden entry can still be activated");
+        let stored = cx.update(|_, cx| {
+            db::kvp::KeyValueStore::global(cx)
+                .read_kvp(HIDDEN_KEY)
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(stored, r#"["OutlinePanel"]"#);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .activity_bar()
+                .clone()
+                .update(cx, |activity_bar, cx| {
+                    activity_bar.set_entry_hidden("OutlinePanel", false, cx);
+                    assert_eq!(
+                        activity_bar.visible_entry_keys(window, cx),
+                        vec!["OutlinePanel", "ProjectPanel"]
+                    );
+                });
+        });
+        cx.run_until_parked();
+        let stored = cx.update(|_, cx| {
+            db::kvp::KeyValueStore::global(cx)
+                .read_kvp(HIDDEN_KEY)
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(stored, "[]");
     }
 }
