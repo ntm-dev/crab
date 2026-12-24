@@ -35301,6 +35301,38 @@ async fn test_bookmarks_panel_lists_bookmarks_and_jumps_to_the_clicked_one(
         })
         .expect("the bookmark's file should be the active item");
     assert_eq!(cursor_line_text(&opened, &mut cx), "other2");
+
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.edit_item_label(0, window, cx)
+    });
+    cx.run_until_parked();
+    let opened = workspace
+        .update(&mut cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx)
+        })
+        .expect("the bookmark's file should be the active item");
+    assert_eq!(cursor_line_text(&opened, &mut cx), "line1");
+    cx.dispatch_action(SelectAll);
+    cx.simulate_input("entry point");
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    let labels = bookmark_store.read_with(&cx, |store, cx| {
+        store
+            .all_serialized_bookmarks(cx)
+            .into_values()
+            .flatten()
+            .map(|bookmark| (bookmark.row, bookmark.label))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        labels,
+        vec![(1, "entry point".to_string()), (2, String::new())]
+    );
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.items()[0].label.clone()),
+        "entry point",
+        "the panel shows the label it was given"
+    );
 }
 
 #[gpui::test]

@@ -10,13 +10,13 @@ use i18n::{n, t};
 use project::bookmark_store::{BookmarkStore, BookmarkStoreEvent, SerializedBookmark};
 use rope::Point;
 use theme::ActiveTheme as _;
-use ui::{Icon, IconName, IconSize, Label, LabelSize, ListItem, prelude::*};
+use ui::{Icon, IconButton, IconName, IconSize, Label, LabelSize, ListItem, Tooltip, prelude::*};
 use workspace::{
     OpenOptions, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
 };
 
-use crate::Editor;
+use crate::{EditBookmark, Editor};
 
 actions!(
     bookmarks_panel,
@@ -125,6 +125,27 @@ impl BookmarksPanel {
     }
 
     pub(crate) fn open_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_item_and(index, false, window, cx);
+    }
+
+    /// Opens the file at the bookmark and shows the editor's own label box under that line, so
+    /// the label is edited in one place whether it comes from the gutter or from this panel.
+    pub(crate) fn edit_item_label(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_item_and(index, true, window, cx);
+    }
+
+    fn open_item_and(
+        &mut self,
+        index: usize,
+        edit_label: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(item) = self.items.get(index).cloned() else {
             return;
         };
@@ -140,6 +161,9 @@ impl BookmarksPanel {
                 if let Some(editor) = opened.downcast::<Editor>() {
                     editor.update(cx, |editor, cx| {
                         editor.go_to_singleton_buffer_point(Point::new(item.row, 0), window, cx);
+                        if edit_label {
+                            editor.edit_bookmark(&EditBookmark, window, cx);
+                        }
                     });
                 }
             })
@@ -168,6 +192,16 @@ impl BookmarksPanel {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_item(index, window, cx);
                 }))
+                .end_slot(
+                    IconButton::new(("edit-bookmark-label", index), IconName::Pencil)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(t!("Edit Label")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.edit_item_label(index, window, cx);
+                        })),
+                )
+                .show_end_slot_on_hover()
                 .child(
                     v_flex()
                         .min_w_0()
