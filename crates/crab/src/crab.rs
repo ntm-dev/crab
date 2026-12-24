@@ -3557,6 +3557,34 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_every_panel_has_its_own_activation_priority(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(|cx| open_new(Default::default(), app_state.clone(), cx, |_, _, _| {}))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let multi_workspace = cx
+            .update(|cx| cx.windows().first().unwrap().downcast::<MultiWorkspace>())
+            .unwrap();
+        multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                // `Dock::add_panel` panics in debug builds on a duplicate priority, so reaching
+                // this point with the last panel loaded means none of them collided.
+                assert!(
+                    workspace
+                        .panel::<editor::bookmarks_panel::BookmarksPanel>(cx)
+                        .is_some(),
+                    "the bookmarks panel should be registered"
+                );
+                assert!(workspace.panel::<ProjectPanel>(cx).is_some());
+                assert!(workspace.panel::<SearchPanel>(cx).is_some());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_new_empty_workspace(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         cx.update(|cx| {

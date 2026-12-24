@@ -271,7 +271,7 @@ impl Panel for BookmarksPanel {
     }
 
     fn activation_priority(&self) -> u32 {
-        6
+        10
     }
 }
 
