@@ -506,11 +506,12 @@ impl ActivityBar {
             })
             .anchor(anchor)
             .attach(attach)
+            .fill()
             .trigger(|_, _, _| {
                 div()
                     .id("activity-bar-empty-area-trigger")
-                    .flex_1()
-                    .w_full()
+                    .debug_selector(|| "activity-bar-empty-area".into())
+                    .size_full()
             })
     }
 
@@ -630,6 +631,34 @@ mod tests {
         fn activation_priority(&self) -> u32 {
             INDEX as u32
         }
+    }
+
+    #[gpui::test]
+    async fn test_the_empty_area_fills_the_room_above_the_settings_button(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            crate::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let outline_panel = cx.new(|cx| IconPanel::<0> {
+                focus_handle: cx.focus_handle(),
+            });
+            workspace.add_panel(outline_panel, window, cx);
+        });
+        cx.run_until_parked();
+
+        let area = cx
+            .debug_bounds("activity-bar-empty-area")
+            .expect("the activity bar has an empty area");
+        assert!(
+            area.size.height > px(100.) && area.size.width > px(10.),
+            "the empty area fills the room between the buttons and the settings button: {area:?}"
+        );
     }
 
     #[gpui::test]
