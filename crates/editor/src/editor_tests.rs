@@ -35256,6 +35256,54 @@ async fn test_bookmarks_tab_selects_first_bookmark_despite_concurrent_change(
 }
 
 #[gpui::test]
+async fn test_bookmarks_panel_lists_bookmarks_and_jumps_to_the_clicked_one(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, _pane, project, _editor, mut cx) = init_bookmarks_tab_test(
+        cx,
+        json!({
+            "main.rs": "line0\nline1\nline2\nline3\n",
+            "other.rs": "other0\nother1\nother2\n",
+        }),
+    )
+    .await;
+
+    let bookmark_store = cx.update(|_window, cx| project.read(cx).bookmark_store());
+    let panel = workspace.update_in(&mut cx, |workspace, _window, cx| {
+        crate::bookmarks_panel::BookmarksPanel::new(workspace, cx)
+    });
+    assert!(panel.read_with(&cx, |panel, _| panel.items().is_empty()));
+
+    load_test_bookmarks(
+        &bookmark_store,
+        vec![
+            (bookmark_path(path!("/a/main.rs")), vec![1]),
+            (bookmark_path(path!("/a/other.rs")), vec![2]),
+        ],
+        &mut cx,
+    )
+    .await;
+    cx.run_until_parked();
+    let rows = panel.read_with(&cx, |panel, _| {
+        panel
+            .items()
+            .iter()
+            .map(|item| item.row)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(rows, vec![1, 2], "the panel follows the bookmark store");
+
+    panel.update_in(&mut cx, |panel, window, cx| panel.open_item(1, window, cx));
+    cx.run_until_parked();
+    let opened = workspace
+        .update(&mut cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx)
+        })
+        .expect("the bookmark's file should be the active item");
+    assert_eq!(cursor_line_text(&opened, &mut cx), "other2");
+}
+
+#[gpui::test]
 async fn test_view_bookmarks_without_resolvable_bookmarks_opens_no_tab(cx: &mut TestAppContext) {
     let (workspace, _pane, project, _editor, mut cx) = init_bookmarks_tab_test(
         cx,
