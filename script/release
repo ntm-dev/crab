@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 
-# Cuts a release: bumps the version, dates the changelog, commits, tags, and
-# pushes. Pushing the tag starts the release workflow.
+# Cuts a stable release from main: bumps the version, dates the changelog, commits, tags, and
+# pushes. Pushing the tag starts the release-stable workflow.
 #
-# A version with a pre-release part (1.1.0-beta.1) is a beta: the release workflow publishes
-# it as a pre-release, so only installs that chose the beta update channel receive it. A beta
-# may be cut from any branch, and copies the Unreleased notes instead of moving them, so the
-# stable release that follows still has them.
+# Betas are not cut here. Every push to the beta branch is released as a beta by the
+# release-beta workflow, which picks the version itself (see script/next-beta-version).
 #
 # Usage: script/release 1.0.8 [--no-push]
-#        script/release 1.1.0-beta.1 [--no-push]
 
 set -euo pipefail
 
@@ -33,17 +30,17 @@ fail() {
   exit 1
 }
 
-if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
-  fail "version must look like 1.2.3 or 1.2.3-beta.1, got '$version'"
-fi
-beta=false
 if [[ "$version" == *-* ]]; then
-  beta=true
+  fail "betas are released by pushing to the beta branch, not with this script"
+fi
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  fail "version must look like 1.2.3, got '$version'"
 fi
 
 current=$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1)
 
-# Semver order: 1.1.0-beta.1 < 1.1.0-beta.2 < 1.1.0, which `sort -V` does not give.
+# Semver order: 1.1.0-beta.1 < 1.1.0-beta.2 < 1.1.0, which `sort -V` does not give. The current
+# version is a beta when the beta branch has been merged into main.
 is_newer() {
   local new=$1 old=$2
   local new_base=${new%%-*} old_base=${old%%-*}
@@ -65,7 +62,7 @@ if ! is_newer "$version" "$current"; then
 fi
 
 branch=$(git branch --show-current)
-if [[ "$beta" == false && "$branch" != "main" ]]; then
+if [[ "$branch" != "main" ]]; then
   fail "releases are cut from main, current branch is $branch"
 fi
 
@@ -78,7 +75,7 @@ if git rev-parse --quiet --verify "refs/remotes/origin/$branch" >/dev/null; then
   if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "origin/$branch")" ]]; then
     fail "$branch is not in sync with origin/$branch; pull or push first"
   fi
-elif [[ "$beta" == false ]]; then
+else
   fail "origin has no $branch branch"
 fi
 
@@ -98,33 +95,16 @@ if ! script/changelog-section Unreleased >/dev/null 2>&1; then
 fi
 
 today=$(date +%F)
-if [[ "$beta" == true ]]; then
-  # Keep the Unreleased notes for the stable release: the beta's section is a copy.
-  notes=$(script/changelog-section Unreleased)
-  awk -v heading="## $version - $today" -v notes="$notes" '
-    /^## Unreleased$/ && !done {
-      print
-      print ""
-      print heading
-      print ""
-      print notes
-      done = 1
-      next
-    }
-    { print }
-  ' "$changelog" > "$changelog.tmp"
-else
-  awk -v heading="## $version - $today" '
-    /^## Unreleased$/ && !done {
-      print
-      print ""
-      print heading
-      done = 1
-      next
-    }
-    { print }
-  ' "$changelog" > "$changelog.tmp"
-fi
+awk -v heading="## $version - $today" '
+  /^## Unreleased$/ && !done {
+    print
+    print ""
+    print heading
+    done = 1
+    next
+  }
+  { print }
+' "$changelog" > "$changelog.tmp"
 mv "$changelog.tmp" "$changelog"
 
 sed "s/^version = \"$current\"/version = \"$version\"/" "$manifest" > "$manifest.tmp"
@@ -148,4 +128,4 @@ fi
 
 git push --quiet origin "$branch"
 git push --quiet origin "$tag"
-echo "Pushed. Watch the release at https://github.com/ntm-dev/crab/actions/workflows/release.yml"
+echo "Pushed. Watch the release at https://github.com/ntm-dev/crab/actions/workflows/release-stable.yml"

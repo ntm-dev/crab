@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+
+# Prints the version of the next beta: X.Y.Z-beta.N.
+#
+# X.Y.Z is the version the beta is heading for. While crates/crab/Cargo.toml says 1.0.8, a
+# stable version, the first beta is 1.1.0-beta.1. Once it says 1.1.0-beta.1, the betas stay on
+# 1.1.0 until a v1.1.0 tag exists; after that they move on to 1.2.0. N is one more than the
+# highest v<X.Y.Z>-beta.<N> tag, so a beta is never numbered twice.
+#
+# Usage: script/next-beta-version
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+current=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/crab/Cargo.toml | head -1)
+if ! [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-beta\.[0-9]+)?$ ]]; then
+  echo "error: can't read a version like 1.2.3 or 1.2.3-beta.1 from crates/crab/Cargo.toml, got '$current'" >&2
+  exit 1
+fi
+major=${BASH_REMATCH[1]}
+minor=${BASH_REMATCH[2]}
+patch=${BASH_REMATCH[3]}
+if [[ -z "${BASH_REMATCH[4]}" ]]; then
+  minor=$((minor + 1))
+  patch=0
+fi
+
+tags=$(git tag --list 'v*')
+while grep -qx "v$major.$minor.$patch" <<<"$tags"; do
+  minor=$((minor + 1))
+  patch=0
+done
+
+base="$major.$minor.$patch"
+last=$(grep -E "^v${base//./\\.}-beta\.[0-9]+$" <<<"$tags" | sed 's/.*-beta\.//' | sort -n | tail -1 || true)
+echo "$base-beta.$(( ${last:-0} + 1 ))"

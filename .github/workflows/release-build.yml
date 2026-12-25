@@ -1,8 +1,21 @@
-name: release
+# Builds the bundles for a tag and publishes them as a GitHub release. Not started on its own:
+# release-stable.yml and release-beta.yml call it.
+name: release-build
 on:
-  push:
-    tags:
-      - v*
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag to build and release, for example v1.1.0 or v1.1.0-beta.2.
+        type: string
+        required: true
+      prerelease:
+        description: Publish as a GitHub pre-release, which /releases/latest never serves.
+        type: boolean
+        required: true
+      changelog:
+        description: Require a CHANGELOG section for the version and use it as the release notes. Otherwise GitHub writes the notes from the merged pull requests.
+        type: boolean
+        required: true
 permissions:
   contents: write
 env:
@@ -13,15 +26,22 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - name: Check that the tag matches the crate version
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/crab/Cargo.toml | head -1)
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match crates/crab/Cargo.toml version ${version}"
+          if [ "v${version}" != "${TAG}" ]; then
+            echo "Tag ${TAG} does not match crates/crab/Cargo.toml version ${version}"
             exit 1
           fi
       - name: Check that the changelog has entries for this version
-        run: script/changelog-section "${GITHUB_REF_NAME#v}" >/dev/null
+        if: ${{ inputs.changelog }}
+        env:
+          TAG: ${{ inputs.tag }}
+        run: script/changelog-section "${TAG#v}" >/dev/null
 
   check_translations:
     needs: check_version
@@ -32,6 +52,8 @@ jobs:
       CXX: clang++
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Linux dependencies
         run: ./script/linux
       - name: Install Rust toolchain
@@ -50,6 +72,8 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust toolchain
         run: rustup show
       - name: Install lld
@@ -107,6 +131,8 @@ jobs:
       CXX: clang++
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Linux dependencies
         run: ./script/linux
       - name: Install Rust toolchain
@@ -129,6 +155,8 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust toolchain
         run: rustup show
       - name: Use the stable release channel
@@ -150,6 +178,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
       - name: Fetch tags for the changelog link
         run: git fetch --quiet --tags --force --depth=1 origin
       - uses: actions/download-artifact@v8
@@ -159,24 +189,33 @@ jobs:
       - name: Keep debug symbols out of the release assets
         run: find artifacts -name '*.dSYM.zip' -delete
       - name: Write the release body
+        env:
+          TAG: ${{ inputs.tag }}
+          CHANGELOG: ${{ inputs.changelog }}
         run: |
           {
             cat .github/release/body.md
-            echo
-            echo "## What's new"
-            echo
-            script/changelog-section "${GITHUB_REF_NAME#v}"
-            previous=$(git tag --sort=-v:refname | grep -A1 -x "${GITHUB_REF_NAME}" | tail -n +2)
-            if [ -n "$previous" ]; then
+            if [ "${CHANGELOG}" = "true" ]; then
               echo
-              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${previous}...${GITHUB_REF_NAME}"
+              echo "## What's new"
+              echo
+              script/changelog-section "${TAG#v}"
+              previous=$(git tag --sort=-v:refname | grep -A1 -x "${TAG}" | tail -n +2)
+              if [ -n "$previous" ]; then
+                echo
+                echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${previous}...${TAG}"
+              fi
             fi
           } > release-body.md
       - name: Create the GitHub release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ inputs.tag }}
           body_path: release-body.md
-          # A tag with a pre-release part (v1.1.0-beta.1) is a beta. GitHub never serves it as
-          # /releases/latest, which is what keeps stable installs from updating to it.
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          # Without a changelog, GitHub appends the titles of the pull requests merged since the
+          # previous release to the body.
+          generate_release_notes: ${{ !inputs.changelog }}
+          # A pre-release is never served as /releases/latest, which is what keeps stable installs
+          # from updating to a beta.
+          prerelease: ${{ inputs.prerelease }}
           files: artifacts/**
