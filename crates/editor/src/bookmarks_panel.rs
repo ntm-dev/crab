@@ -16,7 +16,7 @@ use workspace::{
     dock::{DockPosition, Panel, PanelEvent},
 };
 
-use crate::{EditBookmark, Editor};
+use crate::{Editor, SelectAll};
 
 actions!(
     bookmarks_panel,
@@ -82,7 +82,13 @@ pub struct BookmarksPanel {
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
     items: Vec<BookmarkItem>,
+    editing: Option<LabelEdit>,
     _subscription: Subscription,
+}
+
+struct LabelEdit {
+    index: usize,
+    editor: Entity<Editor>,
 }
 
 impl BookmarksPanel {
@@ -107,6 +113,7 @@ impl BookmarksPanel {
                 focus_handle: cx.focus_handle(),
                 scroll_handle: UniformListScrollHandle::new(),
                 items: Vec::new(),
+                editing: None,
                 _subscription: subscription,
             };
             panel.refresh(cx);
@@ -125,27 +132,6 @@ impl BookmarksPanel {
     }
 
     pub(crate) fn open_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_item_and(index, false, window, cx);
-    }
-
-    /// Opens the file at the bookmark and shows the editor's own label box under that line, so
-    /// the label is edited in one place whether it comes from the gutter or from this panel.
-    pub(crate) fn edit_item_label(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_item_and(index, true, window, cx);
-    }
-
-    fn open_item_and(
-        &mut self,
-        index: usize,
-        edit_label: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         let Some(item) = self.items.get(index).cloned() else {
             return;
         };
@@ -161,9 +147,6 @@ impl BookmarksPanel {
                 if let Some(editor) = opened.downcast::<Editor>() {
                     editor.update(cx, |editor, cx| {
                         editor.go_to_singleton_buffer_point(Point::new(item.row, 0), window, cx);
-                        if edit_label {
-                            editor.edit_bookmark(&EditBookmark, window, cx);
-                        }
                     });
                 }
             })
@@ -171,8 +154,97 @@ impl BookmarksPanel {
         .detach_and_log_err(cx);
     }
 
+    /// Replaces the entry's title with a text field holding its label. Enter saves it, Escape
+    /// leaves the label as it was.
+    pub(crate) fn edit_item_label(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.items.get(index) else {
+            return;
+        };
+        let label = item.label.clone();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text(&t!("Label (optional)"), window, cx);
+            editor.set_text(label, window, cx);
+            editor
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        editor.update(cx, |editor, cx| editor.select_all(&SelectAll, window, cx));
+        self.editing = Some(LabelEdit { index, editor });
+        cx.notify();
+    }
+
+    fn cancel_label_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn type_label(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = &self.editing {
+            edit.editor
+                .update(cx, |editor, cx| editor.set_text(text, window, cx));
+        }
+    }
+
+    pub(crate) fn confirm_label_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(LabelEdit { index, editor }) = self.editing.take() else {
+            return;
+        };
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+        let (Some(item), Some(workspace)) =
+            (self.items.get(index).cloned(), self.workspace.upgrade())
+        else {
+            return;
+        };
+        let label = editor.read(cx).text(cx).trim().to_string();
+        if label == item.label {
+            return;
+        }
+        let project = workspace.read(cx).project().clone();
+        let bookmark_store = self.bookmark_store.clone();
+        let open_buffer =
+            project.update(cx, |project, cx| project.open_local_buffer(&item.path, cx));
+        cx.spawn(async move |_, cx| {
+            let buffer = open_buffer.await?;
+            bookmark_store.update(cx, |store, cx| {
+                let anchor = buffer
+                    .read(cx)
+                    .text_snapshot()
+                    .anchor_before(Point::new(item.row, 0));
+                store.edit_bookmark(&buffer, anchor, label, cx);
+            });
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn render_item(&self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let item = self.items.get(index)?;
+        if let Some(edit) = self.editing.as_ref().filter(|edit| edit.index == index) {
+            return Some(
+                ListItem::new(("bookmark", index))
+                    .inset(true)
+                    .start_slot(Icon::new(IconName::Bookmark).size(IconSize::Small))
+                    .child(
+                        div()
+                            .w_full()
+                            .px_1()
+                            .border_1()
+                            .border_color(cx.theme().colors().border_focused)
+                            .rounded_sm()
+                            .child(edit.editor.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
         let title = if item.label.is_empty() {
             item.file_name()
         } else {
@@ -256,6 +328,15 @@ impl Render for BookmarksPanel {
         v_flex()
             .id("bookmarks-panel")
             .track_focus(&self.focus_handle)
+            .key_context("BookmarksPanel")
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                this.confirm_label_edit(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &menu::Cancel, window, cx| {
+                    this.cancel_label_edit(window, cx)
+                }),
+            )
             .size_full()
             .bg(cx.theme().colors().surface_background)
             .child(content)
