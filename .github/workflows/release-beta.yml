@@ -1,0 +1,60 @@
+# Beta releases. Every push to the beta branch is released as a GitHub pre-release, so only
+# installs that chose the beta update channel receive it. The workflow picks the version
+# (script/next-beta-version), commits the bump to the beta branch, tags it, and calls the shared
+# build. The release notes are the titles of the pull requests merged since the previous release:
+# betas need no CHANGELOG entry.
+name: release-beta
+on:
+  push:
+    branches:
+      - beta
+concurrency:
+  group: release-beta
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  tag:
+    # The commit this workflow pushes does not start it again (the token it pushes with never
+    # starts workflows); this covers a bump that someone merged in by hand.
+    if: ${{ !startsWith(github.event.head_commit.message, 'Bump to ') }}
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: bump
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          current=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/crab/Cargo.toml | head -1)
+          version=$(script/next-beta-version)
+          tag="v$version"
+
+          sed "s/^version = \"$current\"/version = \"$version\"/" crates/crab/Cargo.toml > Cargo.toml.tmp
+          mv Cargo.toml.tmp crates/crab/Cargo.toml
+          # `cargo update` would need the registry index; only the crab package's own entry changes.
+          awk -v version="$version" '
+            $0 == "name = \"crab\"" { in_crab = 1 }
+            in_crab && /^version = / { print "version = \"" version "\""; in_crab = 0; next }
+            { print }
+          ' Cargo.lock > Cargo.lock.tmp
+          mv Cargo.lock.tmp Cargo.lock
+
+          git add crates/crab/Cargo.toml Cargo.lock
+          git commit --quiet -m "Bump to $version"
+          git tag "$tag"
+          git push origin "HEAD:${GITHUB_REF_NAME}" "refs/tags/$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: tag
+    uses: ./.github/workflows/release-build.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+      prerelease: true
+      changelog: false
+    secrets: inherit
