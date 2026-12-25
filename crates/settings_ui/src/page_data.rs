@@ -365,7 +365,7 @@ fn general_page(cx: &App) -> SettingsPage {
         ]
     }
 
-    fn auto_update_section() -> [SettingsPageItem; 2] {
+    fn auto_update_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader(n!("Auto Update")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -376,6 +376,21 @@ fn general_page(cx: &App) -> SettingsPage {
                     pick: |settings_content| settings_content.auto_update.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.auto_update = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Update Channel"),
+                description: n!(
+                    "Stable follows stable releases only. Beta also gets pre-releases with features still being tested. Switching back to Stable installs the latest stable release, even when it is older than the beta that is running."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("update_channel"),
+                    pick: |settings_content| settings_content.update_channel.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.update_channel = value;
                     },
                 }),
                 metadata: None,

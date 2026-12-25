@@ -1,7 +1,8 @@
 {
   "UI Font": "Phông chữ giao diện",
   "Unnecessary Code Fade": "Làm mờ mã không cần thiết",
-  "Update Debounce": "Debounce cập nhật",
+  "Update Channel": "Kênh cập nhật",
+  "Update Debounce":"Debounce cập nhật",
   "Use Auto Surround": "Dùng tự động bao quanh",
   "Use Autoclose": "Dùng tự động đóng",
   "Use LSP tasks over Crab language extension tasks.": "Ưu tiên tác vụ LSP hơn tác vụ từ tiện ích mở rộng ngôn ngữ của Crab.",
