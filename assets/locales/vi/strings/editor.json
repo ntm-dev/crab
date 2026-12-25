@@ -1,6 +1,10 @@
 {
   "Add Bookmark": "Thêm dấu trang",
   "Bookmarks": "Dấu trang",
+  "Label (optional)": "Nhãn (không bắt buộc)",
+  "Set Color": "Đặt màu",
+  "Orange": "Cam",
+  "There are no bookmarks yet. Add one with Toggle Bookmark.": "Chưa có dấu trang nào. Thêm bằng Bật/tắt dấu trang.",
   "There are no bookmarks to show. Add one with Toggle Bookmark.": "Chưa có dấu trang nào để hiển thị. Thêm bằng Bật/tắt dấu trang.",
   "Cancel": "Hủy",
   "Class": "Lớp",
