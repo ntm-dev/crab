@@ -7,10 +7,14 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, Window, actions, px, uniform_list,
 };
 use i18n::{n, t};
+use language::Buffer;
 use project::bookmark_store::{BookmarkStore, BookmarkStoreEvent, SerializedBookmark};
 use rope::Point;
 use theme::ActiveTheme as _;
-use ui::{Icon, IconButton, IconName, IconSize, Label, LabelSize, ListItem, Tooltip, prelude::*};
+use ui::{
+    ContextMenu, Icon, IconName, IconPosition, IconSize, Label, LabelSize, ListItem, prelude::*,
+    right_click_menu,
+};
 use workspace::{
     OpenOptions, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -43,6 +47,27 @@ pub(crate) struct BookmarkItem {
     pub path: Arc<Path>,
     pub row: u32,
     pub label: String,
+    pub color: String,
+}
+
+/// The colors a bookmark's icon can be given: the stored name, the label in the menu and the
+/// theme color it is drawn in. The first one is the default.
+fn bookmark_colors() -> [(&'static str, SharedString, Color); 6] {
+    [
+        ("", t!("Default"), Color::Default),
+        ("red", t!("Red"), Color::Error),
+        ("orange", t!("Orange"), Color::Warning),
+        ("yellow", t!("Yellow"), Color::Modified),
+        ("green", t!("Green"), Color::Success),
+        ("blue", t!("Blue"), Color::Info),
+    ]
+}
+
+fn icon_color(name: &str) -> Color {
+    bookmark_colors()
+        .into_iter()
+        .find_map(|(color_name, _, color)| (color_name == name).then_some(color))
+        .unwrap_or_default()
 }
 
 impl BookmarkItem {
@@ -71,6 +96,7 @@ pub(crate) fn bookmark_items(
                 path: path.clone(),
                 row: bookmark.row,
                 label: bookmark.label,
+                color: bookmark.color,
             })
         })
         .collect()
@@ -126,7 +152,7 @@ impl BookmarksPanel {
         &self.items
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.items = bookmark_items(self.bookmark_store.read(cx).all_serialized_bookmarks(cx));
         cx.notify();
     }
@@ -199,17 +225,47 @@ impl BookmarksPanel {
         };
         window.focus(&self.focus_handle, cx);
         cx.notify();
-        let (Some(item), Some(workspace)) =
-            (self.items.get(index).cloned(), self.workspace.upgrade())
-        else {
+        let Some(item) = self.items.get(index).cloned() else {
             return;
         };
         let label = editor.read(cx).text(cx).trim().to_string();
         if label == item.label {
             return;
         }
+        self.update_stored_bookmark(&item, cx, move |store, buffer, anchor, cx| {
+            store.edit_bookmark(buffer, anchor, label, cx)
+        });
+    }
+
+    pub(crate) fn set_item_color(&mut self, index: usize, color: &str, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(index).cloned() else {
+            return;
+        };
+        let color = color.to_string();
+        self.update_stored_bookmark(&item, cx, move |store, buffer, anchor, cx| {
+            store.set_bookmark_color(buffer, anchor, color, cx)
+        });
+    }
+
+    /// The store tracks bookmarks by buffer, so a bookmark in a file that is not open yet needs
+    /// the buffer opened (without a tab) before it can be changed.
+    fn update_stored_bookmark(
+        &mut self,
+        item: &BookmarkItem,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(
+            &mut BookmarkStore,
+            &Entity<Buffer>,
+            text::Anchor,
+            &mut Context<BookmarkStore>,
+        ) + 'static,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
         let project = workspace.read(cx).project().clone();
         let bookmark_store = self.bookmark_store.clone();
+        let row = item.row;
         let open_buffer =
             project.update(cx, |project, cx| project.open_local_buffer(&item.path, cx));
         cx.spawn(async move |_, cx| {
@@ -218,8 +274,8 @@ impl BookmarksPanel {
                 let anchor = buffer
                     .read(cx)
                     .text_snapshot()
-                    .anchor_before(Point::new(item.row, 0));
-                store.edit_bookmark(&buffer, anchor, label, cx);
+                    .anchor_before(Point::new(row, 0));
+                update(store, &buffer, anchor, cx);
             });
             anyhow::Ok(())
         })
@@ -232,7 +288,11 @@ impl BookmarksPanel {
             return Some(
                 ListItem::new(("bookmark", index))
                     .inset(true)
-                    .start_slot(Icon::new(IconName::Bookmark).size(IconSize::Small))
+                    .start_slot(
+                        Icon::new(IconName::Bookmark)
+                            .size(IconSize::Small)
+                            .color(icon_color(&item.color)),
+                    )
                     .child(
                         div()
                             .w_full()
@@ -257,34 +317,66 @@ impl BookmarksPanel {
             Some(directory) => format!("{}:{}", directory, item.row + 1),
             None => format!("{}:{}", item.file_name(), item.row + 1),
         };
+        let row = ListItem::new(("bookmark", index))
+            .inset(true)
+            .start_slot(
+                Icon::new(IconName::Bookmark)
+                    .size(IconSize::Small)
+                    .color(icon_color(&item.color)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_item(index, window, cx);
+            }))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .child(Label::new(title).truncate())
+                    .child(
+                        Label::new(detail)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+            );
+        let panel = cx.entity().downgrade();
+        let current_color = item.color.clone();
         Some(
-            ListItem::new(("bookmark", index))
-                .inset(true)
-                .start_slot(Icon::new(IconName::Bookmark).size(IconSize::Small))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_item(index, window, cx);
-                }))
-                .end_slot(
-                    IconButton::new(("edit-bookmark-label", index), IconName::Pencil)
-                        .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text(t!("Edit Label")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.edit_item_label(index, window, cx);
-                        })),
-                )
-                .show_end_slot_on_hover()
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .child(Label::new(title).truncate())
-                        .child(
-                            Label::new(detail)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .truncate(),
-                        ),
-                )
+            right_click_menu(("bookmark-menu", index))
+                .menu(move |window, cx| {
+                    let panel = panel.clone();
+                    let current_color = current_color.clone();
+                    ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        menu = menu.entry(t!("Rename"), None, {
+                            let panel = panel.clone();
+                            move |window, cx| {
+                                panel
+                                    .update(cx, |panel, cx| {
+                                        panel.edit_item_label(index, window, cx)
+                                    })
+                                    .ok();
+                            }
+                        });
+                        menu = menu.separator().header(t!("Set Color"));
+                        for (name, label, _) in bookmark_colors() {
+                            let panel = panel.clone();
+                            menu = menu.toggleable_entry(
+                                label,
+                                name == current_color,
+                                IconPosition::Start,
+                                None,
+                                move |_, cx| {
+                                    panel
+                                        .update(cx, |panel, cx| {
+                                            panel.set_item_color(index, name, cx)
+                                        })
+                                        .ok();
+                                },
+                            );
+                        }
+                        menu
+                    })
+                })
+                .trigger(move |_, _, _| row)
                 .into_any_element(),
         )
     }
@@ -404,6 +496,7 @@ mod tests {
                 vec![SerializedBookmark {
                     row: 3,
                     label: String::new(),
+                    color: String::new(),
                 }],
             ),
             (
@@ -412,10 +505,12 @@ mod tests {
                     SerializedBookmark {
                         row: 1,
                         label: "start".into(),
+                        color: String::new(),
                     },
                     SerializedBookmark {
                         row: 9,
                         label: String::new(),
+                        color: String::new(),
                     },
                 ],
             ),
@@ -426,17 +521,20 @@ mod tests {
                 BookmarkItem {
                     path: first.clone(),
                     row: 1,
-                    label: "start".into()
+                    label: "start".into(),
+                    color: String::new()
                 },
                 BookmarkItem {
                     path: first,
                     row: 9,
-                    label: String::new()
+                    label: String::new(),
+                    color: String::new()
                 },
                 BookmarkItem {
                     path: second,
                     row: 3,
-                    label: String::new()
+                    label: String::new(),
+                    color: String::new()
                 },
             ]
         );

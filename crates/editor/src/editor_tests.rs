@@ -35328,6 +35328,27 @@ async fn test_bookmarks_panel_lists_bookmarks_and_jumps_to_the_clicked_one(
         "entry point",
         "the panel shows the label it was given"
     );
+
+    panel.update(&mut cx, |panel, cx| panel.set_item_color(1, "red", cx));
+    cx.run_until_parked();
+    let colors = bookmark_store.read_with(&cx, |store, cx| {
+        store
+            .all_serialized_bookmarks(cx)
+            .into_values()
+            .flatten()
+            .map(|bookmark| bookmark.color)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        colors,
+        vec![String::new(), "red".to_string()],
+        "only the chosen bookmark's color changes, including one in a file that was not open"
+    );
+    panel.update(&mut cx, |panel, cx| panel.refresh(cx));
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.items()[1].color.clone()),
+        "red"
+    );
 }
 
 #[gpui::test]
@@ -45462,6 +45483,7 @@ fn serialized_rows(rows: &[u32]) -> Vec<SerializedBookmark> {
         .map(|&row| SerializedBookmark {
             row,
             label: String::new(),
+            color: String::new(),
         })
         .collect()
 }
