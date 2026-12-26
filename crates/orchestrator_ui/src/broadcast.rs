@@ -6,7 +6,7 @@
 use crate::{style::Palette, view::DiagramView};
 use editor::Editor;
 use gpui::{Context, PromptButton, PromptLevel, SharedString, Window};
-use i18n::t;
+use i18n::{t, tc};
 use orchestrator::{Run, Status};
 use std::collections::BTreeSet;
 use ui::prelude::*;
@@ -148,9 +148,11 @@ impl DiagramView {
                 .gap_2()
                 .items_end()
                 .child(
-                    div()
-                        .flex_1()
-                        .child(crate::inspector::field(t!("Message"), editor, palette)),
+                    div().flex_1().child(crate::inspector::field(
+                        tc!("broadcast", "Message"),
+                        editor,
+                        palette,
+                    )),
                 )
                 .child(
                     Button::new("diagram-broadcast-send", label)

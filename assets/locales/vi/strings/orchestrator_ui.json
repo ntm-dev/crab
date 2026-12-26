@@ -150,7 +150,7 @@
   "{count} days": "{count} ngày",
   "Picked for a message": "Đã chọn để gửi tin",
   "Message to the running tasks": "Tin nhắn cho các tác vụ đang chạy",
-  "Message": "Tin nhắn",
+  "broadcast|Message": "Tin nhắn",
   "Send": "Gửi",
   "Send to all {count} running tasks": "Gửi cho cả {count} tác vụ đang chạy",
   "Send to {count} picked tasks": "Gửi cho {count} tác vụ đã chọn",
