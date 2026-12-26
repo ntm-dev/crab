@@ -2195,6 +2195,7 @@ fn macos_text_language_choice(cx: &App) -> Option<i18n::Language> {
 // macOS reads `AppleLanguages` at launch, so the menus and dialogs it adds itself change after a restart.
 #[cfg(target_os = "macos")]
 #[allow(clippy::disallowed_methods, reason = "both strings are autoreleased")]
+#[allow(deprecated, reason = "`cocoa` is deprecated in favor of `objc2`")]
 fn set_macos_system_text_language(choice: Option<i18n::Language>) {
     use cocoa::{
         base::{id, nil},

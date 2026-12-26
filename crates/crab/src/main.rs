@@ -217,6 +217,7 @@ fn install_panic_hook() {
 
 #[cfg(target_os = "macos")]
 #[allow(clippy::disallowed_methods, reason = "the string is autoreleased")]
+#[allow(deprecated, reason = "`cocoa` is deprecated in favor of `objc2`")]
 fn set_macos_process_name() {
     use cocoa::{
         base::{id, nil},
@@ -245,6 +246,7 @@ fn set_macos_process_name() {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(deprecated, reason = "`cocoa` is deprecated in favor of `objc2`")]
 fn set_macos_dock_icon() {
     use cocoa::{
         base::{id, nil},
