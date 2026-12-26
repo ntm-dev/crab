@@ -1,0 +1,58 @@
+orchestrator
+============
+
+src/node_task.rs is derived from Archify:
+
+  https://github.com/tt-a1i/archify
+  commit 3dccf81688933b5a019b2487c806ccf2c54e840b
+
+What was derived: the layout of the task text an agent is handed (title, numbered "How to work
+on this task", sections, bullet lists, "Scope", "Done when", "To confirm before or while working",
+and code fences one backtick longer than the longest run inside them) from `renderTaskMarkdown`
+and `longestBacktickRun` in archify/modules/code-analysis/lib/task.mjs and from
+archify/modules/code-analysis/overlay/architecture-handoff.mjs, and the shape of the explain
+prompt (heading, question, "orientation only", pretty JSON facts in a fence) from
+`renderQuestionMarkdown` in archify/modules/code-analysis/lib/explain.mjs. The fixed sentences
+are new; the code was rewritten in Rust. tests/archify_task_cases.jsonl holds inputs and outputs
+recorded from those JavaScript functions.
+
+Archify as a whole is distributed under the Apache License, Version 2.0, except where a file,
+package manifest, or third-party notice specifies otherwise. Its NOTICE reads, in part:
+
+  Archify
+  Copyright (c) 2026 tt-a1i (Archify)
+  Copyright (c) 2025 Cocoon AI
+
+The module these files come from, archify/modules/code-analysis, specifies the MIT License in its
+LICENSE and package.json. Its LICENSE reads:
+
+  MIT License
+
+  Copyright (c) 2026 theshyfan
+
+  Portions of this software were first developed as a proposed subsystem of
+  Archify (https://github.com/tt-a1i/archify, MIT) in pull request #352 and
+  include contributions by tt-a1i. See NOTICE.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+The module's NOTICE adds: "Code Analysis is an integrated module maintained in the Archify
+repository. Portions of this module were first developed as the `analyzers/` subsystem proposed
+in https://github.com/tt-a1i/archify/pull/352 and include fixes contributed by tt-a1i (Archify's
+author)."

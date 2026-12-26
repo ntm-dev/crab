@@ -485,6 +485,12 @@ pub enum AgentEvent {
         input_tokens: u64,
         output_tokens: u64,
     },
+    /// What the session has cost so far, in millionths of a US dollar. A running total for the
+    /// agent process, not for one turn, so a consumer adds only what it grew by.
+    #[serde(rename_all = "camelCase")]
+    Cost {
+        total_micro_usd: u64,
+    },
     #[serde(rename_all = "camelCase")]
     AvailableCommands {
         commands: Vec<SlashCommand>,

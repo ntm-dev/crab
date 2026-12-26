@@ -55,6 +55,7 @@ remote_server_triple=${REMOTE_SERVER_TARGET:-"${target_triple}"}
 # Build binary in release mode
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-args=-Wl,--disable-new-dtags,-rpath,\$ORIGIN/../lib"
 # cargo build --release --target "${target_triple}" --package crab --package cli
+# cargo build --release --target "${target_triple}" --package orchestrator --bin crab-workflow
 
 # Build remote_server in separate invocation to prevent feature unification from other crates
 # from influencing dynamic libraries required by it.
@@ -103,6 +104,7 @@ fi
 # mkdir -p "${zed_dir}/bin" "${zed_dir}/libexec"
 # cp "${target_dir}/${target_triple}/release/crab" "${zed_dir}/libexec/crab-editor"
 # cp "${target_dir}/${target_triple}/release/cli" "${zed_dir}/bin/crab"
+# cp "${target_dir}/${target_triple}/release/crab-workflow" "${zed_dir}/libexec/crab-workflow"
 
 # Libs
 # find_libs() {

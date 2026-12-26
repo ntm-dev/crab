@@ -12,6 +12,10 @@ New-Item -Path "$outputFile" -ItemType File -Value "" -Force
     Get-Content assets/themes/LICENSES
     "\n# ###### ICON LICENSES ######\n"
     Get-Content assets/icons/LICENSES
+    "\n# ###### THIRD-PARTY NOTICES ######\n"
+    Get-Content crates/orchestrator/NOTICE
+    ""
+    Get-Content crates/orchestrator_ui/NOTICE
     "\n# ###### CODE LICENSES ######\n"
 ) | Add-Content -Path $outputFile
 

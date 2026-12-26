@@ -13,6 +13,7 @@ mod queue_panel;
 mod search;
 mod side_pane;
 mod todo_panel;
+mod turn_changes;
 
 use crate::{
     AgentChatSettings, MoveChatToPanel, MoveChatToTab, RenameChat, Send, Stop, SubmitAnswer,
@@ -189,6 +190,7 @@ pub struct ChatView {
     search: search::SearchState,
     outline_hover: Option<usize>,
     expanded_work: HashSet<usize>,
+    turn_changes: turn_changes::TurnChangesState,
     todo_panel: todo_panel::TodoPanelState,
     known_paths: HashMap<std::path::PathBuf, links::PathState>,
     scanned_sources: HashMap<gpui::EntityId, usize>,
@@ -366,6 +368,7 @@ impl ChatView {
             search: Default::default(),
             outline_hover: None,
             expanded_work: HashSet::default(),
+            turn_changes: Default::default(),
             todo_panel: Default::default(),
             known_paths: HashMap::default(),
             scanned_sources: HashMap::default(),
@@ -526,6 +529,13 @@ impl ChatView {
 
     pub(crate) fn is_docked(&self) -> bool {
         self.docked
+    }
+
+    /// Puts `text` in the composer, replacing what was there, without sending it.
+    pub(crate) fn set_draft(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |editor, cx| editor.set_text(text, window, cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
     }
 
     pub(crate) fn set_docked(
@@ -1374,6 +1384,10 @@ impl ChatView {
                         cx,
                     ))
                 },
+            )
+            .when_some(
+                self.render_turn_changes(turn_index, cx).filter(|_| !(is_last_turn && is_working)),
+                |this, changes| this.child(changes),
             )
             .when_some(undelivered, |this, index| {
                 this.child(self.render_retry(index, cx))

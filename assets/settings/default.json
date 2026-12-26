@@ -105,6 +105,8 @@
     "dock": "left",
     // Where to dock a chat you move out of its tab: "left" or "right".
     "chat_panel_dock": "right",
+    // Where to dock the Agent Workflows panel: "left" or "right".
+    "diagram_panel_dock": "left",
     // "modifier_enter" means Cmd-Enter on macOS and Ctrl-Enter elsewhere.
     "send_with": "enter",
     "compact_transcript": false,

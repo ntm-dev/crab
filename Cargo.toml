@@ -96,6 +96,8 @@ members = [
     "crates/notifications",
     "crates/onboarding",
     "crates/open_path_prompt",
+    "crates/orchestrator",
+    "crates/orchestrator_ui",
     "crates/outline",
     "crates/outline_panel",
     "crates/panel",
@@ -290,7 +292,9 @@ node_runtime = { path = "crates/node_runtime" }
 notifications = { path = "crates/notifications" }
 onboarding = { path = "crates/onboarding" }
 open_path_prompt = { path = "crates/open_path_prompt" }
-outline = { path = "crates/outline" }
+orchestrator = { path = "crates/orchestrator" }
+orchestrator_ui = { path = "crates/orchestrator_ui" }
+outline ={ path = "crates/outline" }
 outline_panel = { path = "crates/outline_panel" }
 panel = { path = "crates/panel" }
 path = { path = "crates/path" }

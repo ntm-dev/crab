@@ -1,15 +1,26 @@
 mod agent_chat_settings;
 mod agent_panel;
+mod annotate_line;
+mod annotations;
 mod chat_panel;
 mod chat_style;
 mod chat_view;
 mod commit_message;
 mod model_picker;
+mod note_blocks;
 mod notifications;
 mod saved_chats;
+mod scratch_repo;
 mod session;
+mod session_worktree;
 mod slash_commands;
+mod thread_bundle;
+mod trace_line;
+mod turn_history;
 mod usage_rings;
+mod workflow_api;
+mod workflow_canvas;
+mod workflow_run;
 
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
 pub use agent_panel::AgentPanel;
@@ -17,6 +28,12 @@ pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
 pub use commit_message::{
     commit_message_agent_label, commit_message_menu, generate_commit_message,
+};
+pub use workflow_api::{
+    ChangedFile, DiagramRuns, PastRun, RunHandle, WorkflowAgent, WorkflowChoice, WorkflowModel,
+    WorkflowOption, load_workflow_models, observe_workflow_agents, open_chat_with_prompt,
+    open_task_chat, open_task_file_diff, open_task_terminal, run_diagram, run_for_diagram, run_loaded_workflow,
+    runs_of_diagram, runs_of_diagrams, task_changed_files, workflow_agent_ids, workflow_agents,
 };
 
 use command_palette_hooks::CommandPaletteFilter;
@@ -41,6 +58,32 @@ actions!(
         NewCodexChat,
         /// Starts a new OpenCode chat.
         NewOpencodeChat,
+        /// Starts a new chat in its own git worktree, using the first enabled agent.
+        NewChatInWorktree,
+        /// Removes git worktrees Crab created that no chat uses and that hold no changes.
+        CleanUpWorktrees,
+        /// Opens the chat message whose agent turn wrote the line at the cursor.
+        TraceLineToChat,
+        /// Writes a note on the lines at the cursor or in the selection.
+        AnnotateLine,
+        /// Shows the notes on the lines at the cursor.
+        ShowLineNotes,
+        /// Marks the notes on the lines at the cursor as resolved.
+        ResolveLineNotes,
+        /// Runs the workflow written in the open TOML file: one chat per task, in dependency order.
+        RunWorkflow,
+        /// Carries on with the last workflow that was left unfinished.
+        ResumeWorkflow,
+        /// Shows how each task of the latest workflow is doing.
+        ShowWorkflowStatus,
+        /// Draws the tasks of the latest workflow as boxes joined by their dependencies.
+        ShowWorkflowCanvas,
+        /// Opens a chat that turns the spec in the open file into a workflow file.
+        GenerateWorkflowFromSpec,
+        /// Saves the active chat, its notes and its changes as a file another machine can open.
+        ExportChatBundle,
+        /// Opens a saved thread file as a new chat in its own worktree.
+        ImportChatBundle,
         /// Continues a chat started in Claude Code, Codex or OpenCode.
         ContinueSavedChat,
         /// Sends the message in the chat box.
@@ -110,6 +153,7 @@ pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, c
     });
     agent_panel::init(cx);
     chat_panel::init(cx);
+    note_blocks::init(cx);
     watch_enabled(cx);
 }
 

@@ -3,6 +3,14 @@
     "name": "Chấp nhận lệnh",
     "description": "Chọn lệnh đang được tô sáng trong menu lệnh gạch chéo."
   },
+  "agent_chat::AnnotateLine": {
+    "name": "Ghi chú cho dòng này",
+    "description": "Viết ghi chú gắn với dòng code tại con trỏ hoặc với đoạn đang chọn."
+  },
+  "agent_chat::CleanUpWorktrees": {
+    "name": "Dọn worktree không dùng",
+    "description": "Xóa các worktree git do Crab tạo mà không còn cuộc trò chuyện nào dùng và không có thay đổi."
+  },
   "agent_chat::ContinueSavedChat": {
     "name": "Tiếp tục cuộc trò chuyện đã lưu",
     "description": "Tiếp tục cuộc trò chuyện đã bắt đầu trong Claude Code, Codex hoặc OpenCode."
@@ -11,6 +19,18 @@
     "name": "Đóng menu lệnh",
     "description": "Đóng menu lệnh gạch chéo."
   },
+  "agent_chat::ExportChatBundle": {
+    "name": "Xuất cuộc trò chuyện thành gói",
+    "description": "Lưu cuộc trò chuyện đang mở cùng ghi chú và các thay đổi của nó thành một tệp để mở trên máy khác."
+  },
+  "agent_chat::GenerateWorkflowFromSpec": {
+    "name": "Tạo workflow từ đặc tả",
+    "description": "Mở một cuộc trò chuyện nhờ tác tử chia đặc tả trong tệp đang mở thành các tác vụ và ghi ra tệp workflow.toml."
+  },
+  "agent_chat::ImportChatBundle": {
+    "name": "Nhập cuộc trò chuyện từ gói",
+    "description": "Mở một tệp gói cuộc trò chuyện thành cuộc trò chuyện mới trong worktree riêng."
+  },
   "agent_chat::MoveChatToPanel": {
     "name": "Chuyển cuộc trò chuyện sang bảng trò chuyện",
     "description": "Chuyển cuộc trò chuyện từ tab sang bảng trò chuyện."
@@ -18,6 +38,10 @@
   "agent_chat::MoveChatToTab": {
     "name": "Chuyển cuộc trò chuyện về tab",
     "description": "Chuyển cuộc trò chuyện từ bảng trò chuyện về tab."
+  },
+  "agent_chat::NewChatInWorktree": {
+    "name": "Cuộc trò chuyện mới trong worktree",
+    "description": "Bắt đầu cuộc trò chuyện mới trong worktree git riêng, dùng tác tử đầu tiên được bật."
   },
   "agent_chat::NewClaudeChat": {
     "name": "Cuộc trò chuyện Claude mới",
@@ -35,6 +59,18 @@
     "name": "Đổi tên cuộc trò chuyện",
     "description": "Đổi tên cuộc trò chuyện ngay trên tab."
   },
+  "agent_chat::ResolveLineNotes": {
+    "name": "Đánh dấu ghi chú đã xử lý",
+    "description": "Đánh dấu các ghi chú trên dòng code tại con trỏ là đã xử lý."
+  },
+  "agent_chat::ResumeWorkflow": {
+    "name": "Tiếp tục workflow dang dở",
+    "description": "Tiếp tục workflow gần nhất chưa kết thúc, ví dụ khi Crab đã bị đóng giữa chừng."
+  },
+  "agent_chat::RunWorkflow": {
+    "name": "Chạy workflow",
+    "description": "Chạy workflow viết trong tệp TOML đang mở: mỗi tác vụ là một cuộc trò chuyện, chạy theo thứ tự phụ thuộc."
+  },
   "agent_chat::SelectNextCommand": {
     "name": "Chọn lệnh tiếp theo",
     "description": "Tô sáng lệnh tiếp theo trong menu lệnh gạch chéo."
@@ -46,6 +82,18 @@
   "agent_chat::Send": {
     "name": "Gửi",
     "description": "Gửi tin nhắn trong ô nhập của cuộc trò chuyện."
+  },
+  "agent_chat::ShowLineNotes": {
+    "name": "Xem ghi chú của dòng này",
+    "description": "Hiện các ghi chú gắn với dòng code tại con trỏ."
+  },
+  "agent_chat::ShowWorkflowCanvas": {
+    "name": "Xem sơ đồ workflow",
+    "description": "Vẽ các tác vụ của workflow gần nhất thành các ô nối với nhau theo phụ thuộc; kéo để di chuyển, nhấp để mở cuộc trò chuyện."
+  },
+  "agent_chat::ShowWorkflowStatus": {
+    "name": "Xem trạng thái workflow",
+    "description": "Hiện từng tác vụ của workflow gần nhất đang ở trạng thái nào; nhấp một tác vụ để mở cuộc trò chuyện của nó."
   },
   "agent_chat::Stop": {
     "name": "Dừng",
@@ -66,5 +114,9 @@
   "agent_chat::ToggleFocus": {
     "name": "Bật/tắt tiêu điểm",
     "description": "Chuyển tiêu điểm vào hoặc ra khỏi bảng tác tử."
+  },
+  "agent_chat::TraceLineToChat": {
+    "name": "Mở tin nhắn đã tạo dòng này",
+    "description": "Mở tin nhắn trong cuộc trò chuyện có lượt chạy của tác tử đã viết dòng code tại con trỏ."
   }
 }

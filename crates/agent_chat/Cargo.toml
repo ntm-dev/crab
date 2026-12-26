@@ -26,6 +26,8 @@ file_icons.workspace = true
 fs.workspace = true
 futures.workspace = true
 fuzzy_nucleo.workspace = true
+git.workspace = true
+git_ui_core.workspace = true
 gpui.workspace = true
 gpui_tokio.workspace = true
 http_client.workspace = true
@@ -36,29 +38,38 @@ log.workspace = true
 markdown.workspace = true
 menu.workspace = true
 mermaid_render.workspace = true
+orchestrator.workspace = true
 paths.workspace = true
 picker.workspace = true
 project.workspace = true
+rand.workspace = true
 resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
+tempfile.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
 time.workspace = true
 time_format.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 ui.workspace = true
+ui_input.workspace = true
 util.workspace = true
 usvg.workspace = true
 uuid.workspace = true
+which.workspace = true
 workspace.workspace = true
 
 [dev-dependencies]
 editor = { workspace = true, features = ["test-support"] }
+fs = { workspace = true, features = ["test-support"] }
+git = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 language = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
+remote_connection = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
-tempfile.workspace = true
+settings ={ workspace = true, features = ["test-support"] }
+zlog.workspace = true
 workspace = { workspace = true, features = ["test-support"] }

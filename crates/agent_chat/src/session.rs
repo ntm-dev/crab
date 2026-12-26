@@ -11,6 +11,7 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, SharedSt
 use i18n::{n, t};
 use language::LanguageRegistry;
 use markdown::Markdown;
+use orchestrator::Spent;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use std::{
@@ -20,7 +21,7 @@ use std::{
 };
 use util::ResultExt as _;
 
-use crate::{AgentChatSettings, AgentKind};
+use crate::{AgentChatSettings, AgentKind, turn_history};
 
 const FIRST_MESSAGE_TITLE_CHARS: usize = 20;
 const AGENT_TITLE_CHARS: usize = 60;
@@ -218,6 +219,8 @@ pub struct SessionMetadata {
     #[serde(default)]
     pub context: Option<ContextSnapshot>,
     #[serde(default)]
+    pub spent: Spent,
+    #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -236,6 +239,9 @@ pub struct SessionMetadata {
     pub project_root: Option<PathBuf>,
     #[serde(default)]
     pub branch: Option<String>,
+    /// The commit the chat's worktree branched from; turn diffs are measured against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
     /// The agent's id for a message taken back to edit, forgotten by the agent on the next run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_prompt: Option<String>,
@@ -254,6 +260,7 @@ impl SessionMetadata {
             native_session_id: None,
             settings,
             context: None,
+            spent: Spent::default(),
             pinned: false,
             parent_id: None,
             side_chat: false,
@@ -263,6 +270,7 @@ impl SessionMetadata {
             unseen: false,
             project_root: None,
             branch: None,
+            base_commit: None,
             dropped_prompt: None,
         }
     }
@@ -365,7 +373,7 @@ pub enum Entry {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum SerializedEntry {
+pub(crate) enum SerializedEntry {
     User {
         text: String,
         #[serde(default)]
@@ -793,6 +801,8 @@ pub enum SessionEvent {
     MetadataChanged,
     SettingsChanged,
     Finished { errored: bool },
+    /// The user stopped the running turn.
+    Stopped,
     NeedsInput,
 }
 
@@ -804,6 +814,8 @@ pub struct AgentSession {
     restart_on_next_send: bool,
     native_fork_prompt: Option<Prompt>,
     native_fork_failed: bool,
+    /// The last running cost the agent reported, to add only what it grew by.
+    last_cost_total: Option<u64>,
     native_fork_errors: Vec<String>,
     metadata: SessionMetadata,
     transcript: Transcript,
@@ -826,6 +838,10 @@ pub struct AgentSession {
     noticed_auto_unavailable: bool,
     languages: Arc<LanguageRegistry>,
     save_metadata_task: Task<()>,
+    /// The worktree as it was when the running turn began; `None` for chats without their own worktree.
+    turn_snapshot: Option<(i64, Shared<Task<Option<String>>>)>,
+    turn_history_task: Task<()>,
+    turn_edits: Vec<turn_history::TurnRecord>,
     save_entries_task: Task<()>,
 }
 
@@ -860,7 +876,7 @@ impl AgentSession {
                 (saved.id, subagent)
             })
             .collect();
-        Self {
+        let mut session = Self {
             directory,
             working_since: None,
             run_failed: false,
@@ -868,6 +884,7 @@ impl AgentSession {
             restart_on_next_send: false,
             native_fork_prompt: None,
             native_fork_failed: false,
+            last_cost_total: None,
             native_fork_errors: Vec::new(),
             metadata,
             transcript,
@@ -897,8 +914,43 @@ impl AgentSession {
             noticed_auto_unavailable: false,
             languages,
             save_metadata_task: Task::ready(()),
+            turn_snapshot: None,
+            turn_history_task: Task::ready(()),
+            turn_edits: Vec::new(),
             save_entries_task: Task::ready(()),
-        }
+        };
+        session.reload_turn_edits(cx);
+        session
+    }
+
+    /// What each agent turn changed in this chat's worktree, oldest first.
+    pub(crate) fn turn_edits(&self) -> &[turn_history::TurnRecord] {
+        &self.turn_edits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_turn_history_task(&mut self) -> Task<()> {
+        std::mem::replace(&mut self.turn_history_task, Task::ready(()))
+    }
+
+    pub(crate) fn reload_turn_edits(&mut self, cx: &mut Context<Self>) {
+        let directory = self.directory.clone();
+        let id = self.metadata.id.clone();
+        cx.spawn(async move |this, cx| {
+            let turns = cx
+                .background_spawn(async move { turn_history::load_turns(&directory, &id).log_err() })
+                .await;
+            if let Some(turns) = turns {
+                this.update(cx, |this, cx| {
+                    if this.turn_edits != turns {
+                        this.turn_edits = turns;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     pub fn metadata(&self) -> &SessionMetadata {
@@ -911,6 +963,19 @@ impl AgentSession {
 
     pub fn entries(&self) -> &[Entry] {
         &self.transcript.entries
+    }
+
+    /// The transcript as it is saved, for a thread bundle.
+    pub(crate) fn serialized_entries(&self, cx: &App) -> Vec<SerializedEntry> {
+        self.transcript.serialize(cx)
+    }
+
+    /// What the agent last said, as markdown source.
+    pub(crate) fn last_reply(&self, cx: &App) -> Option<String> {
+        self.transcript.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Assistant { markdown, .. } => Some(markdown.read(cx).source().to_string()),
+            _ => None,
+        })
     }
 
     pub fn subagent(&self, id: &str) -> Option<&Subagent> {
@@ -1427,7 +1492,54 @@ impl AgentSession {
         self.answer(id, answers, cx);
     }
 
+    /// Only chats with their own worktree are recorded: elsewhere the changes could be the user's.
+    fn begin_turn_snapshot(&mut self, cx: &mut Context<Self>) {
+        if self.turn_snapshot.is_some() || self.metadata.cwd == self.metadata.project_root() {
+            return;
+        }
+        let worktree = self.metadata.cwd.clone();
+        let id = self.metadata.id.clone();
+        let chat_base_commit = self.metadata.base_commit.clone();
+        let started_at = now();
+        let snapshot = cx
+            .background_spawn(async move {
+                turn_history::begin_turn(&worktree, &id, chat_base_commit.as_deref(), started_at)
+                    .await
+                    .log_err()
+            })
+            .shared();
+        self.turn_snapshot = Some((started_at, snapshot));
+    }
+
+    fn end_turn_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some((started_at, base)) = self.turn_snapshot.take() else {
+            return;
+        };
+        if self.deleted {
+            return;
+        }
+        let worktree = self.metadata.cwd.clone();
+        let directory = self.directory.clone();
+        let id = self.metadata.id.clone();
+        let previous = std::mem::replace(&mut self.turn_history_task, Task::ready(()));
+        self.turn_history_task = cx.spawn(async move |this, cx| {
+            let recorded = cx
+                .background_spawn(async move {
+                    previous.await;
+                    let base_commit = base.await?;
+                    turn_history::record_turn(&directory, &id, &worktree, started_at, base_commit)
+                        .await
+                        .log_err()
+                })
+                .await;
+            if recorded.is_some() {
+                this.update(cx, |this, cx| this.reload_turn_edits(cx)).ok();
+            }
+        });
+    }
+
     fn start_run(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+        self.begin_turn_snapshot(cx);
         self.restart_on_next_send = false;
         self.turn_prompts = 1;
         self.turn_prompt_id = None;
@@ -1568,6 +1680,21 @@ impl AgentSession {
         }
         self.push_notice(message, true, cx);
         self.run_ended(cx);
+        // The agent never ran (it is not installed, say): whoever waits on the turn, a workflow
+        // task among them, learns it ended with an error rather than waiting for ever.
+        self.metadata.outcome = Some(ChatOutcome::Errored);
+        cx.emit(SessionEvent::Finished { errored: true });
+    }
+
+    /// The text of the latest error shown in the chat, if any.
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.transcript.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Notice {
+                text,
+                is_error: true,
+            } => Some(text.to_string()),
+            _ => None,
+        })
     }
 
     fn native_fork_pending(&self) -> bool {
@@ -1575,6 +1702,7 @@ impl AgentSession {
     }
 
     fn run_ended(&mut self, cx: &mut Context<Self>) {
+        self.end_turn_snapshot(cx);
         self.run = None;
         self.background_tasks.clear();
         self.known_tasks.clear();
@@ -1750,6 +1878,9 @@ impl AgentSession {
                         cx.emit(SessionEvent::Finished { errored: false });
                     }
                     DoneStatus::Interrupted => {
+                        if self.user_stopped {
+                            cx.emit(SessionEvent::Stopped);
+                        }
                         if self.user_stopped && self.turn_prompts == 1 {
                             self.editable_prompt = self.turn_prompt_id.clone();
                         }
@@ -1758,12 +1889,13 @@ impl AgentSession {
                         self.run_failed = true;
                         self.metadata.outcome = Some(ChatOutcome::Errored);
                         self.metadata.unseen = true;
-                        cx.emit(SessionEvent::Finished { errored: true });
+                        // The error first, so those told of the end can read it.
                         self.push_notice(
                             error.unwrap_or_else(|| n!("The agent stopped with an error.").into()),
                             true,
                             cx,
-                        )
+                        );
+                        cx.emit(SessionEvent::Finished { errored: true });
                     }
                 }
                 self.touch(cx);
@@ -1856,6 +1988,7 @@ impl AgentSession {
                 // After /compact the Claude process keeps the old history in memory; a resume loads the new one.
                 if manual && self.metadata.kind == AgentKind::Claude {
                     self.restart_on_next_send = true;
+                    self.last_cost_total = None;
                 }
                 let mut context = self.metadata.context.unwrap_or_default();
                 if context.tokens != tokens {
@@ -1878,8 +2011,26 @@ impl AgentSession {
                     self.save_metadata(cx);
                 }
             }
-            AgentEvent::Usage { .. }
-            | AgentEvent::AvailableCommands { .. }
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                self.metadata.spent.input_tokens += input_tokens;
+                self.metadata.spent.output_tokens += output_tokens;
+                self.save_metadata(cx);
+            }
+            AgentEvent::Cost { total_micro_usd } => {
+                let growth = match self.last_cost_total {
+                    Some(last) if total_micro_usd >= last => total_micro_usd - last,
+                    _ => total_micro_usd,
+                };
+                self.last_cost_total = Some(total_micro_usd);
+                if growth > 0 {
+                    self.metadata.spent.micro_usd += growth;
+                    self.save_metadata(cx);
+                }
+            }
+            AgentEvent::AvailableCommands { .. }
             | AgentEvent::InputRequested { .. }
             | AgentEvent::InputResolved { .. }
             | AgentEvent::UserMessage { .. } => {}
@@ -2125,7 +2276,18 @@ pub struct SessionSummary {
     pub unseen: bool,
     pub project_root: PathBuf,
     pub branch: Option<String>,
+    /// The chat's own worktree, when it runs outside its project root.
+    pub worktree: Option<PathBuf>,
     pub native_session_id: Option<String>,
+}
+
+/// Where a forked chat runs when it does not share its parent's directory.
+pub struct ForkWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+    pub base_commit: Option<String>,
+    /// Keep only this many entries of the parent's transcript: forking from an earlier turn.
+    pub keep_entries: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2421,6 +2583,12 @@ pub(crate) fn reasoning_for_model(
         Some(level),
         &model.reasoning_levels,
     ))
+}
+
+/// The store of every chat, once agent chat has made it.
+pub(crate) fn global_store(cx: &App) -> Option<Entity<AgentStore>> {
+    cx.try_global::<GlobalAgentStore>()
+        .map(|store| store.0.clone())
 }
 
 pub(crate) fn working_agent_count(cx: &App) -> usize {
@@ -3187,6 +3355,8 @@ impl AgentStore {
                     unseen: metadata.unseen,
                     project_root: metadata.project_root().to_path_buf(),
                     branch: metadata.branch.clone(),
+                    worktree: (metadata.cwd != metadata.project_root())
+                        .then(|| metadata.cwd.clone()),
                     native_session_id: metadata.native_session_id.clone(),
                 }
             })
@@ -3199,6 +3369,10 @@ impl AgentStore {
 
     pub fn sessions_metadata(&self) -> impl Iterator<Item = &SessionMetadata> {
         self.sessions.iter()
+    }
+
+    pub(crate) fn directory(&self) -> Arc<Path> {
+        self.directory.clone()
     }
 
     pub fn list_prefs(&self) -> &ChatListPrefs {
@@ -3327,6 +3501,17 @@ impl AgentStore {
         side_chat: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<AgentSession>>> {
+        self.fork_session_in(id, side_chat, None, cx)
+    }
+
+    /// Forks a chat; with a `worktree` the fork runs there instead of sharing the parent's directory.
+    pub fn fork_session_in(
+        &mut self,
+        id: &str,
+        side_chat: bool,
+        worktree: Option<ForkWorktree>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<AgentSession>>> {
         let opening = self.open_session(id, cx);
         cx.spawn(async move |this, cx| {
             let parent = opening.await?;
@@ -3343,6 +3528,9 @@ impl AgentStore {
                         }
                         (parent.metadata.clone(), entries, parent.is_working())
                     });
+                if let Some(keep) = worktree.as_ref().and_then(|worktree| worktree.keep_entries) {
+                    entries.truncate(keep);
+                }
                 let mut metadata = SessionMetadata::new(
                     parent_metadata.kind,
                     parent_metadata.cwd.clone(),
@@ -3353,9 +3541,18 @@ impl AgentStore {
                 metadata.side_chat = side_chat;
                 metadata.project_root = parent_metadata.project_root.clone();
                 metadata.branch = parent_metadata.branch.clone();
+                metadata.base_commit = parent_metadata.base_commit.clone();
                 metadata.fork_context = fork_context(&entries);
-                if !parent_working {
+                // The agent keeps its saved chats per directory, so a fork in another directory
+                // cannot copy the parent natively: it continues from the transcript instead.
+                if !parent_working && worktree.is_none() {
                     metadata.fork_source = parent_metadata.native_session_id.clone();
+                }
+                if let Some(worktree) = worktree {
+                    metadata.project_root = Some(parent_metadata.project_root().to_path_buf());
+                    metadata.cwd = worktree.path;
+                    metadata.branch = Some(worktree.branch);
+                    metadata.base_commit = worktree.base_commit;
                 }
                 let parent_title = if parent_metadata.title.is_empty() {
                     NEW_CHAT_TITLE.to_string()
@@ -3465,7 +3662,7 @@ impl AgentStore {
         cwd: PathBuf,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
-        self.create_session_in(kind, cwd, None, None, cx)
+        self.create_session_in(kind, cwd, None, None, None, cx)
     }
 
     pub fn create_session_in(
@@ -3474,11 +3671,13 @@ impl AgentStore {
         cwd: PathBuf,
         project_root: Option<PathBuf>,
         branch: Option<String>,
+        base_commit: Option<String>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
         let mut metadata = SessionMetadata::new(kind, cwd, self.new_chat_settings(kind, cx));
         metadata.project_root = project_root.filter(|root| *root != metadata.cwd);
         metadata.branch = branch;
+        metadata.base_commit = base_commit;
         let languages = self.languages.clone();
         let directory = self.directory.clone();
         let harness = self.harness(kind);
@@ -3496,6 +3695,32 @@ impl AgentStore {
         self.sort();
         self.track(session.clone(), cx);
         session
+    }
+
+    /// A chat made from a thread bundle: the transcript is kept as it was, and the agent
+    /// continues from it as from a fork, since it has no saved chat of its own here.
+    pub(crate) fn import_session(
+        &mut self,
+        kind: AgentKind,
+        cwd: PathBuf,
+        project_root: Option<PathBuf>,
+        branch: Option<String>,
+        base_commit: Option<String>,
+        title: String,
+        mut entries: Vec<SerializedEntry>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let mut metadata = SessionMetadata::new(kind, cwd, self.new_chat_settings(kind, cx));
+        metadata.project_root = project_root.filter(|root| *root != metadata.cwd);
+        metadata.branch = branch;
+        metadata.base_commit = base_commit;
+        metadata.title = title;
+        metadata.fork_context = fork_context(&entries);
+        entries.push(SerializedEntry::Notice {
+            text: n!("Imported from a thread bundle.").to_string(),
+            is_error: false,
+        });
+        self.insert_session(metadata, SavedTranscript::EntriesOnly(entries), cx)
     }
 
     pub fn open_session(
@@ -3560,6 +3785,14 @@ impl AgentStore {
             .map(|session| session.update(cx, |session, cx| session.close_for_deletion(cx)))
             .unwrap_or_default();
         pending_writes.extend(self.metadata_writes.remove(id));
+        // The history ref lives in the shared repository, so the project root reaches it even
+        // after the chat's own worktree is gone.
+        let history_repository = self
+            .sessions
+            .iter()
+            .find(|metadata| metadata.id == id)
+            .filter(|metadata| metadata.cwd != metadata.project_root())
+            .map(|metadata| metadata.project_root().to_path_buf());
         self.sessions.retain(|metadata| metadata.id != id);
         if self
             .saved_messages
@@ -3571,6 +3804,14 @@ impl AgentStore {
         let id = id.to_string();
         let directory = self.directory.clone();
         cx.background_spawn(async move {
+            // Independent of the pending writes, which can wait for the agent process to exit.
+            if let Some(repository) = history_repository
+                && repository.is_dir()
+            {
+                turn_history::delete_history_ref(&repository, &id)
+                    .await
+                    .log_err();
+            }
             futures::future::join_all(pending_writes).await;
             let _guard = FILE_LOCK
                 .lock()
@@ -3578,6 +3819,7 @@ impl AgentStore {
             for path in [
                 metadata_path(&directory, &id),
                 entries_path(&directory, &id),
+                turn_history::turn_history_path(&directory, &id),
             ] {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
@@ -3640,6 +3882,7 @@ impl AgentStore {
                     errored: *errored,
                 });
             }
+            SessionEvent::Stopped => {}
             SessionEvent::NeedsInput => {
                 let id = session.read(cx).metadata.id.clone();
                 cx.emit(StoreEvent::SessionNeedsInput { id });
@@ -3754,6 +3997,18 @@ pub(crate) mod tests {
         });
         let languages = Arc::new(LanguageRegistry::test(cx.background_executor.clone()));
         cx.new(|cx| AgentStore::new(directory.into(), languages, cx))
+    }
+
+    /// A store in `directory` that [`AgentStore::global`] returns, so code that reaches the app's
+    /// store never touches the real data directory.
+    pub(crate) fn new_global_store(
+        directory: &Path,
+        cx: &mut TestAppContext,
+    ) -> Entity<AgentStore> {
+        let store = new_store(directory, cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        cx.update(|cx| cx.set_global(GlobalAgentStore(store.clone())));
+        store
     }
 
     pub(crate) fn run_until(
@@ -5527,6 +5782,32 @@ done
     }
 
     #[gpui::test]
+    async fn an_agent_that_never_starts_ends_the_turn_with_its_error(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Codex, directory.path().to_path_buf(), cx)
+        });
+        let ended = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let ended = ended.clone();
+            cx.subscribe(&session, move |_, event: &SessionEvent, _| {
+                if let SessionEvent::Finished { errored } = event {
+                    ended.borrow_mut().push(*errored);
+                }
+            })
+        });
+        session.update(cx, |session, cx| {
+            session.transcript.push_user("go".into(), Vec::new(), Vec::new());
+            session.fail_run("Codex isn't installed.".into(), cx);
+        });
+        assert_eq!(*ended.borrow(), [true], "a workflow waiting on it must not wait for ever");
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.last_error().as_deref(), Some("Codex isn't installed."));
+        });
+    }
+
+    #[gpui::test]
     async fn retrying_keeps_unrelated_errors(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = new_store(directory.path(), cx);
@@ -5789,6 +6070,72 @@ done
     }
 
     #[gpui::test]
+    async fn a_fork_from_a_turn_keeps_only_the_conversation_up_to_it(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let parent = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        parent.update(cx, |session, cx| session.send_message("scenario:happy", cx));
+        run_until(cx, |cx| parent.read_with(cx, |session, _| !session.is_working()));
+        parent.update(cx, |session, cx| session.send_message("scenario:happy again", cx));
+        run_until(cx, |cx| {
+            parent.read_with(cx, |session, _| {
+                !session.is_working()
+                    && session
+                        .entries()
+                        .iter()
+                        .filter(|entry| matches!(entry, Entry::User { .. }))
+                        .count()
+                        == 2
+            })
+        });
+        let second_user = parent.read_with(cx, |session, _| {
+            session
+                .entries()
+                .iter()
+                .rposition(|entry| matches!(entry, Entry::User { .. }))
+                .expect("second message")
+        });
+        let parent_id = session_id(&parent, cx);
+        let elsewhere = directory.path().join("forked-worktree");
+
+        let fork = store
+            .update(cx, |store, cx| {
+                store.fork_session_in(
+                    &parent_id,
+                    false,
+                    Some(ForkWorktree {
+                        path: elsewhere.clone(),
+                        branch: "forked".into(),
+                        base_commit: Some("abc123".into()),
+                        keep_entries: Some(second_user),
+                    }),
+                    cx,
+                )
+            })
+            .await
+            .expect("fork");
+
+        fork.read_with(cx, |fork, cx| {
+            let summary = summarize(fork.entries(), cx);
+            assert_eq!(summary.first().map(String::as_str), Some("user: scenario:happy"));
+            assert!(
+                !summary.iter().any(|line| line.contains("scenario:happy again")),
+                "{summary:?}"
+            );
+            assert!(summary.last().is_some_and(|last| last.starts_with("notice: Forked from")));
+            let metadata = fork.metadata();
+            assert_eq!(metadata.cwd, elsewhere);
+            assert_eq!(metadata.base_commit.as_deref(), Some("abc123"));
+            assert_eq!(metadata.branch.as_deref(), Some("forked"));
+            assert!(metadata.fork_source.is_none());
+            let context = metadata.fork_context.clone().expect("history");
+            assert!(context.contains("scenario:happy") && !context.contains("happy again"));
+        });
+    }
+
+    #[gpui::test]
     async fn forks_copy_history_and_send_it_with_their_first_message(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = new_store(directory.path(), cx);
@@ -5954,5 +6301,114 @@ done
 
     fn session_id(session: &Entity<AgentSession>, cx: &mut TestAppContext) -> String {
         session.read_with(cx, |session, _| session.metadata().id.clone())
+    }
+
+    fn git_in(directory: &Path, arguments: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
+            .args(arguments)
+            .current_dir(directory)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    }
+
+    #[gpui::test]
+    async fn a_turn_in_a_chat_worktree_records_the_files_it_changed(cx: &mut TestAppContext) {
+        let history = tempfile::tempdir().expect("temporary directory");
+        let repository = tempfile::tempdir().expect("temporary directory");
+        git_in(repository.path(), &["init", "-b", "main"]);
+        git_in(repository.path(), &["commit", "--allow-empty", "-m", "initial"]);
+        let project_root = repository.path().join("project");
+        std::fs::create_dir(&project_root).expect("project directory");
+        let store = new_store(history.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session_in(
+                AgentKind::Claude,
+                repository.path().to_path_buf(),
+                Some(project_root),
+                None,
+                None,
+                cx,
+            )
+        });
+        let id = session_id(&session, cx);
+
+        session.update(cx, |session, cx| {
+            session.send_message("scenario:interrupt", cx)
+        });
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| session.run.is_some())
+        });
+        let (_, base) = session
+            .read_with(cx, |session, _| session.turn_snapshot.clone())
+            .expect("a chat with its own worktree takes a snapshot when the turn starts");
+        base.await.expect("snapshot succeeds");
+        std::fs::write(repository.path().join("agent.txt"), "written by the agent\n")
+            .expect("file is written");
+        session.update(cx, |session, cx| session.stop(cx));
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| !session.is_working())
+        });
+        let recording = session.update(cx, |session, _| {
+            std::mem::replace(&mut session.turn_history_task, Task::ready(()))
+        });
+        recording.await;
+
+        let turns = turn_history::load_turns(history.path(), &id).expect("history loads");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].files,
+            [turn_history::FileChange {
+                path: "agent.txt".into(),
+                added: Some(1),
+                removed: Some(0),
+            }]
+        );
+
+        // The turn's commits must outlive `git gc`: a commit on a ref is reachable, a bare tree is not.
+        let reference = turn_history::history_ref(&id);
+        let git_output = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(repository.path())
+                .output()
+                .expect("git runs");
+            (output.status.success(), String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        assert_eq!(git_output(&["rev-parse", &reference]).1, turns[0].commit);
+        assert!(git_output(&["merge-base", "--is-ancestor", &turns[0].base_commit, &turns[0].commit]).0);
+        git_in(repository.path(), &["gc", "--prune=now", "--quiet"]);
+        assert!(git_output(&["cat-file", "-e", &turns[0].base_commit]).0);
+        assert!(git_output(&["cat-file", "-e", &turns[0].commit]).0);
+        assert_eq!(
+            git_output(&["show", &format!("{}:agent.txt", turns[0].commit)]).1,
+            "written by the agent"
+        );
+
+        store.update(cx, |store, cx| store.delete_session(&id, cx));
+        let mut deleted = false;
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if !git_output(&["rev-parse", "--verify", "--quiet", &reference]).0 {
+                deleted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(deleted, "the history ref was not deleted with the chat");
+    }
+
+    #[gpui::test]
+    async fn a_chat_in_its_project_root_takes_no_turn_snapshot(cx: &mut TestAppContext) {
+        let history = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(history.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, history.path().to_path_buf(), cx)
+        });
+
+        session.update(cx, |session, cx| session.begin_turn_snapshot(cx));
+
+        session.read_with(cx, |session, _| assert!(session.turn_snapshot.is_none()));
     }
 }

@@ -92,8 +92,10 @@ function GenerateLicenses {
 function BuildCrabAndItsFriends {
     Write-Output "Building Crab and its friends, for channel: $channel"
     cargo --config .cargo/bundle-config.toml build --release --package crab --package cli --package auto_update_helper --target $target
+    cargo --config .cargo/bundle-config.toml build --release --package orchestrator --bin crab-workflow --target $target
     Copy-Item -Path ".\$CargoOutDir\crab.exe" -Destination "$innoDir\Crab.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
+    Copy-Item -Path ".\$CargoOutDir\crab-workflow.exe" -Destination "$innoDir\crab-workflow.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto_update_helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
     switch ($channel) {
         "stable" {

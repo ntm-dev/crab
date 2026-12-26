@@ -45,6 +45,9 @@ pub enum IconName {
     AgentTerminal,
     AgentWidget,
     AgentWrapText,
+    AlignNodesBottom,
+    AlignNodesCenter,
+    AlignNodesTop,
     Archive,
     ArrowCircle,
     ArrowDown,
@@ -100,6 +103,7 @@ pub enum IconName {
     ActivitySearch,
     ActivitySettings,
     ActivitySourceControl,
+    ActivityWorkflow,
     Debug,
     DebugBreakpoint,
     DebugContinue,
@@ -149,6 +153,9 @@ pub enum IconName {
     FileTree,
     NewFile,
     NewFolder,
+    NodeDone,
+    NodeFailed,
+    NodeStopped,
     CollapseAll,
     Filter,
     FilterFunnel,
@@ -225,6 +232,7 @@ pub enum IconName {
     Public,
     PullRequest,
     Quote,
+    Redo,
     Regex,
     Replace,
     ReplaceAll,
@@ -281,6 +289,12 @@ pub enum IconName {
 }
 
 impl IconName {
+    /// Every icon, in declaration order. Each has a stable key (`<&'static str>::from(icon)`)
+    /// that `str::parse::<IconName>` reads back.
+    pub fn all() -> impl Iterator<Item = IconName> {
+        <Self as strum::IntoEnumIterator>::iter()
+    }
+
     /// Returns the path to this icon.
     pub fn path(&self) -> Arc<str> {
         let file_stem: &'static str = self.into();

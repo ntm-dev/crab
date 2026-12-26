@@ -293,6 +293,9 @@ async fn happy_path_normalizes_events_and_tags_subagents() {
         input_tokens: 10,
         output_tokens: 20
     }));
+    assert!(events.contains(&AgentEvent::Cost {
+        total_micro_usd: 10_000
+    }));
     assert_eq!(
         events.last(),
         Some(&AgentEvent::Done {
