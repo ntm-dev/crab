@@ -3,6 +3,7 @@
 //!
 //! macOS screens have a y axis that goes up from the bottom of the screen and
 //! an origin at the bottom left of the main display.
+#![allow(deprecated, reason = "`cocoa` is deprecated in favor of `objc2`")]
 
 mod dispatcher;
 mod display;
