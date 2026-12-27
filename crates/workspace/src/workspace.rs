@@ -1,6 +1,7 @@
 pub mod active_file_name;
 pub mod activity_bar;
 mod auxiliary_window;
+mod confirm_prompt;
 pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;
@@ -9,7 +10,6 @@ mod modal_layer;
 mod multi_workspace;
 #[cfg(test)]
 mod multi_workspace_tests;
-mod confirm_prompt;
 pub mod notifications;
 pub mod pane;
 pub mod pane_group;
@@ -17,13 +17,12 @@ pub mod path_list {
     pub use util::path_list::{PathList, SerializedPathList};
 }
 pub mod focus_follows_mouse;
+mod notifications_status;
 pub mod path_link;
 mod persistence;
 pub mod searchable;
 pub mod security_modal;
-mod notifications_status;
 mod status_bar;
-mod zoom_status;
 pub mod tasks;
 mod theme_preview;
 mod toast_layer;
@@ -31,9 +30,10 @@ mod toolbar;
 pub mod welcome;
 pub mod workspace_error;
 mod workspace_settings;
+mod zoom_status;
 
-pub use confirm_prompt::confirm_prompt;
 pub use auxiliary_window::{AuxiliaryMain, AuxiliaryWindow};
+pub use confirm_prompt::confirm_prompt;
 pub use dock::Panel;
 pub use multi_workspace::{
     MultiWorkspace, MultiWorkspaceEvent, ProjectGroup, ProjectGroupKey, RemovalIntent,
@@ -66,8 +66,8 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable, Global, HitboxBehavior, Hsla, KeyContext, Keystroke,
     ManagedView, MouseButton, PathPromptOptions, Point, PromptButton, PromptLevel, Render,
     ResizeEdge, Size, Stateful, Subscription, SystemWindowTabController, Task, TaskExt, Tiling,
-    WeakEntity, WindowBounds, WindowHandle, WindowId, WindowOptions, actions, canvas, point,
-    relative, size, transparent_black,
+    WeakEntity, WindowBounds, WindowHandle, WindowId, WindowOptions, actions, canvas, deferred,
+    point, relative, size, transparent_black,
 };
 pub use history_manager::*;
 use i18n::t;
@@ -120,14 +120,14 @@ use settings::{
 };
 
 use activity_bar::ActivityBar;
+use crab_actions::{Spawn, theme::ToggleMode};
+pub use notifications_status::NotificationsStatus;
 use sqlez::{
     bindable::{Bind, Column, StaticColumnCount},
     statement::Statement,
 };
 use status_bar::StatusBar;
 pub use status_bar::{HideStatusItem, StatusItemView, add_hide_button_entry};
-pub use notifications_status::NotificationsStatus;
-pub use zoom_status::ZoomStatus;
 use std::{
     any::TypeId,
     borrow::Cow,
@@ -167,7 +167,7 @@ pub use workspace_settings::{
     FocusFollowsMouse, RestoreOnStartupBehavior, StatusBarSettings, TabBarSettings,
     WorkspaceSettings, closing_last_window_quits_app, observe_accessible_mode,
 };
-use crab_actions::{Spawn, theme::ToggleMode};
+pub use zoom_status::ZoomStatus;
 
 use crate::{dock::PanelSizeState, item::ItemBufferKind, notifications::NotificationId};
 use crate::{
@@ -1159,7 +1159,6 @@ pub fn open_with_editor_label(editor: crab_actions::OpenWithEditor) -> SharedStr
         OpenWithEditor::Svg => t!("SVG Preview"),
         OpenWithEditor::Tabular => t!("Tabular Data Preview"),
     }
-    .into()
 }
 
 /// Registers a [ProjectItem] for the app. When opening a file, all the registered
@@ -6366,9 +6365,13 @@ impl Workspace {
                                 let id = id.clone();
                                 div()
                                     .id(("workspace-toast", index))
-                                    .on_hover(cx.listener(move |workspace, hovered: &bool, _, _| {
-                                        workspace.notifications.set_toast_hovered(&id, *hovered);
-                                    }))
+                                    .on_hover(cx.listener(
+                                        move |workspace, hovered: &bool, _, _| {
+                                            workspace
+                                                .notifications
+                                                .set_toast_hovered(&id, *hovered);
+                                        },
+                                    ))
                                     .child(notification.clone())
                                     .into_any_element()
                             }),
@@ -6636,8 +6639,7 @@ impl Workspace {
                     .user_toolchains(cx)
                     .unwrap_or_default();
 
-                let center_group =
-                    build_serialized_pane_group(&self.center.root, None, window, cx);
+                let center_group = build_serialized_pane_group(&self.center.root, None, window, cx);
                 let auxiliary_windows = self.serialize_auxiliary_windows(cx);
                 let docks = build_serialized_docks(self, window, cx);
                 let default_docks = (paths.is_empty()
@@ -7674,16 +7676,47 @@ impl Workspace {
             }
             container = match position {
                 DockPosition::Left => {
-                    let rail_on_left = self.activity_bar_side(cx)
-                        == Some(settings::ActivityBarPosition::Left);
-                    container.mb(px(4.)).when(!rail_on_left, |this| this.ml(px(4.)))
+                    let rail_on_left =
+                        self.activity_bar_side(cx) == Some(settings::ActivityBarPosition::Left);
+                    container
+                        .mb(px(4.))
+                        .when(!rail_on_left, |this| this.ml(px(4.)))
                 }
                 DockPosition::Right => container.mb(px(4.)).mr(px(4.)),
                 DockPosition::Bottom => container.mx(px(4.)).mb(px(4.)),
             };
+            for corner in self.dock_corner_handles(position, cx) {
+                container = container.relative().child(corner);
+            }
         }
 
         Some(container)
+    }
+
+    /// The corner handles that belong in the open dock at `position`.
+    fn dock_corner_handles(&self, position: DockPosition, cx: &App) -> Vec<gpui::Deferred> {
+        let resizable = |dock: &Dock| dock.visible_panel().is_some() && dock.resizable(cx);
+        let bottom_dock = self.bottom_dock.read(cx);
+        if !resizable(bottom_dock) || self.bottom_dock_maximized || self.zoomed.is_some() {
+            return Vec::new();
+        }
+        let layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+        [
+            (DockPosition::Left, &self.left_dock),
+            (DockPosition::Right, &self.right_dock),
+        ]
+        .into_iter()
+        .filter(|(side, dock)| {
+            let in_side_dock = !side_dock_runs_beside_bottom_dock(*side, layout);
+            let belongs_here = if in_side_dock {
+                position == *side
+            } else {
+                position == DockPosition::Bottom
+            };
+            belongs_here && resizable(dock.read(cx))
+        })
+        .map(|(side, _)| dock_corner_handle(side, !side_dock_runs_beside_bottom_dock(side, layout)))
+        .collect()
     }
 
     /// Returns the currently-visible major window regions ("parts"), in a stable
@@ -8447,6 +8480,73 @@ impl Render for DraggedDock {
     }
 }
 
+/// The corner where the resize handles of a side dock and of the bottom dock meet, dragged to
+/// resize both. Holds the side dock's position.
+#[derive(Clone)]
+struct DraggedDockCorner(DockPosition);
+
+impl Render for DraggedDockCorner {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+const DOCK_CORNER_SIZE: Pixels = px(12.);
+
+/// Whether the side dock runs down beside the bottom dock, rather than sitting on top of it.
+fn side_dock_runs_beside_bottom_dock(side: DockPosition, layout: BottomDockLayout) -> bool {
+    match layout {
+        BottomDockLayout::Contained => true,
+        BottomDockLayout::Full => false,
+        BottomDockLayout::LeftAligned => side == DockPosition::Right,
+        BottomDockLayout::RightAligned => side == DockPosition::Left,
+    }
+}
+
+/// The handle is placed in the dock that ends where the two meet: the bottom dock when the side
+/// dock runs beside it, otherwise the side dock sitting on top of it.
+fn dock_corner_handle(side: DockPosition, in_side_dock: bool) -> gpui::Deferred {
+    let on_left = side == DockPosition::Left;
+    deferred(
+        div()
+            .id(if on_left {
+                "left-dock-corner"
+            } else {
+                "right-dock-corner"
+            })
+            .debug_selector(move || {
+                if on_left {
+                    "left-dock-corner".into()
+                } else {
+                    "right-dock-corner".into()
+                }
+            })
+            .absolute()
+            .size(DOCK_CORNER_SIZE)
+            .map(|this| match (in_side_dock, on_left) {
+                (false, true) => this.top(px(-7.)).left(px(-6.)),
+                (false, false) => this.top(px(-7.)).right(px(-6.)),
+                (true, true) => this.bottom(px(-7.)).right(px(-7.)),
+                (true, false) => this.bottom(px(-7.)).left(px(-7.)),
+            })
+            .map(|this| {
+                if on_left {
+                    this.cursor_nesw_resize()
+                } else {
+                    this.cursor_nwse_resize()
+                }
+            })
+            .on_drag(DraggedDockCorner(side), |corner, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| corner.clone())
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .occlude(),
+    )
+    // Over the two handles it joins.
+    .with_priority(1)
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         static FIRST_PAINT: AtomicBool = AtomicBool::new(true);
@@ -8653,6 +8753,34 @@ impl Render for Workspace {
                                             };
                                             workspace.serialize_workspace(window, cx);
                                         }
+                                    },
+                                ))
+                                .on_drag_move(cx.listener(
+                                    move |workspace,
+                                          e: &DragMoveEvent<DraggedDockCorner>,
+                                          window,
+                                          cx| {
+                                        let pointer = e.event.position;
+                                        if workspace.previous_dock_drag_coordinates == Some(pointer)
+                                        {
+                                            return;
+                                        }
+                                        workspace.previous_dock_drag_coordinates = Some(pointer);
+                                        if e.drag(cx).0 == DockPosition::Left {
+                                            let width =
+                                                workspace.left_dock_size_at(pointer.x, window, cx);
+                                            workspace.resize_left_dock(width, window, cx);
+                                        } else {
+                                            let width =
+                                                workspace.right_dock_size_at(pointer.x, window, cx);
+                                            workspace.resize_right_dock(width, window, cx);
+                                        }
+                                        workspace.resize_bottom_dock(
+                                            workspace.bounds.bottom() - pointer.y,
+                                            window,
+                                            cx,
+                                        );
+                                        workspace.serialize_workspace(window, cx);
                                     },
                                 ))
                             })
@@ -10952,8 +11080,8 @@ mod tests {
     };
     use fs::FakeFs;
     use gpui::{
-        DismissEvent, Empty, EventEmitter, FocusHandle, Focusable, Render, TestAppContext,
-        UpdateGlobal, VisualTestContext, px,
+        DismissEvent, Empty, EventEmitter, FocusHandle, Focusable, Modifiers, Render,
+        TestAppContext, UpdateGlobal, VisualTestContext, px,
     };
     use project::{Project, ProjectEntryId, WorktreeId};
     use serde_json::json;
@@ -14279,6 +14407,83 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[gpui::test]
+    async fn test_dock_corner_resizes_the_side_and_bottom_docks(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            for (position, priority) in [
+                (DockPosition::Left, 100),
+                (DockPosition::Right, 101),
+                (DockPosition::Bottom, 102),
+            ] {
+                let panel = cx.new(|cx| TestPanel::new(position, priority, cx));
+                workspace.add_panel(panel, window, cx);
+                workspace.toggle_dock(position, window, cx);
+            }
+        });
+
+        let dock_sizes = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                [
+                    workspace.left_dock(),
+                    workspace.right_dock(),
+                    workspace.bottom_dock(),
+                ]
+                .map(|dock| dock.read(cx).stored_active_panel_size(window, cx))
+            })
+        };
+
+        // The side dock runs beside the bottom dock in one layout, and sits on it in the other.
+        for layout in [
+            settings::BottomDockLayout::Contained,
+            settings::BottomDockLayout::Full,
+        ] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.bottom_dock_layout = Some(layout);
+                });
+            });
+            for (corner, side, inwards) in
+                [("left-dock-corner", 0, 40.), ("right-dock-corner", 1, -40.)]
+            {
+                cx.run_until_parked();
+                let from = cx.debug_bounds(corner).map(|bounds| bounds.center());
+                let Some(from) = from else {
+                    panic!("{corner} is missing in {layout:?}");
+                };
+                let before = dock_sizes(cx);
+
+                cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+                // The first move starts the drag, the second one resizes.
+                let to = from + point(px(inwards), px(-30.));
+                cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+                cx.run_until_parked();
+
+                let after = dock_sizes(cx);
+                assert!(
+                    after[side] > before[side],
+                    "{corner} in {layout:?}: {after:?}"
+                );
+                assert!(after[2] > before[2], "{corner} in {layout:?}: {after:?}");
+            }
+        }
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("left-dock-corner").is_none());
+        assert!(cx.debug_bounds("right-dock-corner").is_none());
     }
 
     #[gpui::test]
@@ -17709,9 +17914,9 @@ mod tests {
 
     #[gpui::test]
     async fn test_toggle_theme_mode_persists_and_updates_active_theme(cx: &mut TestAppContext) {
+        use crab_actions::theme::ToggleMode;
         use settings::{ThemeName, ThemeSelection};
         use theme::SystemAppearance;
-        use crab_actions::theme::ToggleMode;
 
         init_test(cx);
 

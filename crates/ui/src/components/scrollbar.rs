@@ -77,6 +77,7 @@ where
 {
     let element_id = config.id.take().unwrap_or_else(|| caller_location.into());
     let track_color = config.track_color;
+    let thumb_colors = config.thumb_colors;
     let has_border = config.border;
     let reveal_policy = config.reveal_policy;
 
@@ -88,6 +89,7 @@ where
     state.update(cx, |state, cx| {
         state.0.update(cx, |state, _cx| {
             state.update_colors(track_color, has_border);
+            state.thumb_colors = thumb_colors;
             state.reveal_policy = reveal_policy;
         })
     });
@@ -389,6 +391,7 @@ pub struct Scrollbars<T: ScrollableHandle = ScrollHandle> {
     style: Option<ScrollbarStyle>,
     reveal_policy: ScrollbarRevealPolicy,
     track_color: Option<Hsla>,
+    thumb_colors: Option<(Hsla, Hsla)>,
     border: bool,
 }
 
@@ -417,6 +420,7 @@ impl Scrollbars {
             style: None,
             reveal_policy: ScrollbarRevealPolicy::default(),
             track_color: None,
+            thumb_colors: None,
             border: false,
         }
     }
@@ -457,6 +461,7 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
             visibility,
             get_visibility,
             track_color,
+            thumb_colors,
             border,
             style,
             reveal_policy,
@@ -469,6 +474,7 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
             tracked_entity: tracked_entity_id,
             visibility,
             track_color,
+            thumb_colors,
             border,
             get_visibility,
             style,
@@ -488,6 +494,13 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
 
     pub fn reveal_policy(mut self, reveal_policy: ScrollbarRevealPolicy) -> Self {
         self.reveal_policy = reveal_policy;
+        self
+    }
+
+    /// Colors for the thumb, at rest and while the pointer is on it, instead of the theme's,
+    /// which can be too faint to notice.
+    pub fn thumb_colors(mut self, resting: Hsla, hovered: Hsla) -> Self {
+        self.thumb_colors = Some((resting, hovered));
         self
     }
 
@@ -650,6 +663,7 @@ struct ScrollbarState<T: ScrollableHandle = ScrollHandle> {
     get_visibility: fn(&App) -> ShowScrollbar,
     visibility: Point<ReservedSpace>,
     track_color: Option<TrackColors>,
+    thumb_colors: Option<(Hsla, Hsla)>,
     reveal_policy: ScrollbarRevealPolicy,
     show_state: VisibilityState,
     style: ScrollbarStyle,
@@ -676,6 +690,7 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
                 background: color,
                 has_border: config.border,
             }),
+            thumb_colors: config.thumb_colors,
             show_behavior,
             get_visibility: config.get_visibility,
             style: config.style.unwrap_or_default(),
@@ -1471,7 +1486,11 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                         blend_color.min(blend_color.alpha(MAXIMUM_OPACITY))
                     };
 
-                    let mut thumb_color = blending_color.blend(thumb_base_color);
+                    let mut thumb_color = match state.thumb_colors {
+                        Some((_, hovered_color)) if hovered => hovered_color,
+                        Some((resting_color, _)) => resting_color,
+                        None => blending_color.blend(thumb_base_color),
+                    };
 
                     if !hovered && let Some(fade) = autohide_fade {
                         thumb_color.fade_out(fade);

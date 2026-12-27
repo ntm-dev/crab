@@ -8,8 +8,6 @@
 //! Set `SQLEZ_FORCE_SQL_CHECK=1` to keep validation on, or `SQLEZ_SKIP_SQL_CHECK=1`
 //! to turn it off on any host.
 
-use std::process::Command;
-
 /// First macOS release whose dyld rejects the sqlite-linked macro dylib.
 const FIRST_AFFECTED_MACOS_MAJOR: u32 = 27;
 
@@ -38,15 +36,10 @@ fn main() {
 }
 
 fn macos_major_version() -> Option<u32> {
-    let output = Command::new("sw_vers")
-        .arg("-productVersion")
-        .output()
-        .ok()?;
-    String::from_utf8(output.stdout)
-        .ok()?
-        .trim()
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
+    // Where `sw_vers` reads the version from.
+    let system_version =
+        std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+    let (_, value) = system_version.split_once("<key>ProductVersion</key>")?;
+    let (_, version) = value.split_once("<string>")?;
+    version.split('.').next()?.parse().ok()
 }
