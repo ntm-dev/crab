@@ -2,7 +2,8 @@ use crate::focus_follows_mouse::FocusFollowsMouse as _;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
 use crate::{
-    ActivityBarSettings, DraggedDock, Event, FocusFollowsMouse, ModalLayer, Pane, WorkspaceSettings,
+    ActivityBarSettings, DraggedDock, DraggedDockCorner, Event, FocusFollowsMouse, ModalLayer,
+    Pane, WorkspaceSettings,
 };
 use crate::{Workspace, status_bar::StatusItemView};
 use anyhow::Context as _;
@@ -532,7 +533,7 @@ impl Dock {
         self.is_open
     }
 
-    fn resizable(&self, cx: &App) -> bool {
+    pub(crate) fn resizable(&self, cx: &App) -> bool {
         !(self.zoom_layer_open || self.modal_layer.read(cx).has_active_modal())
     }
 
@@ -1368,22 +1369,23 @@ impl Render for Dock {
             let sash_color = cx.theme().colors().border_focused;
             let dragging = cx
                 .active_drag_value::<DraggedDock>()
-                .is_some_and(|dragged| dragged.0 == position);
+                .is_some_and(|dragged| dragged.0 == position)
+                || cx
+                    .active_drag_value::<DraggedDockCorner>()
+                    .is_some_and(|corner| position == DockPosition::Bottom || corner.0 == position);
             let create_resize_handle = || {
                 let dot = move || div().size(px(2.)).rounded_full().bg(grip_color);
                 let grip = match position {
-                    DockPosition::Left | DockPosition::Right => {
-                        v_flex()
-                            .absolute()
-                            .left(px(3.))
-                            .top_0()
-                            .bottom_0()
-                            .justify_center()
-                            .gap(px(3.))
-                            .child(dot())
-                            .child(dot())
-                            .child(dot())
-                    }
+                    DockPosition::Left | DockPosition::Right => v_flex()
+                        .absolute()
+                        .left(px(3.))
+                        .top_0()
+                        .bottom_0()
+                        .justify_center()
+                        .gap(px(3.))
+                        .child(dot())
+                        .child(dot())
+                        .child(dot()),
                     DockPosition::Bottom => h_flex()
                         .absolute()
                         .top(px(3.))
@@ -1397,18 +1399,12 @@ impl Render for Dock {
                 }
                 .group_hover("dock-resize-handle", |style| style.opacity(0.));
                 let sash = match position {
-                    DockPosition::Left | DockPosition::Right => div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(2.))
-                        .w(px(4.)),
-                    DockPosition::Bottom => div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(2.))
-                        .h(px(4.)),
+                    DockPosition::Left | DockPosition::Right => {
+                        div().absolute().top_0().bottom_0().left(px(2.)).w(px(4.))
+                    }
+                    DockPosition::Bottom => {
+                        div().absolute().left_0().right_0().top(px(2.)).h(px(4.))
+                    }
                 }
                 .rounded(px(2.))
                 .id("dock-resize-sash")
