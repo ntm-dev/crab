@@ -2,10 +2,11 @@
 
 # Prints the version of the next beta: X.Y.Z-beta.N.
 #
-# X.Y.Z is the version the beta is heading for. While crates/crab/Cargo.toml says 1.0.8, a
-# stable version, the first beta is 1.1.0-beta.1. Once it says 1.1.0-beta.1, the betas stay on
-# 1.1.0 until a v1.1.0 tag exists; after that they move on to 1.2.0. N is one more than the
-# highest v<X.Y.Z>-beta.<N> tag, so a beta is never numbered twice.
+# X.Y.Z is the version the beta is heading for, one patch version ahead of stable. While
+# crates/crab/Cargo.toml says 1.0.9, a stable version, the first beta is 1.0.10-beta.1. Once it
+# says 1.0.10-beta.1, the betas stay on 1.0.10 until a v1.0.10 tag exists; after that they move on
+# to 1.0.11. N is one more than the highest v<X.Y.Z>-beta.<N> tag, so a beta is never numbered
+# twice.
 #
 # Usage: script/next-beta-version
 
@@ -22,14 +23,12 @@ major=${BASH_REMATCH[1]}
 minor=${BASH_REMATCH[2]}
 patch=${BASH_REMATCH[3]}
 if [[ -z "${BASH_REMATCH[4]}" ]]; then
-  minor=$((minor + 1))
-  patch=0
+  patch=$((patch + 1))
 fi
 
 tags=$(git tag --list 'v*')
 while grep -qx "v$major.$minor.$patch" <<<"$tags"; do
-  minor=$((minor + 1))
-  patch=0
+  patch=$((patch + 1))
 done
 
 base="$major.$minor.$patch"
