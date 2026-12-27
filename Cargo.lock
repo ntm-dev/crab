@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "crab"
-version = "1.0.10-beta.1"
+version = "1.0.10-beta.2"
 dependencies = [
  "activity_indicator",
  "agent_chat",
