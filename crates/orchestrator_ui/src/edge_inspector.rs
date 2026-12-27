@@ -6,7 +6,7 @@
 use crate::{
     edit::Selection,
     inspector::field,
-    style::{CONTROL_SEPARATOR_WIDTH, INSPECTOR_PADDING, Palette},
+    style::{INSPECTOR_PADDING, Palette},
     view::DiagramView,
 };
 use editor::{Editor, EditorEvent};
@@ -97,7 +97,7 @@ impl DiagramView {
             editor.set_text(stop_when, window, cx);
             editor
         });
-        let (from, to) = (edge.from.clone(), edge.to.clone());
+        let (from, to) = (edge.from.clone(), edge.to);
         let subscription = cx.subscribe(&editor, {
             let (from, to) = (from.clone(), to.clone());
             move |view, editor, event: &EditorEvent, cx| {
@@ -191,15 +191,13 @@ impl DiagramView {
                     .child(rounds_row),
             );
         if let Some(loop_field) = &self.editing.loop_field {
-            settings = settings.child(
-                div()
-                    .debug_selector(|| "diagram-loop-stop".into())
-                    .child(field(
-                        t!("Stop early when the last task says"),
-                        &loop_field.editor,
-                        palette,
-                    )),
-            );
+            settings = settings.child(div().debug_selector(|| "diagram-loop-stop".into()).child(
+                field(
+                    t!("Stop early when the last task says"),
+                    &loop_field.editor,
+                    palette,
+                ),
+            ));
         }
         settings
     }
@@ -306,13 +304,9 @@ impl DiagramView {
         Some(
             v_flex()
                 .debug_selector(|| "diagram-edge-inspector".into())
-                .occlude()
-                .w(self.side_width())
+                .w_full()
                 .p(px(INSPECTOR_PADDING))
                 .gap(px(INSPECTOR_PADDING))
-                .bg(palette.controls_background)
-                .border(px(CONTROL_SEPARATOR_WIDTH))
-                .border_color(palette.controls_separator)
                 .child(ends)
                 .child(settings)
                 .child(
@@ -404,9 +398,18 @@ mod tests {
         let panel = cx.debug_bounds("diagram-edge-inspector").expect("panel");
         for end in ["diagram-edge-inspector-from", "diagram-edge-inspector-to"] {
             let bounds = cx.debug_bounds(end).expect(end);
-            assert!(bounds.right() <= panel.right(), "{end}: {bounds:?} in {panel:?}");
-            assert!(bounds.left() >= panel.left(), "{end}: {bounds:?} in {panel:?}");
-            assert!(bounds.size.height < panel.size.height / 2., "one line: {bounds:?}");
+            assert!(
+                bounds.right() <= panel.right(),
+                "{end}: {bounds:?} in {panel:?}"
+            );
+            assert!(
+                bounds.left() >= panel.left(),
+                "{end}: {bounds:?} in {panel:?}"
+            );
+            assert!(
+                bounds.size.height < panel.size.height / 2.,
+                "one line: {bounds:?}"
+            );
         }
     }
 
@@ -420,7 +423,10 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
         view.update(cx, |view, cx| view.select(Some(Selection::Edge(back)), cx));
         cx.run_until_parked();
-        assert!(cx.debug_bounds("diagram-edge-kind-finish").is_none(), "no kinds for a loop");
+        assert!(
+            cx.debug_bounds("diagram-edge-kind-finish").is_none(),
+            "no kinds for a loop"
+        );
         assert!(cx.debug_bounds("diagram-loop-stop").is_some());
 
         let click = |name: &'static str, cx: &mut VisualTestContext| {
@@ -446,9 +452,7 @@ mod tests {
         let editor = view.read_with(cx, |view, _| {
             view.editing.loop_field.as_ref().unwrap().editor.clone()
         });
-        cx.update(|window, cx| {
-            editor.update(cx, |editor, cx| editor.set_text("LGTM", window, cx))
-        });
+        cx.update(|window, cx| editor.update(cx, |editor, cx| editor.set_text("LGTM", window, cx)));
         cx.run_until_parked();
         assert_eq!(kind(cx), looped(2, "LGTM"));
 
@@ -456,7 +460,13 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(kind(cx), looped(2, ""), "undo takes the words back");
         let shown = view.read_with(cx, |view, cx| {
-            view.editing.loop_field.as_ref().unwrap().editor.read(cx).text(cx)
+            view.editing
+                .loop_field
+                .as_ref()
+                .unwrap()
+                .editor
+                .read(cx)
+                .text(cx)
         });
         assert_eq!(shown, "", "the field shows them gone");
     }

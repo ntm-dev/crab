@@ -3,7 +3,7 @@
 //! user's stop cut short are left out: they did not fail.
 
 use super::{clock_time, durations::empty};
-use crate::{style::Palette, view::DiagramView};
+use crate::{chrome, history::SCROLLBAR_ROOM, style::Palette, view::DiagramView};
 use agent_chat::RunHandle;
 use gpui::{SharedString, Window, px};
 use i18n::t;
@@ -52,7 +52,7 @@ impl DiagramView {
         &self,
         handle: &RunHandle,
         palette: &Palette,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let run = handle.run(cx);
@@ -117,14 +117,15 @@ impl DiagramView {
                         .color(Color::Error),
                 )
         });
-        v_flex()
+        let content = v_flex()
             .id("diagram-failures")
             .debug_selector(|| "diagram-failures".into())
-            .size_full()
-            .overflow_y_scroll()
-            .px_3()
+            .pl_3()
+            .pr(px(SCROLLBAR_ROOM))
             .py_1()
-            .children(rows)
+            .children(rows);
+        let scroll = &self.running.drawer.tab_scroll;
+        chrome::scrolled("diagram-failures-scrollbar", content, scroll, window, cx)
             .into_any_element()
     }
 }

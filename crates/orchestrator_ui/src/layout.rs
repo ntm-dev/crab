@@ -23,6 +23,9 @@ use orchestrator::LayoutAlign;
 
 pub use routing::{GridRequest, GridRoute, Side, grid_route};
 
+/// How far a route stays from the cards where there is room, so that it does not look like part
+/// of a card's border.
+const ROUTE_ROOMY_CLEARANCE: f64 = 14.;
 /// The obstacle grid search as Archify's architecture router runs it.
 const ROUTE_CLEARANCE: f64 = 2.;
 const ROUTE_MAXIMUM_OBSTACLES: f64 = 80.;
@@ -102,7 +105,12 @@ fn place_with(
 /// middle of `edge.1` (its input handle) that keeps clear of both cards and every obstacle.
 /// `None` when there is no such path, or more than 78 obstacles to search around.
 pub fn route(edge: (&Rect, &Rect), obstacles: &[Rect]) -> Option<Vec<Point>> {
-    route_sided(edge, (Position::Right, Position::Left), obstacles)
+    route_with_clearance(
+        edge,
+        (Position::Right, Position::Left),
+        obstacles,
+        ROUTE_CLEARANCE,
+    )
 }
 
 fn routing_side(position: Position) -> Side {
@@ -115,11 +123,22 @@ fn routing_side(position: Position) -> Side {
 }
 
 /// [`route`] between the handles on the sides `sides.0` of `edge.0` and `sides.1` of `edge.1`:
-/// the polyline starts and ends at those handle points.
+/// the polyline starts and ends at those handle points. Where there is room it stays further from
+/// the cards than Archify's.
 pub fn route_sided(
     edge: (&Rect, &Rect),
     sides: (Position, Position),
     obstacles: &[Rect],
+) -> Option<Vec<Point>> {
+    route_with_clearance(edge, sides, obstacles, ROUTE_ROOMY_CLEARANCE)
+        .or_else(|| route_with_clearance(edge, sides, obstacles, ROUTE_CLEARANCE))
+}
+
+fn route_with_clearance(
+    edge: (&Rect, &Rect),
+    sides: (Position, Position),
+    obstacles: &[Rect],
+    clearance: f64,
 ) -> Option<Vec<Point>> {
     let (from, to) = edge;
     let bounds = |rect: &Rect| {
@@ -153,7 +172,7 @@ pub fn route_sided(
             .collect(),
         from_side: routing_side(sides.0),
         to_side: routing_side(sides.1),
-        clearance: ROUTE_CLEARANCE,
+        clearance,
         maximum_obstacle_count: ROUTE_MAXIMUM_OBSTACLES,
         endpoint_stub: ROUTE_ENDPOINT_STUB,
         maximum_grid_nodes: ROUTE_MAXIMUM_GRID_NODES,

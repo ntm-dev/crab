@@ -58,8 +58,14 @@ pub struct BezierPath {
 pub const MIN_ZOOM: f32 = 0.2;
 pub const MAX_ZOOM: f32 = 3.0;
 const FIT_MAX_ZOOM: f32 = 1.0;
-const FIT_PADDING: f32 = 48.0;
+/// Leaves the toolbar and the status bar, which lie over the canvas, clear of the nodes.
+const FIT_PADDING: f32 = 64.0;
 const EDGE_CURVATURE: f32 = 0.25;
+/// How far the control points of a curve between two handles on the same side stand out, as a
+/// share of the distance between the handles, and the least and the most of it.
+const SAME_SIDE_BULGE: f32 = 0.25;
+const MIN_BULGE: f32 = 56.0;
+const MAX_BULGE: f32 = 140.0;
 pub(crate) const ARROW_LENGTH: f32 = 10.0;
 const ARROW_HALF_WIDTH: f32 = 5.0;
 
@@ -185,7 +191,7 @@ fn viewport_for_bounds_f64(
     ]
 }
 
-/// A viewport that shows every node with a 48 px margin, zoomed at most to 1.0.
+/// A viewport that shows every node with a [`FIT_PADDING`] margin, zoomed at most to 1.0.
 /// No nodes gives the default viewport.
 pub fn fit(nodes: &[Node], area: Size) -> Viewport {
     let Some(bounds) = nodes
@@ -582,21 +588,42 @@ pub fn connection_curve(from: &Rect, end: Point) -> [Point; 4] {
 }
 
 /// Cubic bezier control points from the handle on side `from_side` of `from` to `end`, which
-/// is entered from side `end_side`.
+/// is entered from side `end_side`. Between two handles on the same side xyflow's curve goes
+/// flat, along the edges of the cards, so there it bulges out past the outer of the two.
 pub fn sided_connection_curve(
     from: &Rect,
     from_side: Position,
     end: Point,
     end_side: Position,
 ) -> [Point; 4] {
-    let path = bezier_path(
-        handle_point(from, from_side),
-        from_side,
-        end,
-        end_side,
-        EDGE_CURVATURE,
-    );
-    [path.start, path.control_a, path.control_b, path.end]
+    let start = handle_point(from, from_side);
+    let path = bezier_path(start, from_side, end, end_side, EDGE_CURVATURE);
+    let bulge = |span: f32| (span.abs() * SAME_SIDE_BULGE).clamp(MIN_BULGE, MAX_BULGE);
+    let (control_a, control_b) = if from_side != end_side {
+        (path.control_a, path.control_b)
+    } else {
+        match end_side {
+            Position::Left | Position::Right => {
+                let out = bulge(end.y - start.y);
+                let x = if end_side == Position::Left {
+                    start.x.min(end.x) - out
+                } else {
+                    start.x.max(end.x) + out
+                };
+                (point(x, start.y), point(x, end.y))
+            }
+            Position::Top | Position::Bottom => {
+                let out = bulge(end.x - start.x);
+                let y = if end_side == Position::Top {
+                    start.y.min(end.y) - out
+                } else {
+                    start.y.max(end.y) + out
+                };
+                (point(start.x, y), point(end.x, y))
+            }
+        }
+    };
+    [path.start, control_a, control_b, path.end]
 }
 
 /// Triangle with its tip at `end`, pointing along `tangent` (any length; a zero
@@ -629,7 +656,8 @@ const CORNER_STEPS: usize = 8;
 /// repeated at the end), clockwise from the top left corner. Empty for a rectangle with no area.
 pub(crate) fn rounded_outline(bounds: &Rect, radius: f32) -> Vec<Point> {
     let Rect { origin, size } = *bounds;
-    if !(size.width > 0.) || !(size.height > 0.) {
+    let empty = |length: f32| length.is_nan() || length <= 0.;
+    if empty(size.width) || empty(size.height) {
         return Vec::new();
     }
     let radius = radius.clamp(0., size.width.min(size.height) / 2.);
@@ -671,7 +699,8 @@ pub(crate) fn dashed_outline(
     phase: f32,
 ) -> Vec<Vec<Point>> {
     let outline = rounded_outline(bounds, radius);
-    if outline.len() < 2 || !(dash > 0.) || !(gap >= 0.) || !phase.is_finite() {
+    let drawable = dash > 0. && gap >= 0. && phase.is_finite();
+    if outline.len() < 2 || !drawable {
         return Vec::new();
     }
     // The sides of the closed loop, with where each starts along it.
@@ -682,7 +711,7 @@ pub(crate) fn dashed_outline(
         sides.push((from, to, length));
         length += (to.x - from.x).hypot(to.y - from.y);
     }
-    if !(length > 0.) {
+    if length.is_nan() || length <= 0. {
         return Vec::new();
     }
     let period = dash + gap;
@@ -1120,13 +1149,13 @@ mod tests {
         let bounds = fit(
             &d.nodes,
             Size {
-                width: 496.0,
-                height: 296.0,
+                width: 528.0,
+                height: 328.0,
             },
         );
         assert_eq!(
             bounds.zoom, 1.0,
-            "400 x 200 plus 48 px margins fits 496 x 296"
+            "400 x 200 plus 64 px margins fits 528 x 328"
         );
     }
 

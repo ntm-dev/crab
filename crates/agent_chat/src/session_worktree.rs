@@ -3,6 +3,7 @@ use fs::{Fs, RemoveOptions};
 use git::repository::{CreateWorktreeTarget, RepoPath};
 use git_ui_core::{created_worktrees, worktree_names::generate_worktree_name};
 use gpui::{AsyncApp, Entity};
+use i18n::t;
 use project::{git_store::Repository, project_settings::ProjectSettings};
 use rand::Rng;
 use settings::Settings as _;
@@ -57,6 +58,7 @@ async fn create_with_rng(
                 .unwrap_or(reference)
                 .to_string()
         })
+        .chain(cx.update(|cx| crate::session::AgentStore::branches_of_chats(cx)))
         .collect();
     let existing_refs: Vec<&str> = existing_names.iter().map(String::as_str).collect();
     let branch = generate_worktree_name(&existing_refs, rng)
@@ -177,6 +179,59 @@ pub(crate) enum RemovalOutcome {
     KeptNotCreatedByCrab,
 }
 
+impl RemovalOutcome {
+    /// Why the worktree stays; `None` when it does not.
+    pub(crate) fn reason(&self) -> Option<String> {
+        match self {
+            RemovalOutcome::Removed => None,
+            RemovalOutcome::KeptUncommittedChanges => {
+                Some(t!("has uncommitted changes").to_string())
+            }
+            RemovalOutcome::KeptIgnoredFiles => Some(t!("holds files git ignores").to_string()),
+            RemovalOutcome::KeptInUse => Some(t!("in use").to_string()),
+            RemovalOutcome::KeptNotCreatedByCrab => Some(t!("not created by Crab").to_string()),
+        }
+    }
+}
+
+/// Whether what the worktree holds lets it go: [`RemovalOutcome::Removed`] when it does.
+async fn check_session_worktree(
+    repository: &Entity<Repository>,
+    worktree_path: &Path,
+    cx: &mut AsyncApp,
+) -> Result<RemovalOutcome> {
+    let Some(recorded_at) =
+        cx.update(|cx| created_worktrees::recorded_created_at(worktree_path, None, cx))
+    else {
+        return Ok(RemovalOutcome::KeptNotCreatedByCrab);
+    };
+    let fs = cx.update(|cx| <dyn Fs>::global(cx));
+    // The directory is already gone: nothing can be lost, only git's record of it and ours remain.
+    if !fs.is_dir(worktree_path).await {
+        return Ok(RemovalOutcome::Removed);
+    }
+    let current_created_at = repository
+        .update(cx, |repository, _| {
+            repository.worktree_created_at(worktree_path.to_path_buf())
+        })
+        .await
+        .context("reading the worktree creation time was canceled")??;
+    if current_created_at != Some(recorded_at) {
+        return Ok(RemovalOutcome::KeptNotCreatedByCrab);
+    }
+
+    if has_uncommitted_changes(fs.as_ref(), worktree_path).await? {
+        return Ok(RemovalOutcome::KeptUncommittedChanges);
+    }
+    if !ignored_entries(fs.as_ref(), worktree_path)
+        .await?
+        .is_empty()
+    {
+        return Ok(RemovalOutcome::KeptIgnoredFiles);
+    }
+    Ok(RemovalOutcome::Removed)
+}
+
 /// Every check that cannot be completed keeps the worktree: deleting someone's
 /// uncommitted work is worse than leaving a stale directory behind.
 pub(crate) async fn remove_session_worktree(
@@ -185,37 +240,9 @@ pub(crate) async fn remove_session_worktree(
     is_in_use: impl Fn(&mut AsyncApp) -> bool,
     cx: &mut AsyncApp,
 ) -> Result<RemovalOutcome> {
-    let Some(recorded_at) =
-        cx.update(|cx| created_worktrees::recorded_created_at(&worktree_path, None, cx))
-    else {
-        return Ok(RemovalOutcome::KeptNotCreatedByCrab);
-    };
-    let fs = cx.update(|cx| <dyn Fs>::global(cx));
-    // The directory is already gone: nothing can be lost, only git's record of it and ours remain.
-    if !fs.is_dir(&worktree_path).await {
-        if is_in_use(cx) {
-            return Ok(RemovalOutcome::KeptInUse);
-        }
-        return forget_worktree(repository, worktree_path, cx).await;
-    }
-    let current_created_at = repository
-        .update(cx, |repository, _| {
-            repository.worktree_created_at(worktree_path.clone())
-        })
-        .await
-        .context("reading the worktree creation time was canceled")??;
-    if current_created_at != Some(recorded_at) {
-        return Ok(RemovalOutcome::KeptNotCreatedByCrab);
-    }
-
-    if has_uncommitted_changes(fs.as_ref(), &worktree_path).await? {
-        return Ok(RemovalOutcome::KeptUncommittedChanges);
-    }
-    if !ignored_entries(fs.as_ref(), &worktree_path)
-        .await?
-        .is_empty()
-    {
-        return Ok(RemovalOutcome::KeptIgnoredFiles);
+    let checked = check_session_worktree(&repository, &worktree_path, cx).await?;
+    if checked != RemovalOutcome::Removed {
+        return Ok(checked);
     }
     // The checks above are asynchronous: a chat may have started in this worktree meanwhile.
     if is_in_use(cx) {
@@ -243,9 +270,9 @@ async fn forget_worktree(
 }
 
 /// An orphan is a worktree Crab created (registry record) that no chat uses any more, for example
-/// after a crash between deleting a chat and removing its worktree. Each candidate goes through
-/// the same safety checks as a normal removal, so work in progress is never deleted.
-pub(crate) async fn remove_orphaned_session_worktrees(
+/// after a crash between deleting a chat and removing its worktree. Each comes with what
+/// [`remove_session_worktree`] would do with it now.
+pub(crate) async fn orphaned_session_worktrees(
     repository: Entity<Repository>,
     is_in_use: impl Fn(&mut AsyncApp, &Path) -> bool,
     cx: &mut AsyncApp,
@@ -262,13 +289,7 @@ pub(crate) async fn remove_orphaned_session_worktrees(
         if !created_by_crab || is_in_use(cx, &path) {
             continue;
         }
-        let outcome = remove_session_worktree(
-            repository.clone(),
-            path.clone(),
-            |cx| is_in_use(cx, &path),
-            cx,
-        )
-        .await?;
+        let outcome = check_session_worktree(&repository, &path, cx).await?;
         results.push((path, outcome));
     }
     Ok(results)
@@ -286,11 +307,36 @@ mod tests {
     use std::{path::Path, sync::Arc};
     use util::path;
 
+    /// Removes the orphans the way the command to clean up does once the user agreed.
+    async fn remove_orphaned_session_worktrees(
+        repository: Entity<Repository>,
+        is_in_use: impl Fn(&mut AsyncApp, &Path) -> bool,
+        cx: &mut AsyncApp,
+    ) -> Result<Vec<(PathBuf, RemovalOutcome)>> {
+        let mut results = Vec::new();
+        for (path, checked) in
+            orphaned_session_worktrees(repository.clone(), &is_in_use, cx).await?
+        {
+            let outcome = remove_session_worktree(
+                repository.clone(),
+                path.clone(),
+                |cx| is_in_use(cx, &path),
+                cx,
+            )
+            .await?;
+            assert_eq!(checked, outcome, "the check says what the removal does");
+            results.push((path, outcome));
+        }
+        Ok(results)
+    }
+
     fn init_test(cx: &mut TestAppContext) {
         zlog::init_test();
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
+            // Tests share one database otherwise, and their worktrees can have the same path.
+            cx.set_global(db::AppDatabase::test_new());
             ProjectSettings::register(cx);
         });
     }
@@ -496,15 +542,7 @@ mod tests {
         cx.executor().allow_parking();
         let directory = tempfile::tempdir().expect("temporary directory");
         let root = directory.path().canonicalize().expect("canonical path");
-        let git = |arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
-                .args(arguments)
-                .current_dir(&root)
-                .output()
-                .expect("git runs");
-            assert!(output.status.success(), "git {arguments:?}: {output:?}");
-        };
+        let git = |arguments: &[&str]| crate::turn_history::tests::git(&root, arguments);
         git(&["init", "-b", "main"]);
         std::fs::write(root.join(".gitignore"), "target/\n").expect("gitignore is written");
         git(&["add", ".gitignore"]);
@@ -602,13 +640,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let root = directory.path().canonicalize().expect("canonical path");
         let git = |arguments: &[&str], working_directory: &Path| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
-                .args(arguments)
-                .current_dir(working_directory)
-                .output()
-                .expect("git runs");
-            assert!(output.status.success(), "git {arguments:?}: {output:?}");
+            crate::turn_history::tests::git(working_directory, arguments)
         };
         git(&["init", "-b", "main"], &root);
         git(&["commit", "--allow-empty", "-m", "initial"], &root);

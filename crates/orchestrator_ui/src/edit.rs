@@ -30,6 +30,14 @@ pub(crate) const MESSAGE_TIMEOUT: Duration = Duration::from_secs(4);
 /// The id a new node starts from; [`Diagram::add_node`] adds a number when it is taken.
 pub(crate) const NEW_NODE_ID: &str = "task";
 
+/// What a new node is to a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeRole {
+    Task,
+    Coordinator,
+    Integrator,
+}
+
 /// What is selected in a diagram: a node or an edge.
 #[derive(Clone, Debug)]
 pub enum Selection {
@@ -206,8 +214,10 @@ pub(crate) struct Editing {
     pub(crate) hover: Option<(String, Position)>,
     /// The node whose resize grip the pointer is on.
     pub(crate) grip_hover: Option<String>,
-    /// Whether the settings popover under the toolbar is open.
+    /// Whether the settings are open in the sidebar.
     pub(crate) settings_open: bool,
+    /// The width of the sidebar and where it is scrolled to.
+    pub(crate) sidebar: crate::toolbar::Sidebar,
     /// The color picker that is open under a swatch of the settings or the inspector.
     pub(crate) picker: Option<OpenPicker>,
     /// The icon grid under the inspector's icon button, while it is open: where its button and
@@ -226,8 +236,6 @@ pub(crate) struct Editing {
     /// What a node can choose for each enabled agent: its permissions, models, efforts and
     /// options, for the chips under the inspector's prompt.
     pub(crate) catalog: Vec<agent_chat::WorkflowAgent>,
-    /// How wide the toolbar was last drawn: the panels under it take its width.
-    pub(crate) toolbar_width: Rc<Cell<Pixels>>,
     /// Whether the mini map is hidden, leaving the button that shows it (see [`crate::minimap`]).
     pub(crate) minimap_hidden: bool,
     /// Where the mini map was last drawn, to read a press in it.
@@ -379,12 +387,8 @@ impl DiagramView {
         }
     }
 
-    /// Selects a node, an edge or nothing. Selecting something opens its inspector, which takes
-    /// the place of the run history: the history closes.
+    /// Selects a node, an edge or nothing. Selecting something opens its inspector.
     pub(crate) fn select(&mut self, selection: Option<Selection>, cx: &mut Context<Self>) {
-        if selection.is_some() {
-            self.close_history(cx);
-        }
         if self.editing.selection != selection {
             self.editing.selection = selection;
             self.editing.history.break_merge();
@@ -446,13 +450,25 @@ impl DiagramView {
 
     /// Adds a node with its top left corner at `origin`, in world units, and selects it.
     pub(crate) fn add_node_at(&mut self, origin: Point, cx: &mut Context<Self>) {
-        let title = new_node_title(&self.diagram);
+        self.add_node_as(NodeRole::Task, origin, cx);
+    }
+
+    /// Like [`Self::add_node_at`], for a node with `role` in the run, as one undo step. The
+    /// caller sees to it that no other node has that role.
+    pub(crate) fn add_node_as(&mut self, role: NodeRole, origin: Point, cx: &mut Context<Self>) {
+        let title = match role {
+            NodeRole::Task => new_node_title(&self.diagram),
+            NodeRole::Coordinator => t!("Coordinator").to_string(),
+            NodeRole::Integrator => t!("Integrator").to_string(),
+        };
         // The id comes from a fixed ASCII base; the title is the user's language.
         let id = self.edit(
             |diagram| {
                 let id = diagram.add_node(NEW_NODE_ID, origin.x, origin.y);
                 if let Some(node) = diagram.nodes.iter_mut().find(|node| node.id == id) {
                     node.title = title;
+                    node.coordinator = role == NodeRole::Coordinator;
+                    node.integrator = role == NodeRole::Integrator;
                 }
                 id
             },
@@ -941,8 +957,11 @@ impl DiagramView {
                             )
                             .ok();
                             if kind.is_loop()
-                                && let Some(edge) =
-                                    self.diagram.edges.iter().find(|edge| edge.joins(&from, &to))
+                                && let Some(edge) = self
+                                    .diagram
+                                    .edges
+                                    .iter()
+                                    .find(|edge| edge.joins(&from, &to))
                             {
                                 let edge = edge.clone();
                                 self.select(Some(Selection::Edge(edge)), cx);
@@ -1016,14 +1035,10 @@ impl DiagramView {
         };
         let view = self.diagram.viewport;
         let node = self.diagram.nodes.iter().find(|node| &node.id == from)?;
-        let end_side = drop_target_at(&self.diagram, &view, *cursor)
-            .map_or(side.opposite(), |(_, side)| side);
-        let curve = sided_connection_curve(
-            &node_rect(node),
-            *side,
-            to_world(&view, *cursor),
-            end_side,
-        );
+        let end_side =
+            drop_target_at(&self.diagram, &view, *cursor).map_or(side.opposite(), |(_, side)| side);
+        let curve =
+            sided_connection_curve(&node_rect(node), *side, to_world(&view, *cursor), end_side);
         Some(curve.map(|world| to_screen(&view, world)))
     }
 
@@ -1061,7 +1076,6 @@ impl DiagramView {
             "escape" if !modifiers.modified() && self.editing.settings_open => {
                 self.close_settings(cx)
             }
-            "escape" if !modifiers.modified() && self.history_open() => self.close_history(cx),
             "escape" if !modifiers.modified() && self.viewing() => self.stop_viewing(cx),
             // Undo and redo do nothing while a past run is looked at; deleting neither.
             _ if self.viewing() => return,
@@ -1196,13 +1210,14 @@ mod tests {
         let button = cx
             .debug_bounds("diagram-empty-add-node")
             .expect("the add button");
+        // Before the click: the new node's inspector then takes its width off the view.
+        let area = view.read_with(cx, |view, _| view.bounds.get().size);
         cx.simulate_click(button.center(), Modifiers::none());
         cx.run_until_parked();
 
         let shown = diagram_of(&view, cx);
         assert_eq!(shown.nodes.len(), 1);
         let node = &shown.nodes[0];
-        let area = view.read_with(cx, |view, _| view.bounds.get().size);
         assert!(area.width > px(0.), "the view was drawn");
         let middle = to_world(
             &shifted,
@@ -1449,7 +1464,9 @@ mod tests {
             let (width, height) = plan_size(&diagram_of(&view, cx));
             let size = (width.expect("sized"), height.expect("sized"));
             // Every line of the prompt is drawn: the card asks for as many as it wraps to.
-            let prompt = cx.debug_bounds("diagram-node-prompt-plan").expect("prompt drawn");
+            let prompt = cx
+                .debug_bounds("diagram-node-prompt-plan")
+                .expect("prompt drawn");
             let card = cx.debug_bounds("diagram-node-plan").unwrap();
             assert!(prompt.bottom() <= card.bottom(), "{prompt:?} in {card:?}");
             size
@@ -1458,7 +1475,10 @@ mod tests {
         // A long prompt that fits under the card's width makes it taller, not wider.
         let (width, height) = fitted(cx);
         assert_eq!(width, NODE_SIZE.width, "as wide as it was");
-        assert!(height > NODE_SIZE.height, "taller to show it whole: {height}");
+        assert!(
+            height > NODE_SIZE.height,
+            "taller to show it whole: {height}"
+        );
         assert!(height <= MAX_NODE_HEIGHT);
 
         // One undo step back to the size it had.
@@ -1466,14 +1486,20 @@ mod tests {
         assert_eq!(plan_size(&diagram_of(&view, cx)), (None, None));
 
         // Short lines: narrower, as wide as the longest, and a line of the card for each.
-        let lines = ["Read the issue.", "Write the plan.", "List the risks.", "Ask for review."];
+        let lines = [
+            "Read the issue.",
+            "Write the plan.",
+            "List the risks.",
+            "Ask for review.",
+        ];
         set_prompt(lines.join("\n"), cx);
         let (width, height) = fitted(cx);
         assert!(width < NODE_SIZE.width, "narrower: {width}");
         assert!(height > NODE_SIZE.height, "taller: {height}");
         let prompt = cx.debug_bounds("diagram-node-prompt-plan").unwrap();
         assert!(
-            f32::from(prompt.size.height) >= 4. * crate::style::NODE_SUBTITLE_LINE_HEIGHT - 1.,
+            f32::from(prompt.size.height)
+                >= 4. * cx.update(|_, cx| crate::style::NodeText::of(cx).small_line) - 1.,
             "each line on its own: {prompt:?}"
         );
         view.update(cx, |view, cx| view.undo(cx));
@@ -1608,10 +1634,7 @@ mod tests {
         assert!(!shown(cx, "diagram-handle-build-in"));
         let bounds = cx.debug_bounds("diagram-handle-plan-out").unwrap();
         let origin = view.read_with(cx, |view, _| view.bounds.get().origin);
-        assert_eq!(
-            bounds.center() - origin,
-            gpui::point(px(out.0), px(out.1))
-        );
+        assert_eq!(bounds.center() - origin, gpui::point(px(out.0), px(out.1)));
 
         // The middle of the body shows none.
         cx.simulate_mouse_move(at(out.0 - 120., out.1), None, none);
@@ -1834,7 +1857,9 @@ mod tests {
         let from = side_handle(&diagram, "plan", Position::Bottom);
         let (_view, cx, _disk, _directory) = open(diagram, cx);
         let none = Modifiers::none();
-        let shown = |cx: &mut VisualTestContext, name: &str| cx.debug_bounds(name.to_string().leak()).is_some();
+        let shown = |cx: &mut VisualTestContext, name: &str| {
+            cx.debug_bounds(name.to_string().leak()).is_some()
+        };
 
         cx.simulate_mouse_down(at(from.0, from.1), MouseButton::Left, none);
         cx.simulate_mouse_move(at(700., 250.), MouseButton::Left, none);
@@ -1842,7 +1867,10 @@ mod tests {
         // The node it comes from shows the handle it left by, the other node all four.
         assert!(shown(cx, "diagram-handle-plan-bottom"));
         for other in ["top", "in", "out"] {
-            assert!(!shown(cx, &format!("diagram-handle-plan-{other}")), "{other}");
+            assert!(
+                !shown(cx, &format!("diagram-handle-plan-{other}")),
+                "{other}"
+            );
         }
         for side in ["top", "bottom", "in", "out"] {
             assert!(shown(cx, &format!("diagram-handle-build-{side}")), "{side}");
@@ -1979,7 +2007,10 @@ mod tests {
         drag(from, &[(300., 150.), to], cx);
         assert_eq!(diagram_of(&view, cx).edges.len(), 2, "no edge was added");
         let message = view.read_with(cx, |view, _| view.message().cloned());
-        assert_eq!(message.as_deref(), Some("Those tasks are already connected."));
+        assert_eq!(
+            message.as_deref(),
+            Some("Those tasks are already connected.")
+        );
         assert!(
             cx.debug_bounds("diagram-connect-message").is_some(),
             "the message is drawn"
@@ -2135,8 +2166,8 @@ mod tests {
         view.update(cx, |view, cx| view.undo(cx));
         let shown = diagram_of(&view, cx);
         assert_eq!(
-            (shown.nodes.clone(), shown.settings.clone()),
-            (moved.nodes.clone(), moved.settings.clone()),
+            (shown.nodes, shown.settings),
+            (moved.nodes.clone(), moved.settings),
             "the settings change went first"
         );
         view.update(cx, |view, cx| view.undo(cx));

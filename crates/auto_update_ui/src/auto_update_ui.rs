@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use auto_update::{AutoUpdater, release_notes_url};
+use auto_update::{AutoUpdater, choose_update_channel, release_notes_url, release_page_url};
 use gpui::{
     App, DismissEvent, EventEmitter, FocusHandle, Focusable, TaskExt, Window, actions,
     prelude::*,
@@ -8,6 +8,7 @@ use gpui::{
 use i18n::t;
 use release_channel::ReleaseChannel;
 use semver::Version;
+use settings::UpdateChannel;
 use ui::{AnnouncementToast, ListBulletItem, prelude::*};
 use workspace::{
     Workspace,
@@ -36,6 +37,9 @@ fn notify_on_new_version(cx: &mut App) {
     cx.subscribe(&updater, |_, event, cx| match event {
         auto_update::AutoUpdaterEvent::UpToDate { version } => {
             show_up_to_date_notification(version.clone(), cx);
+        }
+        auto_update::AutoUpdaterEvent::BetaAvailable { version } => {
+            show_beta_notification(version.clone(), cx);
         }
     })
     .detach();
@@ -68,6 +72,35 @@ fn show_up_to_date_notification(version: Version, cx: &mut App) {
                 version = version
             );
             cx.new(|cx| MessageNotification::new(message, cx).show_suppress_button(false))
+        },
+    );
+}
+
+struct BetaNotification;
+
+fn show_beta_notification(version: Version, cx: &mut App) {
+    let app_name = ReleaseChannel::global(cx).display_name();
+    show_app_notification(
+        NotificationId::unique::<BetaNotification>(),
+        cx,
+        move |cx| {
+            let message = t!(
+                "{app_name} {version} is available as a beta, with features that are still being tested.",
+                app_name = app_name,
+                version = version
+            );
+            let release_page = release_page_url(&version);
+            cx.new(|cx| {
+                MessageNotification::new(message, cx)
+                    .primary_message(t!("Try the Beta"))
+                    .primary_on_click(|_, cx| {
+                        choose_update_channel(UpdateChannel::Beta, cx);
+                        cx.emit(DismissEvent);
+                    })
+                    .secondary_message(t!("What's Different from Stable"))
+                    .secondary_on_click(move |_, cx| cx.open_url(&release_page))
+                    .show_suppress_button(false)
+            })
         },
     );
 }
@@ -241,7 +274,6 @@ fn show_update_notification(cx: &mut App) {
     };
 
     let mut version = updater.read(cx).current_version();
-    version.pre = semver::Prerelease::EMPTY;
     version.build = semver::BuildMetadata::EMPTY;
     let app_name = ReleaseChannel::global(cx).display_name();
 

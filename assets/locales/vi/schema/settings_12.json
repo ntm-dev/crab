@@ -17,6 +17,7 @@
   "Indicates that something is deliberately ignored, such as a file or operation ignored by Git.": "Biểu thị thứ bị cố ý bỏ qua, như tệp hoặc thao tác bị Git bỏ qua.",
   "Indicates that something no longer exists, like a deleted file.": "Biểu thị thứ không còn tồn tại, như tệp đã bị xóa.",
   "Inlay hint related settings.": "Cài đặt liên quan đến gợi ý nội dòng.",
+  "Remove the git worktrees of a workflow's finished tasks when it ends. Their work is saved first.\n\nDefault: true": "Xóa git worktree của các tác vụ đã xong khi workflow kết thúc. Phần việc được lưu trước khi xóa.\n\nMặc định: true",
   "Keep the computer from going to sleep while an agent is working.\n\nDefault: true": "Ngăn máy tính chuyển sang chế độ ngủ khi tác tử đang làm việc.\n\nMặc định: true",
   "Keymap configuration consisting of sections. Each section may have a context predicate which\ndetermines whether its bindings are used.": "Cấu hình bản đồ phím gồm các phần. Mỗi phần có thể có một điều kiện ngữ cảnh\nquyết định các phím tắt của nó có được dùng hay không.",
   "Keymap section which binds keystrokes to actions.": "Phần bản đồ phím gán tổ hợp phím cho các hành động.",

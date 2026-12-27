@@ -344,24 +344,10 @@ fn import_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn git(directory: &Path, arguments: &[&str]) {
-        let output = std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(arguments)
-            .current_dir(directory)
-            .output()
-            .expect("git runs");
-        assert!(output.status.success(), "{arguments:?}: {output:?}");
-    }
+    use crate::turn_history::tests::git;
 
     fn head(directory: &Path) -> String {
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(directory)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        git(directory, &["rev-parse", "HEAD"])
     }
 
     fn user(text: &str, undelivered: bool) -> SerializedEntry {

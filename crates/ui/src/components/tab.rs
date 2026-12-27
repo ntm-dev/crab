@@ -1,4 +1,4 @@
-use gpui::{AnyElement, IntoElement, Stateful};
+use gpui::{AnyElement, Canvas, Hsla, IntoElement, PathBuilder, Stateful, canvas, point};
 use smallvec::SmallVec;
 
 use crate::prelude::*;
@@ -17,6 +17,7 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
+    at_start: bool,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
     end_slot: Option<AnyElement>,
@@ -31,11 +32,18 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
+            at_start: false,
             close_side: TabCloseSide::End,
             start_slot: None,
             end_slot: None,
             children: SmallVec::new(),
         }
+    }
+
+    /// Whether the tab starts at the left edge of its bar, with nothing before it.
+    pub fn at_start(mut self, at_start: bool) -> Self {
+        self.at_start = at_start;
+        self
     }
 
     pub fn close_side(mut self, close_side: TabCloseSide) -> Self {
@@ -93,15 +101,11 @@ impl RenderOnce for Tab {
             colors.text_muted
         };
         let selected_background = colors.tab_active_background;
+        let border = colors.border_variant;
         let hover_background = colors.element_hover;
 
         let has_end_slot = self.end_slot.is_some();
-        let slot_layer = || {
-            h_flex()
-                .absolute()
-                .inset_0()
-                .justify_center()
-        };
+        let slot_layer = || h_flex().absolute().inset_0().justify_center();
         let slot = h_flex()
             .relative()
             .flex_none()
@@ -126,38 +130,21 @@ impl RenderOnce for Tab {
             .children(self.children);
 
         let selected = self.selected;
+        let at_start = self.at_start;
         let inner = h_flex()
             .relative()
             .h(if selected {
-                crate::scaled_px(26.)
+                crate::scaled_px(28.)
             } else {
                 crate::scaled_px(24.)
             })
             .flex_1()
             .min_w_0()
             .items_center()
-            .pl(px(10.))
-            .pr(px(5.))
+            .pl(if at_start { px(10.) } else { px(4.) })
+            .pr(px(2.))
             .gap(px(3.))
             .overflow_hidden()
-            .map(|this| {
-                if selected {
-                    this.rounded_t(px(4.))
-                        .bg(selected_background)
-                        .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(1.))
-                            .bg(colors.tab_active_foreground),
-                    )
-                } else {
-                    this.rounded(px(4.))
-                        .group_hover("", |style| style.bg(hover_background))
-                }
-            })
             .map(|this| match self.close_side {
                 TabCloseSide::End => this.child(content).child(slot),
                 TabCloseSide::Start => this.child(slot).child(content),
@@ -165,20 +152,116 @@ impl RenderOnce for Tab {
 
         self.div
             .group("")
+            .relative()
             .flex()
             .flex_none()
             .h(crate::scaled_px(28.))
+            // Every tab leaves room for the feet, so selecting one does not move the others.
+            .pr(TAB_FLARE)
+            .when(!at_start, |this| this.pl(TAB_FLARE))
             .text_color(text_color)
             .cursor_pointer()
             .map(|this| {
                 if selected {
-                    this.items_end()
+                    // Its top line goes a pixel past the bar, so the border above is that line.
+                    this.items_end().child(
+                        round_out_tab(
+                            selected_background,
+                            border,
+                            TAB_FLARE,
+                            at_start.then_some(TAB_FLARE),
+                        )
+                        .top(px(-1.)),
+                    )
                 } else {
-                    this.items_center()
+                    // A layer of its own: the tab's own background is taken by drags over it.
+                    this.items_center().child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded_t(TAB_FLARE)
+                            .group_hover("", |style| style.bg(hover_background)),
+                    )
                 }
             })
             .child(inner)
     }
+}
+
+const TAB_FLARE: Pixels = px(6.);
+
+/// The shape behind a selected tab: rounded at the top, and curving outwards at the bottom into
+/// what the tab shows. It fills the tab, whose sides stand `radius` in from either edge, the
+/// feet taking the room outside them.
+///
+/// A tab at the start of its bar has no left foot: its left side lies a pixel outside it, so the
+/// border around the bar is that side. `start_corner` is then the radius of its top left corner,
+/// which has to follow whatever rounded corner surrounds the bar there.
+pub fn round_out_tab(
+    fill: Hsla,
+    border: Hsla,
+    radius: Pixels,
+    start_corner: Option<Pixels>,
+) -> Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let half = px(0.5);
+            let right = bounds.right();
+            let (top, bottom) = (bounds.top() + half, bounds.bottom() - half);
+            let (left, inner_left) = if start_corner.is_some() {
+                let edge = bounds.left() - half;
+                (edge, edge)
+            } else {
+                (bounds.left(), bounds.left() + radius)
+            };
+            let inner_right = right - radius;
+            let outline = |path: &mut PathBuilder| {
+                if start_corner == Some(px(0.)) {
+                    path.move_to(point(left, bounds.bottom()));
+                    path.line_to(point(left, top));
+                } else if let Some(corner) = start_corner {
+                    path.move_to(point(left, bounds.bottom()));
+                    path.line_to(point(left, top + corner));
+                    // A true arc: a curve would stick out past the rounded border.
+                    path.arc_to(
+                        point(corner, corner),
+                        px(0.),
+                        false,
+                        true,
+                        point(left + corner, top),
+                    );
+                } else {
+                    path.move_to(point(left, bottom));
+                    path.curve_to(
+                        point(inner_left, bottom - radius),
+                        point(inner_left, bottom),
+                    );
+                    path.line_to(point(inner_left, top + radius));
+                    path.curve_to(point(inner_left + radius, top), point(inner_left, top));
+                }
+                path.line_to(point(inner_right - radius, top));
+                path.curve_to(point(inner_right, top + radius), point(inner_right, top));
+                path.line_to(point(inner_right, bottom - radius));
+                path.curve_to(point(right, bottom), point(inner_right, bottom));
+            };
+            let mut area = PathBuilder::fill();
+            outline(&mut area);
+            area.line_to(point(right, bounds.bottom()));
+            area.line_to(point(left, bounds.bottom()));
+            area.close();
+            if let Ok(area) = area.build() {
+                window.paint_path(area, fill);
+            }
+            let mut line = PathBuilder::stroke(px(1.));
+            outline(&mut line);
+            if let Ok(line) = line.build() {
+                window.paint_path(line, border);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 impl Component for Tab {

@@ -757,6 +757,12 @@ impl Diagram {
                 y = y.max(node.y + height + ROW_GAP);
             }
         }
+        // Out of the bottom when the task is lower: the arrow turns back to the coordinator once
+        // the task ends, and its head would sit on the arrows leaving the right side.
+        let coordinator_side = anchors
+            .iter()
+            .all(|node| node.y + node.size().1 <= y)
+            .then_some(Side::Bottom);
         self.nodes.push(Node {
             id: task.id.clone(),
             title: title.to_string(),
@@ -781,7 +787,10 @@ impl Diagram {
             kind,
         };
         if task.depends_on.is_empty() {
-            self.edges.push(edge(coordinator, EdgeKind::AfterFinish));
+            self.edges.push(Edge {
+                from_side: coordinator_side,
+                ..edge(coordinator, EdgeKind::AfterFinish)
+            });
         }
         for dependency in &task.depends_on {
             self.edges.push(edge(dependency, EdgeKind::AfterSuccess));
@@ -976,6 +985,8 @@ mod tests {
         assert_eq!(kind_of(&b, "one"), Some(EdgeKind::AfterSuccess));
         assert_eq!(kind_of(&lead, "one"), None);
         assert_eq!(kind_of(&lead, "three"), Some(EdgeKind::AfterFinish));
+        let given = diagram.edges.iter().find(|edge| edge.to == "three").unwrap();
+        assert_eq!(given.from_side, Some(Side::Bottom), "clear of the arrows on the right");
     }
 
     #[test]

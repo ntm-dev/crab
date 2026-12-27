@@ -170,6 +170,10 @@ pub(crate) struct ResultFrame {
     pub model_usage: std::collections::BTreeMap<String, Value>,
     #[serde(default)]
     pub subtype: String,
+    /// Set with the subtype "success" too, when the API refused the request (an unknown model, a
+    /// used up limit): `result` then says why.
+    #[serde(default)]
+    pub is_error: bool,
     #[serde(default)]
     pub result: Option<String>,
     #[serde(default)]

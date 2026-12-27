@@ -1,0 +1,17 @@
+# The `block` crate by Steven Sheldon (http://github.com/SSheldon/rust-block), which is not
+# maintained any more. `metal` and `core-graphics2` depend on it, and Rust is going to reject the
+# published code, because it declares a static of a type that has no values.
+[package]
+name = "block"
+version = "0.1.6"
+authors = ["Steven Sheldon"]
+description = "Rust interface for Apple's C language extension of blocks."
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/block.rs"

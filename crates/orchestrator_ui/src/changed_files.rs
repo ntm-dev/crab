@@ -1,16 +1,55 @@
-//! The files a finished task changed, listed in the inspector under its result: each with the
-//! lines it added and removed. A press on one opens what the task changed in it, in a tab.
+//! The files a finished task changed, listed in the inspector under its result, and those the
+//! whole run changed, in the results drawer: each with the lines added and removed and git's
+//! letter for what happened to it, its name in the color git shows that in. A press on one opens
+//! what changed in it, in a tab.
 
-use crate::{style::Palette, view::DiagramView};
-use agent_chat::ChangedFile;
-use gpui::{Context, Div, ElementId, SharedString, Window};
+use crate::{chrome, history::SCROLLBAR_ROOM, style::Palette, view::DiagramView};
+use agent_chat::{ChangedFile, FileStatus};
+use gpui::{Context, Div, ElementId, SharedString, Stateful, Task, Window};
 use i18n::t;
 use orchestrator::TaskResult;
-use ui::prelude::*;
+use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
 
 /// The height of a row of the list.
 const ROW_HEIGHT: f32 = 22.;
+
+/// The files the run shown changed.
+pub(crate) struct RunFiles {
+    /// The results they are of, to read them again once another task finishes.
+    commits: Vec<String>,
+    /// Each with the result its diff opens from; `None` while they are read for the first time.
+    files: Option<Result<Vec<(ChangedFile, TaskResult)>, SharedString>>,
+    _reading: Task<()>,
+}
+
+/// The lines added and removed, or that the file is not text.
+fn line_counts(added: Option<u32>, removed: Option<u32>) -> Vec<Label> {
+    match (added, removed) {
+        (Some(added), Some(removed)) => vec![
+            Label::new(format!("+{added}"))
+                .size(LabelSize::XSmall)
+                .color(Color::Created),
+            Label::new(format!("\u{2212}{removed}"))
+                .size(LabelSize::XSmall)
+                .color(Color::Deleted),
+        ],
+        _ => vec![
+            Label::new(t!("binary"))
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+        ],
+    }
+}
+
+/// Git's letter for what happened to a file, the color it is shown in, and what it means.
+fn status_mark(status: FileStatus) -> (&'static str, Color, SharedString) {
+    match status {
+        FileStatus::Added => ("A", Color::Created, t!("Added file")),
+        FileStatus::Modified => ("M", Color::Modified, t!("Modified file")),
+        FileStatus::Deleted => ("D", Color::Deleted, t!("Deleted file")),
+    }
+}
 
 impl DiagramView {
     /// The result of task `id` in the run shown, when it finished.
@@ -51,6 +90,157 @@ impl DiagramView {
             })
             .detach();
         }
+    }
+
+    /// Reads the files the run shown changed while the results drawer is open, and again
+    /// whenever its results are others.
+    pub(crate) fn sync_run_files(&mut self, cx: &mut Context<Self>) {
+        if !self.drawer_open() {
+            return;
+        }
+        let Some(handle) = self.run_handle() else {
+            self.running.run_files = None;
+            return;
+        };
+        let run = handle.run(cx);
+        let commits: Vec<String> = run
+            .states
+            .values()
+            .filter_map(|state| Some(state.result.as_ref()?.commit.clone()))
+            .collect();
+        if self
+            .running
+            .run_files
+            .as_ref()
+            .is_some_and(|read| read.commits == commits)
+        {
+            return;
+        }
+        let reading = agent_chat::run_changed_files(run, cx);
+        // The run's files so far stay in sight while they are read again; another run's do not.
+        let files = self
+            .running
+            .run_files
+            .take()
+            .filter(|read| read.commits.iter().any(|commit| commits.contains(commit)))
+            .and_then(|read| read.files);
+        let _reading = cx.spawn(async move |this, cx| {
+            let files = reading
+                .await
+                .map_err(|error| SharedString::from(format!("{error:#}")));
+            this.update(cx, |this, cx| {
+                if let Some(read) = this.running.run_files.as_mut() {
+                    read.files = Some(files);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.running.run_files = Some(RunFiles {
+            commits,
+            files,
+            _reading,
+        });
+    }
+
+    /// How many files the run shown changed, once read.
+    pub(crate) fn run_file_count(&self) -> Option<usize> {
+        let files = self.running.run_files.as_ref()?.files.as_ref()?;
+        files.as_ref().ok().map(Vec::len)
+    }
+
+    /// The names of the tasks of the run shown that changed file `path`.
+    fn tasks_that_changed(&self, path: &str, cx: &App) -> Vec<SharedString> {
+        let Some(handle) = self.run_handle() else {
+            return Vec::new();
+        };
+        let run = handle.run(cx);
+        run.workflow
+            .tasks
+            .iter()
+            .filter(|task| {
+                run.states
+                    .get(&task.id)
+                    .and_then(|state| state.result.as_ref())
+                    .and_then(|result| self.running.changed_files.get(&result.commit)?.as_ref())
+                    .is_some_and(|files| files.iter().any(|file| file.path == path))
+            })
+            .map(|task| self.task_title(&task.id, cx))
+            .collect()
+    }
+
+    /// The drawer's "Files changed": every file the run shown changed.
+    pub(crate) fn render_run_files(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let message = |text: SharedString, color: Color| {
+            div()
+                .px_3()
+                .py_2()
+                .child(Label::new(text).size(LabelSize::Small).color(color))
+                .into_any_element()
+        };
+        let files = match self
+            .running
+            .run_files
+            .as_ref()
+            .and_then(|read| read.files.as_ref())
+        {
+            None => return message(t!("Loading…"), Color::Muted),
+            Some(Err(error)) => {
+                return message(
+                    t!("Couldn't read the files changed: {error}", error = error),
+                    Color::Error,
+                );
+            }
+            Some(Ok(files)) if files.is_empty() => {
+                return message(t!("No files changed"), Color::Muted);
+            }
+            Some(Ok(files)) => files,
+        };
+        let total = |lines: fn(&ChangedFile) -> Option<u32>| {
+            Some(files.iter().filter_map(|(file, _)| lines(file)).sum())
+        };
+        let summary = h_flex()
+            .debug_selector(|| "diagram-run-files-total".into())
+            .h(px(ROW_HEIGHT))
+            .px(px(4.))
+            .gap(px(6.))
+            .child(
+                Label::new(t!("Changed by the whole run"))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .children(line_counts(total(|file| file.added), total(|file| file.removed)));
+        let rows: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(index, (file, result))| {
+                let tasks = self.tasks_that_changed(&file.path, cx).join(", ");
+                self.render_changed_file(
+                    format!("diagram-run-file-{index}"),
+                    file,
+                    result,
+                    (!tasks.is_empty()).then(|| t!("Changed by {tasks}", tasks = tasks)),
+                    palette,
+                    cx,
+                )
+            })
+            .collect();
+        let content = v_flex()
+            .id("diagram-run-files")
+            .debug_selector(|| "diagram-run-files".into())
+            .pl(px(8.))
+            .pr(px(SCROLLBAR_ROOM))
+            .py_1()
+            .child(summary)
+            .children(rows);
+        let scroll = &self.running.drawer.tab_scroll;
+        chrome::scrolled("diagram-run-files-scrollbar", content, scroll, window, cx)
+            .into_any_element()
     }
 
     /// The warnings task `id` gets for a file another task changed too, one per such task.
@@ -119,11 +309,11 @@ impl DiagramView {
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             )
-            .children(files.and_then(Option::as_ref).map(|files| {
-                Label::new(files.len().to_string())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-            }));
+            .children(
+                files
+                    .and_then(Option::as_ref)
+                    .map(|files| chrome::count_badge(files.len(), cx)),
+            );
         let body: Vec<AnyElement> = match files {
             Some(Some(files)) if files.is_empty() => vec![
                 Label::new(t!("No files changed"))
@@ -135,8 +325,15 @@ impl DiagramView {
                 .iter()
                 .enumerate()
                 .map(|(index, file)| {
-                    self.render_changed_file(index, file, &result, palette, cx)
-                        .into_any_element()
+                    self.render_changed_file(
+                        format!("diagram-inspector-file-{index}"),
+                        file,
+                        &result,
+                        None,
+                        palette,
+                        cx,
+                    )
+                    .into_any_element()
                 })
                 .collect(),
             _ => vec![
@@ -155,38 +352,32 @@ impl DiagramView {
         )
     }
 
+    /// A row named `name`, both its id and its debug selector. `note` goes under the path in its
+    /// tooltip.
     fn render_changed_file(
         &self,
-        index: usize,
+        name: String,
         file: &ChangedFile,
         result: &TaskResult,
+        note: Option<SharedString>,
         palette: &Palette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let counts: Vec<AnyElement> = match (file.added, file.removed) {
-            (Some(added), Some(removed)) => vec![
-                Label::new(format!("+{added}"))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Created)
-                    .into_any_element(),
-                Label::new(format!("\u{2212}{removed}"))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Deleted)
-                    .into_any_element(),
-            ],
-            _ => vec![
-                Label::new(t!("binary"))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted)
-                    .into_any_element(),
-            ],
+    ) -> Stateful<Div> {
+        let (letter, color, meaning) = status_mark(file.status);
+        let (folder, file_name) = match file.path.rsplit_once('/') {
+            Some((folder, file_name)) => (Some(folder.to_string()), file_name.to_string()),
+            None => (None, file.path.clone()),
         };
+        let mut about = format!("{} · {meaning}", file.path);
+        if let Some(note) = note {
+            about.push('\n');
+            about.push_str(&note);
+        }
         let (result, path) = (result.clone(), file.path.clone());
         h_flex()
-            .id(ElementId::from(SharedString::from(format!(
-                "diagram-inspector-file-{index}"
-            ))))
-            .debug_selector(move || format!("diagram-inspector-file-{index}"))
+            .id(ElementId::from(SharedString::from(name.clone())))
+            .debug_selector(move || name)
+            .flex_none()
             .h(px(ROW_HEIGHT))
             .px(px(4.))
             .gap(px(6.))
@@ -199,13 +390,36 @@ impl DiagramView {
                     .color(Color::Muted),
             )
             .child(
-                div().min_w_0().flex_1().overflow_hidden().child(
-                    Label::new(file.path.clone())
-                        .size(LabelSize::Small)
-                        .truncate(),
-                ),
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .child(
+                        Label::new(file_name)
+                            .size(LabelSize::Small)
+                            .color(color)
+                            .when(file.status == FileStatus::Deleted, |name| {
+                                name.strikethrough()
+                            })
+                            .truncate(),
+                    )
+                    .children(folder.map(|folder| {
+                        Label::new(folder)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate()
+                    })),
             )
-            .children(counts)
+            .children(line_counts(file.added, file.removed))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(12.))
+                    .text_center()
+                    .child(Label::new(letter).size(LabelSize::Small).color(color)),
+            )
+            .tooltip(Tooltip::text(about))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.open_changed_file(result.clone(), path.clone(), window, cx)
             }))
@@ -253,6 +467,7 @@ mod tests {
             view.show_run(agent_chat::RunHandle::from_saved(run), cx);
             let file = |path: &str| ChangedFile {
                 path: path.into(),
+                status: FileStatus::Modified,
                 added: None,
                 removed: None,
             };
@@ -290,6 +505,112 @@ mod tests {
         );
     }
 
+    /// A repository where a run started, one task changed two files and the next one took one of
+    /// them back and added another.
+    fn run_in_repository(root: &std::path::Path) -> Run {
+        let git = |arguments: &[&str]| {
+            let output = gpui::block_on(
+                util::command::new_command("git")
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@localhost",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(arguments)
+                    .current_dir(root)
+                    .output(),
+            )
+            .unwrap();
+            assert!(output.status.success(), "{arguments:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        let commit = |message: &str| {
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", message]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/kept.rs"), "one\n").unwrap();
+        std::fs::write(root.join("gone.rs"), "bye\n").unwrap();
+        let start = commit("start");
+        std::fs::write(root.join("src/kept.rs"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("draft.md"), "draft\n").unwrap();
+        let planned = commit("plan");
+        std::fs::remove_file(root.join("draft.md")).unwrap();
+        std::fs::remove_file(root.join("gone.rs")).unwrap();
+        std::fs::write(root.join("src/new.rs"), "a\nb\n").unwrap();
+        let built = commit("build");
+
+        let mut run = Run::new(runnable().to_workflow().unwrap()).unwrap();
+        run.base = Some(start.clone());
+        for (id, base, commit) in [("plan", &start, &planned), ("build", &planned, &built)] {
+            run.start(id).unwrap();
+            run.set_result(
+                id,
+                TaskResult {
+                    commit: commit.clone(),
+                    base: Some(base.clone()),
+                    repository: Some(root.join(".git")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            run.finish(id).unwrap();
+        }
+        run
+    }
+
+    #[gpui::test]
+    async fn the_drawer_lists_what_the_whole_run_changed(cx: &mut TestAppContext) {
+        init(cx);
+        cx.executor().allow_parking();
+        let repository = tempfile::tempdir().unwrap();
+        let run = run_in_repository(repository.path());
+        let read = cx
+            .update(|cx| agent_chat::run_changed_files(&run, cx))
+            .await
+            .unwrap();
+        let listed: Vec<(&str, FileStatus, Option<u32>, Option<u32>)> = read
+            .iter()
+            .map(|(file, _)| (file.path.as_str(), file.status, file.added, file.removed))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("gone.rs", FileStatus::Deleted, Some(0), Some(1)),
+                ("src/kept.rs", FileStatus::Modified, Some(1), Some(0)),
+                ("src/new.rs", FileStatus::Added, Some(2), Some(0)),
+            ],
+            "the draft one task added and the next removed is not a change of the run"
+        );
+
+        let (_directory, store) = saved(&runnable());
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(runnable(), store, cx));
+        view.update(cx, |view, cx| {
+            view.show_run(agent_chat::RunHandle::from_saved(run), cx);
+            view.toggle_drawer(cx);
+            view.show_drawer_tab(crate::results::DrawerTab::Files, cx);
+        });
+        cx.run_until_parked();
+        // As if read: the reading itself is checked above, without a window.
+        view.update(cx, |view, cx| {
+            view.running.run_files.as_mut().unwrap().files = Some(Ok(read));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.run_file_count()),
+            Some(3)
+        );
+        assert!(cx.debug_bounds("diagram-run-files-total").is_some());
+        assert!(cx.debug_bounds("diagram-run-file-2").is_some());
+        assert!(cx.debug_bounds("diagram-run-file-3").is_none());
+    }
+
     #[gpui::test]
     async fn a_finished_task_lists_the_files_it_changed(cx: &mut TestAppContext) {
         init(cx);
@@ -316,11 +637,13 @@ mod tests {
                 Some(vec![
                     ChangedFile {
                         path: "PLAN.md".into(),
+                        status: FileStatus::Modified,
                         added: Some(12),
                         removed: Some(3),
                     },
                     ChangedFile {
                         path: "logo.png".into(),
+                        status: FileStatus::Added,
                         added: None,
                         removed: None,
                     },

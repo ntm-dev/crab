@@ -1,37 +1,76 @@
 //! The column in the top right corner of a diagram: the toolbar (undo and redo, "Run" ("Stop"
-//! while a run is going), "Follow live" (see [`crate::follow`]), the run history once the diagram
-//! has run, "Results" while a run is shown (see [`crate::results`]), "Add node", "Fit view",
-//! "Auto layout", and the gear that opens the settings; "Run",
-//! "Follow live", "Add node", "Fit view" and "Auto layout" only once the diagram has a node; only the history and "Fit view" while a past run is looked at, with the strip
-//! that leads back to editing under it), under it the message of a refused connection or run,
-//! the
-//! settings popover (see [`crate::appearance`]), the run history (see [`crate::history`]), and
-//! under that the inspector of the selected node. Each part occludes the diagram, so a press on
-//! it neither pans nor changes the selection; the gaps between them do not.
+//! while a run is going), "Follow live" (see [`crate::follow`]), "Results" once the diagram has
+//! run (see [`crate::results`]), "Add node", "Fit view", "Auto layout", and the gear that opens
+//! the settings; "Run", "Follow live", "Add node", "Fit view" and "Auto layout" only once the
+//! diagram has a node; only "Results" and "Fit view" while a past run is looked at, with the
+//! strip that leads back to editing under it), and under it the message of a refused connection
+//! or run. Each part occludes the diagram, so a press on it neither pans nor changes the
+//! selection; the gaps between them do not.
+//!
+//! Beside the diagram is the sidebar with the settings (see [`crate::appearance`]) or the
+//! inspector of the selection.
 
 use crate::{
-    style::{CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, INSPECTOR_WIDTH, Palette, TOOLBAR_PADDING},
+    chrome,
+    edit::Selection,
+    style::{
+        CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, INSPECTOR_PADDING, Palette, SIDEBAR_WIDTH,
+        TOOLBAR_PADDING,
+    },
     view::DiagramView,
 };
-use gpui::{Context, Pixels, Window, canvas};
-use std::{cell::Cell, rc::Rc};
+use gpui::{
+    Context, CursorStyle, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Stateful, Window,
+};
 use i18n::t;
 use ui::{Tooltip, prelude::*};
 
+/// The least and the most the sidebar can be dragged to.
+const SIDEBAR_MIN_WIDTH: f32 = 260.;
+const SIDEBAR_MAX_WIDTH: f32 = 720.;
+/// The least of the diagram dragging the sidebar leaves beside it.
+const CANVAS_MIN_WIDTH: f32 = 320.;
+/// How far over and under its left edge a press starts resizing the sidebar.
+const RESIZE_GRIP: f32 = 6.;
+/// The room the sidebar keeps for its scrollbar, on top of the panel's own padding.
+pub(crate) const SIDEBAR_SCROLL_ROOM: f32 = 6.;
+
+/// The sidebar's state, kept while the diagram view lives.
+#[derive(Default)]
+pub(crate) struct Sidebar {
+    /// Its width once dragged; [`SIDEBAR_WIDTH`] until then.
+    width: Option<f32>,
+    /// While its left edge is dragged: where the pointer was at the press, and the width then.
+    resizing: Option<(f32, f32)>,
+    scroll: ScrollHandle,
+    /// What it showed when last drawn, to start at the top of something else.
+    shown: Option<SidebarContent>,
+}
+
+#[derive(Clone, PartialEq)]
+enum SidebarContent {
+    Settings,
+    Selection(Selection),
+}
+
+impl Sidebar {
+    fn width(&self) -> f32 {
+        self.width.unwrap_or(SIDEBAR_WIDTH)
+    }
+}
+
 /// `viewing`: a past run is looked at, so the buttons that edit or run the diagram are left
-/// out. `has_history`: the history button shows (see [`DiagramView::has_history`]).
-/// `has_nodes`: there is something for "Fit view" to fit.
+/// out. `has_nodes`: there is something for "Fit view" to fit. `results`: whether the results
+/// drawer is open, or `None` for a diagram that never ran.
 fn render_toolbar(
     palette: &Palette,
-    (settings_open, history_open): (bool, bool),
+    settings_open: bool,
     (can_undo, can_redo): (bool, bool),
-    (viewing, has_history, has_nodes): (bool, bool, bool),
+    (viewing, has_nodes): (bool, bool),
     (running, following): (bool, bool),
     results: Option<bool>,
-    drawn_width: Rc<Cell<Pixels>>,
     cx: &mut Context<DiagramView>,
 ) -> Div {
-    // While a run is shown; on while its drawer is open.
     let results = results.map(|open| {
         Button::new("diagram-results", t!("Results"))
             .label_size(LabelSize::Small)
@@ -47,22 +86,6 @@ fn render_toolbar(
         .toggle_state(following)
         .tooltip(Tooltip::text(t!("Keep the running tasks in view")))
         .on_click(cx.listener(|view, _, _, cx| view.toggle_follow(cx)));
-    // The panels under the toolbar take its width (see `side_width`): measured as drawn, and
-    // drawn again when it changed.
-    let measure = canvas(
-        move |bounds, window, cx| {
-            // Inside the border: the toolbar is that much wider.
-            let width = bounds.size.width + px(2. * CONTROL_SEPARATOR_WIDTH);
-            if drawn_width.replace(width) != width {
-                window.defer(cx, |window, _| window.refresh());
-            }
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full();
     let undo = Button::new("diagram-undo", t!("Undo"))
         .label_size(LabelSize::Small)
         .start_icon(Icon::new(IconName::Undo).size(IconSize::Small))
@@ -101,15 +124,6 @@ fn render_toolbar(
             "diagram-run",
         )
     };
-    let history = Button::new("diagram-history", t!("Run history"))
-        .label_size(LabelSize::Small)
-        .start_icon(Icon::new(IconName::HistoryRerun).size(IconSize::Small))
-        .toggle_state(history_open)
-        .on_click(cx.listener(|view, _, window, cx| {
-            // Focus the diagram, so `Escape` reaches it and closes the popover.
-            window.focus(&view.focus_handle, cx);
-            view.toggle_history(cx)
-        }));
     let add_node = Button::new("diagram-add-node", t!("Add node"))
         .label_size(LabelSize::Small)
         .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
@@ -127,15 +141,16 @@ fn render_toolbar(
         .toggle_state(settings_open)
         .tooltip(Tooltip::text(t!("Agent workflow settings")))
         .on_click(cx.listener(|view, _, window, cx| {
-            // Focus the diagram, so `Escape` reaches it and closes the popover.
+            // Focus the diagram, so `Escape` reaches it and closes the settings.
             window.focus(&view.focus_handle, cx);
             view.toggle_settings(cx)
         }));
     let editing = !viewing;
     h_flex()
+        // Beside a wide sidebar the buttons take a second row.
+        .flex_wrap()
+        .justify_end()
         .debug_selector(|| "diagram-toolbar".into())
-        .relative()
-        .child(measure)
         .occlude()
         .p(px(TOOLBAR_PADDING))
         .gap(px(TOOLBAR_PADDING))
@@ -151,17 +166,18 @@ fn render_toolbar(
             toolbar.child(div().debug_selector(move || run_selector.into()).child(run))
         })
         .when(editing && has_nodes, |toolbar| {
-            toolbar.child(div().debug_selector(|| "diagram-follow".into()).child(follow))
-        })
-        .when(has_history, |toolbar| {
             toolbar.child(
                 div()
-                    .debug_selector(|| "diagram-history-button".into())
-                    .child(history),
+                    .debug_selector(|| "diagram-follow".into())
+                    .child(follow),
             )
         })
         .when_some(results, |toolbar, results| {
-            toolbar.child(div().debug_selector(|| "diagram-results".into()).child(results))
+            toolbar.child(
+                div()
+                    .debug_selector(|| "diagram-results".into())
+                    .child(results),
+            )
         })
         // An empty diagram offers "Add node" in its middle instead, over its hint.
         .when(editing && has_nodes, |toolbar| {
@@ -187,26 +203,15 @@ fn render_toolbar(
         })
         .when(editing, |toolbar| {
             toolbar.child(
-                    div()
-                        .debug_selector(|| "diagram-settings-button".into())
-                        .child(settings),
-                )
+                div()
+                    .debug_selector(|| "diagram-settings-button".into())
+                    .child(settings),
+            )
         })
 }
 
 impl DiagramView {
-    /// The width of the panels under the toolbar: the toolbar's, as last drawn, and at least
-    /// [`INSPECTOR_WIDTH`].
-    pub(crate) fn side_width(&self) -> Pixels {
-        self.editing.toolbar_width.get().max(px(INSPECTOR_WIDTH))
-    }
-
-    pub(crate) fn render_side(
-        &self,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(crate) fn render_side(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let message = self.message().cloned().map(|message| {
             div()
                 .debug_selector(|| "diagram-connect-message".into())
@@ -224,28 +229,164 @@ impl DiagramView {
         v_flex()
             .absolute()
             .top(px(CONTROLS_MARGIN))
+            .left(px(CONTROLS_MARGIN))
             .right(px(CONTROLS_MARGIN))
             .items_end()
             .gap(px(TOOLBAR_PADDING))
             .child(render_toolbar(
                 palette,
-                (self.editing.settings_open, self.history_open()),
+                self.editing.settings_open,
                 (self.can_undo(), self.can_redo()),
-                (
-                    self.viewing(),
-                    self.has_history(),
-                    !self.drawn().nodes.is_empty(),
-                ),
+                (self.viewing(), !self.drawn().nodes.is_empty()),
                 (self.can_follow(cx), self.following()),
-                self.run_handle().is_some().then(|| self.drawer_open()),
-                self.editing.toolbar_width.clone(),
+                (self.has_history() || self.drawer_open()).then(|| self.drawer_open()),
                 cx,
             ))
             .children(self.render_viewing_banner(palette, cx))
             .children(message)
-            .children(self.render_settings(palette, cx))
-            .children(self.render_history(palette, window, cx))
-            .children(self.render_inspector(palette, window, cx))
-            .children(self.render_edge_inspector(palette, cx))
+    }
+
+    /// Scrolls the sidebar back to the top when what it shows changes.
+    pub(crate) fn sync_sidebar(&mut self) {
+        let shown = if self.editing.settings_open {
+            Some(SidebarContent::Settings)
+        } else {
+            self.selection().cloned().map(SidebarContent::Selection)
+        };
+        let sidebar = &mut self.editing.sidebar;
+        if sidebar.shown != shown {
+            sidebar.shown = shown;
+            sidebar.scroll.set_offset(Default::default());
+        }
+    }
+
+    /// Closes the sidebar whatever it shows: the settings, and the inspector with the selection
+    /// it is of.
+    pub(crate) fn close_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_settings(cx);
+        self.select(None, cx);
+        window.focus(&self.focus_handle, cx);
+    }
+
+    fn start_sidebar_resize(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sidebar = &mut self.editing.sidebar;
+        sidebar.resizing = Some((f32::from(event.position.x), sidebar.width()));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Follows the pointer dragging the sidebar's left edge, leaving the diagram at least
+    /// [`CANVAS_MIN_WIDTH`].
+    fn resize_sidebar(&mut self, pointer: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((from, width)) = self.editing.sidebar.resizing else {
+            return;
+        };
+        let current = self.editing.sidebar.width();
+        let canvas = f32::from(self.bounds.get().size.width);
+        let most = (canvas + current - CANVAS_MIN_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        let width = (width + from - f32::from(pointer.x)).clamp(SIDEBAR_MIN_WIDTH, most);
+        if width != current {
+            self.editing.sidebar.width = Some(width);
+            cx.notify();
+        }
+    }
+
+    fn end_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        if self.editing.sidebar.resizing.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The column beside the diagram, while the settings or an inspector are open: its title
+    /// and the button that closes it, and the panel under them, which scrolls. Its left edge can
+    /// be dragged.
+    pub(crate) fn render_sidebar(
+        &self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let panel = self
+            .render_settings(palette, cx)
+            .or_else(|| self.render_inspector(palette, window, cx))
+            .or_else(|| self.render_edge_inspector(palette, cx))?;
+        let title = if self.editing.settings_open {
+            t!("Agent workflow settings")
+        } else if self.selected().is_some() {
+            t!("Node")
+        } else {
+            t!("Arrow")
+        };
+        let header = h_flex()
+            .debug_selector(|| "diagram-sidebar-title".into())
+            .flex_none()
+            .h(px(chrome::TAB_HEIGHT))
+            .justify_between()
+            .px(px(INSPECTOR_PADDING))
+            .border_b(px(CONTROL_SEPARATOR_WIDTH))
+            .border_color(palette.controls_separator)
+            .child(Label::new(title).size(LabelSize::Small).truncate())
+            .child(
+                div()
+                    .debug_selector(|| "diagram-sidebar-close".into())
+                    .child(
+                        IconButton::new("diagram-sidebar-close", IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text(t!("Close")))
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.close_sidebar(window, cx)),
+                            ),
+                    ),
+            );
+        let sidebar = &self.editing.sidebar;
+        let body = chrome::scrolled(
+            "diagram-sidebar-scrollbar",
+            div()
+                .id("diagram-sidebar-body")
+                .debug_selector(|| "diagram-sidebar-body".into())
+                .pr(px(SIDEBAR_SCROLL_ROOM))
+                .child(panel),
+            &sidebar.scroll,
+            window,
+            cx,
+        );
+        let grip = div()
+            .debug_selector(|| "diagram-sidebar-resize".into())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-RESIZE_GRIP / 2.))
+            .w(px(RESIZE_GRIP))
+            .cursor(CursorStyle::ResizeColumn)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::start_sidebar_resize));
+        let resizing = sidebar.resizing.is_some().then(|| {
+            chrome::follow_drag(
+                cx.entity().downgrade(),
+                Self::resize_sidebar,
+                Self::end_sidebar_resize,
+            )
+        });
+        Some(
+            v_flex()
+                .id("diagram-sidebar")
+                .debug_selector(|| "diagram-sidebar".into())
+                .relative()
+                .occlude()
+                .flex_none()
+                .w(px(sidebar.width()))
+                .h_full()
+                .bg(palette.controls_background)
+                .border_l(px(CONTROL_SEPARATOR_WIDTH))
+                .border_color(palette.controls_separator)
+                .child(header)
+                .child(div().flex_1().min_h_0().child(body))
+                .child(grip)
+                .children(resizing),
+        )
     }
 }

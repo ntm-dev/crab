@@ -1156,6 +1156,10 @@ pub struct AgentChatSettingsContent {
     ///
     /// Default: true
     pub prevent_idle_sleep: Option<bool>,
+    /// Remove the git worktrees of a workflow's finished tasks when it ends. Their work is saved first.
+    ///
+    /// Default: true
+    pub clean_up_workflow_worktrees: Option<bool>,
     /// Let Claude Code chats use your Chrome browser through the Claude in Chrome extension.
     ///
     /// Default: true

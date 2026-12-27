@@ -1,10 +1,6 @@
 <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-<rect x="5.75" y="1.75" width="10" height="4.5" rx="1.5" stroke="black" stroke-width="1.5"/>
-<rect x="5.75" y="17.75" width="10" height="4.5" rx="1.5" stroke="black" stroke-width="1.5"/>
-<rect x="7.5" y="10.5" width="6.5" height="4.5" rx="1.75" stroke="black" stroke-width="1.5"/>
-<path d="M8.5 4H13M8.5 20H13M10.75 10.5V9.5M10.75 15V17.75" stroke="black" stroke-width="1.5" stroke-linecap="round"/>
-<path d="M5.75 4H4.25C3.42 4 2.75 4.67 2.75 5.5V11.25C2.75 12.08 3.42 12.75 4.25 12.75H7.5M14 12.75H19.75C20.58 12.75 21.25 13.42 21.25 14.25V18.5C21.25 19.33 20.58 20 19.75 20H15.75" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-<circle cx="10.75" cy="8.6" r="0.9" fill="black"/>
-<circle cx="9.5" cy="12.75" r="0.75" fill="black"/>
-<circle cx="12" cy="12.75" r="0.75" fill="black"/>
+<rect x="3.75" y="3.75" width="7" height="7" rx="1.75" stroke="black" stroke-width="1.5"/>
+<rect x="13.25" y="13.25" width="7" height="7" rx="1.75" stroke="black" stroke-width="1.5"/>
+<path d="M7.25 10.75V14.75C7.25 15.85 8.15 16.75 9.25 16.75H13.25" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M17.25 2.5C17.7 5.1 18.9 6.3 21.5 6.75C18.9 7.2 17.7 8.4 17.25 11C16.8 8.4 15.6 7.2 13 6.75C15.6 6.3 16.8 5.1 17.25 2.5Z" fill="black"/>
 </svg>

@@ -9,6 +9,7 @@ use crate::{
 };
 use agent_chat::AgentChatSettings;
 use anyhow::Result;
+use db::kvp::KeyValueStore;
 use editor::{Editor, EditorEvent};
 use gpui::{
     Action, AnyElement, App, AsyncWindowContext, Context, DismissEvent, Entity, EventEmitter,
@@ -20,7 +21,6 @@ use i18n::{n, t};
 use orchestrator::{
     Diagram, DiagramStore, DiagramSummary, LoadError, Workflow, diagrams_directory,
 };
-use db::kvp::KeyValueStore;
 use settings::{DockSide, Settings as _};
 use std::{path::PathBuf, time::SystemTime};
 use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
@@ -43,8 +43,6 @@ const LIST_GAP: f32 = 2.;
 const ROW_GAP: f32 = 2.;
 const ROW_PADDING_Y: f32 = 6.;
 const ROW_CORNER_RADIUS: f32 = 8.;
-/// The width of a small icon plus the gap after it, so the details line up under the title.
-const DETAILS_INDENT: f32 = 22.;
 const EMPTY_BUTTON_HEIGHT: f32 = 36.;
 const EMPTY_BUTTON_GAP: f32 = 10.;
 const EMPTY_BUTTON_CORNER_RADIUS: f32 = 6.;
@@ -244,6 +242,8 @@ pub struct DiagramPanel {
     focus_handle: FocusHandle,
     /// Refreshes the list when a tab saves its diagram.
     _changes: Subscription,
+    /// Redraws the list as runs start and end, for the rows marked as running.
+    _live_runs: Subscription,
     _reading_runs: Option<Task<()>>,
 }
 
@@ -267,6 +267,7 @@ impl DiagramPanel {
             list_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _changes: events::subscribe(cx, |panel: &mut Self, _, cx| panel.refresh(cx)),
+            _live_runs: agent_chat::observe_live_runs(cx, |_, cx| cx.notify()),
             _reading_runs: None,
         };
         panel.refresh(cx);
@@ -316,7 +317,8 @@ impl DiagramPanel {
         let reading = agent_chat::runs_of_diagrams(cx);
         self._reading_runs = Some(cx.spawn(async move |this, cx| {
             let runs = reading.await;
-            this.update(cx, |this, cx| this.set_runs(runs, cx)).log_err();
+            this.update(cx, |this, cx| this.set_runs(runs, cx))
+                .log_err();
         }));
     }
 
@@ -383,7 +385,9 @@ impl DiagramPanel {
     }
 
     pub(crate) fn create_diagram(&mut self, cx: &mut Context<Self>) -> Result<String> {
-        let diagram = self.store.save_new(Diagram::new(&t!("New agent workflow")))?;
+        let diagram = self
+            .store
+            .save_new(Diagram::new(&t!("New agent workflow")))?;
         self.selected = Some(diagram.id.clone());
         self.refresh(cx);
         DiagramEvents::emit(&diagram.id, ChangeKind::Created, None, cx);
@@ -426,7 +430,11 @@ impl DiagramPanel {
     /// Saves the workflow written as TOML in `source` as a new diagram, its boxes laid out like
     /// the view's "Auto layout" does, and returns its id. A file that is not a valid workflow
     /// saves nothing.
-    pub(crate) fn import_workflow(&mut self, source: &str, cx: &mut Context<Self>) -> Result<String> {
+    pub(crate) fn import_workflow(
+        &mut self,
+        source: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String> {
         let workflow = Workflow::parse(source)?;
         let mut diagram = Diagram::from_workflow(&workflow)?;
         auto_place(&mut diagram);
@@ -439,7 +447,10 @@ impl DiagramPanel {
 
     /// Saves a copy of diagram `id`, titled after it, and opens the copy.
     fn duplicate_diagram(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(title) = self.summary(id).map(|summary| display_title(&summary.title)) else {
+        let Some(title) = self
+            .summary(id)
+            .map(|summary| display_title(&summary.title))
+        else {
             return;
         };
         let title = t!("{title} copy", title = title);
@@ -467,16 +478,44 @@ impl DiagramPanel {
     }
 
     /// Refused while the diagram's run is going: deleting takes its scratchpad, where its tasks
-    /// may be working.
+    /// may be working. The scratchpad goes last, and only when none of its worktrees must stay.
     fn delete_diagram(&mut self, id: &str, cx: &mut Context<Self>) -> Result<()> {
-        if agent_chat::run_for_diagram(id, cx)
-            .is_some_and(|handle| handle.is_live() && !handle.run(cx).is_finished())
-        {
+        if agent_chat::diagram_is_running(id, cx) {
             anyhow::bail!("{}", t!("Stop its run before deleting it."));
         }
         self.store.delete(id)?;
         self.refresh(cx);
         DiagramEvents::emit(id, ChangeKind::Deleted, None, cx);
+        let deleting = agent_chat::delete_runs_of_diagram(self.workspace.clone(), id, cx);
+        let scratchpad = self.store.scratchpad(id);
+        cx.spawn(async move |this, cx| {
+            let deleted = match deleting.await {
+                Ok(0) => {
+                    cx.background_spawn(async move {
+                        match scratchpad {
+                            Some(scratchpad) => agent_chat::delete_scratchpad(&scratchpad),
+                            None => Ok(0),
+                        }
+                    })
+                    .await
+                }
+                other => other,
+            };
+            let message = match deleted {
+                Ok(0) => return,
+                Ok(count) => t!(
+                    "Kept {count} worktrees of its runs, which are in use or hold something that is not saved elsewhere. Look for their chats in Chats.",
+                    count = count
+                ),
+                Err(error) => t!(
+                    "Couldn't delete the runs of the agent workflow: {error}",
+                    error = format!("{error:#}")
+                ),
+            };
+            this.update(cx, |this, cx| this.show_error(message, cx))
+                .log_err();
+        })
+        .detach();
         Ok(())
     }
 
@@ -562,7 +601,9 @@ impl DiagramPanel {
         let answer = window.prompt(
             PromptLevel::Warning,
             &t!("Delete \"{title}\"?", title = title),
-            Some(&t!("This cannot be undone.")),
+            Some(&t!(
+                "Its runs go with it, with the chats, worktrees and branches of their tasks. This cannot be undone."
+            )),
             &[
                 PromptButton::new(t!("Delete")),
                 PromptButton::cancel(t!("Cancel")),
@@ -656,20 +697,27 @@ impl DiagramPanel {
             )
             .child(self.render_sort_menu(cx))
             .child(
-                div().debug_selector(|| "diagram-panel-import".into()).child(
-                    IconButton::new("diagram-panel-import", IconName::FileCode)
-                        .icon_size(IconSize::Small)
-                        .icon_color(Color::Muted)
-                        .tooltip(Tooltip::text(t!("Import from TOML")))
-                        .on_click(cx.listener(|this, _, window, cx| this.import_diagram(window, cx))),
-                ),
+                div()
+                    .debug_selector(|| "diagram-panel-import".into())
+                    .child(
+                        IconButton::new("diagram-panel-import", IconName::FileCode)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(Tooltip::text(t!("Import from TOML")))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.import_diagram(window, cx)),
+                            ),
+                    ),
             )
             .child(
                 div().debug_selector(|| "diagram-panel-new".into()).child(
                     IconButton::new("diagram-panel-new", IconName::Plus)
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)
-                        .tooltip(Tooltip::for_action_title(t!("New Agent Workflow"), &NewDiagram))
+                        .tooltip(Tooltip::for_action_title(
+                            t!("New Agent Workflow"),
+                            &NewDiagram,
+                        ))
                         .on_click(cx.listener(|this, _, window, cx| this.new_diagram(window, cx))),
                 ),
             )
@@ -800,9 +848,10 @@ impl DiagramPanel {
             colors.element_hover
         };
         // The time the list is sorted by: when the diagram last ran, for an order by runs.
-        let age = self.sort.time_of(summary, &self.runs).map(|time| {
-            format_age(now.duration_since(time).map_or(0, |age| age.as_secs()))
-        });
+        let age = self
+            .sort
+            .time_of(summary, &self.runs)
+            .map(|time| format_age(now.duration_since(time).map_or(0, |age| age.as_secs())));
         let title_text = display_title(&summary.title);
         let title = match self
             .renaming
@@ -850,12 +899,21 @@ impl DiagramPanel {
                 h_flex()
                     .w_full()
                     .gap(px(SPACING))
-                    .child(
-                        Icon::new(IconName::ActivityWorkflow)
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
-                    )
                     .child(title)
+                    .children(agent_chat::diagram_is_running(&summary.id, cx).then(|| {
+                        let selector = format!("diagram-row-running-{}", summary.id);
+                        div()
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector)
+                            .flex_none()
+                            .tooltip(Tooltip::text(t!("Running")))
+                            .child(crate::run_status::running_icon(
+                                "running-icon",
+                                IconSize::Small,
+                                true,
+                                cx,
+                            ))
+                    }))
                     .child(
                         div()
                             .flex_none()
@@ -866,7 +924,6 @@ impl DiagramPanel {
             )
             .child(
                 div()
-                    .pl(px(DETAILS_INDENT))
                     .text_size(font_size(DETAILS_FONT_SIZE))
                     .text_color(details_color)
                     .child(node_count_label(summary.node_count)),
@@ -904,13 +961,10 @@ impl DiagramPanel {
             .into_any_element()
     }
 
-    fn render_list(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = SystemTime::now();
-        v_flex()
+        let list = v_flex()
             .id("diagram-list")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.list_scroll)
             .px(px(SPACING))
             .pt(px(LIST_PADDING_TOP))
             .pb(px(SPACING))
@@ -918,7 +972,8 @@ impl DiagramPanel {
             .children(self.entries.iter().map(|entry| match entry {
                 Ok(summary) => self.render_row(summary, now, cx),
                 Err(error) => self.render_broken_row(error, cx),
-            }))
+            }));
+        crate::chrome::scrolled("diagram-list-scrollbar", list, &self.list_scroll, window, cx)
     }
 }
 
@@ -1019,11 +1074,11 @@ impl Focusable for DiagramPanel {
 }
 
 impl Render for DiagramPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = if self.entries.is_empty() {
             self.render_empty_state(cx).into_any_element()
         } else {
-            self.render_list(cx).into_any_element()
+            self.render_list(window, cx).into_any_element()
         };
         v_flex()
             .id("diagram-panel")
@@ -1074,7 +1129,10 @@ impl Panel for DiagramPanel {
             DockPosition::Right => DockSide::Right,
         };
         settings::update_settings_file(<dyn fs::Fs>::global(cx), cx, move |content, _| {
-            content.agent_chat.get_or_insert_default().diagram_panel_dock = Some(dock);
+            content
+                .agent_chat
+                .get_or_insert_default()
+                .diagram_panel_dock = Some(dock);
         });
     }
 
@@ -1456,7 +1514,7 @@ mod tests {
         let at = |seconds: u64| Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds));
         let runs: DiagramRunsById = [
             (
-                alpha.clone(),
+                alpha,
                 agent_chat::DiagramRuns {
                     last_run: at(50),
                     last_failed: at(50),
@@ -1464,7 +1522,7 @@ mod tests {
                 },
             ),
             (
-                gamma.clone(),
+                gamma,
                 agent_chat::DiagramRuns {
                     last_run: at(40),
                     last_failed: None,
@@ -1488,9 +1546,11 @@ mod tests {
             sorted(SortBy::LastSucceeded, cx),
             ["Gamma", "Alpha", "beta", "broken: broken.json"]
         );
-        assert!(SortBy::ALL
-            .into_iter()
-            .all(|sort| SortBy::from_key(sort.key()) == Some(sort)));
+        assert!(
+            SortBy::ALL
+                .into_iter()
+                .all(|sort| SortBy::from_key(sort.key()) == Some(sort))
+        );
     }
 
     #[gpui::test]
@@ -1635,7 +1695,9 @@ mod tests {
         });
         cx.run_until_parked();
         // The text stays inside the field's border.
-        let field = cx.debug_bounds("diagram-rename-field").expect("field drawn");
+        let field = cx
+            .debug_bounds("diagram-rename-field")
+            .expect("field drawn");
         let text = cx.debug_bounds("diagram-rename-text").expect("text drawn");
         assert!(
             text.top() >= field.top() && text.bottom() <= field.bottom(),
@@ -1802,7 +1864,10 @@ depends_on = ["api"]
             cx.update(|_, cx| {
                 SettingsStore::update_global(cx, |store, cx| {
                     store.update_user_settings(cx, |content| {
-                        content.agent_chat.get_or_insert_default().diagram_panel_dock = Some(side)
+                        content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .diagram_panel_dock = Some(side)
                     })
                 })
             });

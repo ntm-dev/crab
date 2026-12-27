@@ -490,19 +490,10 @@ mod tests {
     use crate::{
         AgentKind,
         session::tests::{new_store, run_until},
+        turn_history::tests::git,
     };
     use gpui::TestAppContext;
     use project::FakeFs;
-
-    fn git(directory: &std::path::Path, arguments: &[&str]) {
-        let output = std::process::Command::new("git")
-            .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
-            .args(arguments)
-            .current_dir(directory)
-            .output()
-            .expect("git runs");
-        assert!(output.status.success(), "git {arguments:?}: {output:?}");
-    }
 
     #[gpui::test]
     async fn a_chat_turn_lists_its_changed_files_and_opens_their_diff(cx: &mut TestAppContext) {

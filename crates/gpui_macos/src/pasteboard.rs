@@ -1,394 +1,327 @@
-use core::slice;
-use std::ffi::{CStr, c_void};
 use std::path::PathBuf;
 
-use cocoa::{
-    appkit::{
-        NSFilenamesPboardType, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString,
-        NSPasteboardTypeTIFF,
-    },
-    base::{id, nil},
-    foundation::{NSArray, NSData, NSFastEnumeration, NSString},
+use objc2::{
+    ClassType, Message,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
 };
-use objc::{msg_send, rc::StrongPtr, runtime::Object, sel, sel_impl};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardItem, NSPasteboardNameFind, NSPasteboardType,
+    NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting,
+};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString, NSURL};
 use smallvec::SmallVec;
 use strum::IntoEnumIterator as _;
 
-use crate::ns_string;
+use crate::platform::ns_url_to_path;
 use gpui::{
     ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
 };
 
 pub struct Pasteboard {
-    inner: StrongPtr,
-    text_hash_type: StrongPtr,
-    metadata_type: StrongPtr,
+    inner: Retained<NSPasteboard>,
+    text_hash_type: Retained<NSPasteboardType>,
+    metadata_type: Retained<NSPasteboardType>,
 }
 
 impl Pasteboard {
     pub fn general() -> Self {
-        unsafe { Self::new(NSPasteboard::generalPasteboard(nil)) }
+        Self::new(NSPasteboard::generalPasteboard())
     }
 
     pub fn find() -> Self {
-        unsafe { Self::new(NSPasteboard::pasteboardWithName(nil, NSPasteboardNameFind)) }
+        // SAFETY: This is a constant that AppKit sets before any of our code runs.
+        Self::new(NSPasteboard::pasteboardWithName(unsafe {
+            NSPasteboardNameFind
+        }))
     }
 
     #[cfg(test)]
     pub fn unique() -> Self {
-        unsafe { Self::new(NSPasteboard::pasteboardWithUniqueName(nil)) }
+        Self::new(NSPasteboard::pasteboardWithUniqueName())
     }
 
-    unsafe fn new(inner: id) -> Self {
-        // These constructors return autoreleased objects, but a Pasteboard can
-        // outlive the autorelease pool in which it was created.
+    fn new(inner: Retained<NSPasteboard>) -> Self {
         Self {
-            inner: unsafe { StrongPtr::retain(inner) },
-            text_hash_type: unsafe { StrongPtr::retain(ns_string("zed-text-hash")) },
-            metadata_type: unsafe { StrongPtr::retain(ns_string("zed-metadata")) },
+            inner,
+            text_hash_type: NSString::from_str("zed-text-hash"),
+            metadata_type: NSString::from_str("zed-metadata"),
         }
     }
 
     pub fn read(&self) -> Option<ClipboardItem> {
-        unsafe {
-            // Check for file paths first
-            let filenames = NSPasteboard::propertyListForType(*self.inner, NSFilenamesPboardType);
-            if filenames != nil && NSArray::count(filenames) > 0 {
-                let mut paths = SmallVec::new();
-                for file in filenames.iter() {
-                    let f = NSString::UTF8String(file);
-                    let path = CStr::from_ptr(f).to_string_lossy().into_owned();
-                    paths.push(PathBuf::from(path));
-                }
-                if !paths.is_empty() {
-                    let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
+        // Check for file paths first
+        let paths = file_paths(&self.inner);
+        if !paths.is_empty() {
+            let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
 
-                    // Also include the string representation so text editors can
-                    // paste the path as text.
-                    if let Some(string_item) = self.read_string_from_pasteboard() {
-                        entries.push(string_item);
-                    }
-
-                    return Some(ClipboardItem { entries });
-                }
+            // Also include the string representation so text editors can
+            // paste the path as text.
+            if let Some(string_item) = self.read_string_from_pasteboard() {
+                entries.push(string_item);
             }
 
-            // Next, check for a plain string.
-            if let Some(string_entry) = self.read_string_from_pasteboard() {
-                return Some(ClipboardItem {
-                    entries: vec![string_entry],
-                });
-            }
-
-            // Finally, try the various supported image types.
-            for format in ImageFormat::iter() {
-                if let Some(item) = self.read_image(format) {
-                    return Some(item);
-                }
-            }
+            return Some(ClipboardItem { entries });
         }
 
-        None
+        // Next, check for a plain string.
+        if let Some(string_entry) = self.read_string_from_pasteboard() {
+            return Some(ClipboardItem {
+                entries: vec![string_entry],
+            });
+        }
+
+        // Finally, try the various supported image types.
+        ImageFormat::iter().find_map(|format| self.read_image(format))
     }
 
     fn read_image(&self, format: ImageFormat) -> Option<ClipboardItem> {
-        let ut_type: UTType = format.into();
+        let bytes = self.data_for_type(&image_type(format))?;
+        let id = hash(&bytes);
 
-        unsafe {
-            let types: id = self.inner.types();
-            if msg_send![types, containsObject: ut_type.inner()] {
-                self.data_for_type(ut_type.inner_mut()).map(|bytes| {
-                    let bytes = bytes.to_vec();
-                    let id = hash(&bytes);
-
-                    ClipboardItem {
-                        entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                    }
-                })
-            } else {
-                None
-            }
-        }
+        Some(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
+        })
     }
 
-    unsafe fn read_string_from_pasteboard(&self) -> Option<ClipboardEntry> {
-        unsafe {
-            let pasteboard_types: id = self.inner.types();
-            let string_type: id = ns_string("public.utf8-plain-text");
+    fn read_string_from_pasteboard(&self) -> Option<ClipboardEntry> {
+        // SAFETY: This is a constant that AppKit sets before any of our code runs.
+        let text_bytes = self.data_for_type(unsafe { NSPasteboardTypeString })?;
 
-            if !msg_send![pasteboard_types, containsObject: string_type] {
-                return None;
-            }
+        let text = String::from_utf8_lossy(&text_bytes).to_string();
+        let metadata = self
+            .data_for_type(&self.text_hash_type)
+            .and_then(|hash_bytes| {
+                let hash_bytes = hash_bytes.as_slice().try_into().ok()?;
+                let hash = u64::from_be_bytes(hash_bytes);
+                let metadata = self.data_for_type(&self.metadata_type)?;
 
-            let text_bytes = self.data_for_type(string_type)?;
+                if hash == ClipboardString::text_hash(&text) {
+                    String::from_utf8(metadata).ok()
+                } else {
+                    None
+                }
+            });
 
-            let text = String::from_utf8_lossy(&text_bytes).to_string();
-            let metadata = self
-                .data_for_type(*self.text_hash_type)
-                .and_then(|hash_bytes| {
-                    let hash_bytes = hash_bytes.as_slice().try_into().ok()?;
-                    let hash = u64::from_be_bytes(hash_bytes);
-                    let metadata = self.data_for_type(*self.metadata_type)?;
-
-                    if hash == ClipboardString::text_hash(&text) {
-                        String::from_utf8(metadata).ok()
-                    } else {
-                        None
-                    }
-                });
-
-            Some(ClipboardEntry::String(ClipboardString { text, metadata }))
-        }
+        Some(ClipboardEntry::String(ClipboardString { text, metadata }))
     }
 
-    unsafe fn data_for_type(&self, kind: id) -> Option<Vec<u8>> {
-        unsafe {
-            let data = self.inner.dataForType(kind);
-            if data == nil {
-                None
-            } else if data.bytes().is_null() {
-                Some(Vec::new())
-            } else {
-                Some(
-                    slice::from_raw_parts(data.bytes() as *mut u8, data.length() as usize).to_vec(),
-                )
-            }
+    fn data_for_type(&self, kind: &NSPasteboardType) -> Option<Vec<u8>> {
+        if !self.inner.types()?.containsObject(kind) {
+            return None;
         }
+        self.inner.dataForType(kind).map(|data| data.to_vec())
     }
 
     pub fn write(&self, item: ClipboardItem) {
-        unsafe {
-            match item.entries.as_slice() {
-                [] => {
-                    // Writing an empty list of entries just clears the clipboard.
-                    self.inner.clearContents();
-                }
-                [ClipboardEntry::String(string)] => {
-                    self.write_plaintext(string);
-                }
-                [ClipboardEntry::Image(image)] => {
-                    self.write_image(image);
-                }
-                _ => {
-                    // Images are only written when they are the sole entry.
-                    let mut combined: Option<ClipboardString> = None;
-                    let mut paths = Vec::new();
+        match item.entries.as_slice() {
+            [] => {
+                // Writing an empty list of entries just clears the clipboard.
+                self.inner.clearContents();
+            }
+            [ClipboardEntry::String(string)] => {
+                self.write_plaintext(string);
+            }
+            [ClipboardEntry::Image(image)] => {
+                self.write_image(image);
+            }
+            _ => {
+                // Images are only written when they are the sole entry.
+                let mut combined: Option<ClipboardString> = None;
+                let mut paths = Vec::new();
 
-                    for entry in item.entries {
-                        match entry {
-                            ClipboardEntry::String(text) => {
-                                let combined = combined.get_or_insert_with(|| ClipboardString {
-                                    text: String::new(),
-                                    metadata: None,
-                                });
-                                combined.text.push_str(&text.text());
-                                if combined.metadata.is_none() {
-                                    combined.metadata = text.metadata;
-                                }
+                for entry in item.entries {
+                    match entry {
+                        ClipboardEntry::String(text) => {
+                            let combined = combined.get_or_insert_with(|| ClipboardString {
+                                text: String::new(),
+                                metadata: None,
+                            });
+                            combined.text.push_str(&text.text());
+                            if combined.metadata.is_none() {
+                                combined.metadata = text.metadata;
                             }
-                            ClipboardEntry::ExternalPaths(external_paths) => {
-                                paths.extend(external_paths.0);
-                            }
-                            ClipboardEntry::Image(_) => {}
                         }
+                        ClipboardEntry::ExternalPaths(external_paths) => {
+                            paths.extend(external_paths.0);
+                        }
+                        ClipboardEntry::Image(_) => {}
                     }
+                }
 
-                    self.inner.clearContents();
-                    if let Some(combined) = combined.as_ref() {
-                        self.set_plaintext(combined);
+                match (paths.is_empty(), combined) {
+                    (true, Some(combined)) => self.write_plaintext(&combined),
+                    (true, None) => {
+                        self.inner.clearContents();
                     }
-                    if !paths.is_empty() {
-                        self.set_file_paths(&paths);
-                    }
+                    (false, combined) => self.write_file_paths(&paths, combined.as_ref()),
                 }
             }
         }
     }
 
-    unsafe fn set_file_paths(&self, paths: &[PathBuf]) {
-        unsafe {
-            let ns_paths: Vec<id> = paths
-                .iter()
-                .map(|path| ns_string(&path.to_string_lossy()))
-                .collect();
-            let ns_array = NSArray::arrayWithObjects(nil, &ns_paths);
-            self.inner
-                .setPropertyList_forType(ns_array, NSFilenamesPboardType);
+    /// Writes one pasteboard item per path. The text goes on the first of them, which is where
+    /// it is looked for when the pasteboard is read as text.
+    fn write_file_paths(&self, paths: &[PathBuf], text: Option<&ClipboardString>) {
+        let mut text = text;
+        let mut items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
+        for path in paths {
+            let url = if path.is_dir() {
+                NSURL::from_directory_path(path)
+            } else {
+                NSURL::from_file_path(path)
+            };
+            let Some(url) = url else {
+                log::warn!("a path with an interior nul byte was not copied");
+                continue;
+            };
+            let Some(url) = url.absoluteString() else {
+                log::warn!("a path without a file URL was not copied");
+                continue;
+            };
+            let item = NSPasteboardItem::new();
+            // SAFETY: This is a constant that AppKit sets before any of our code runs.
+            item.setString_forType(&url, unsafe { NSPasteboardTypeFileURL });
+            if let Some(text) = text.take() {
+                for (data, kind) in self.plaintext_data(text) {
+                    item.setData_forType(&data, &kind);
+                }
+            }
+            items.push(ProtocolObject::from_retained(item));
+        }
+
+        self.inner.clearContents();
+        if !self
+            .inner
+            .writeObjects(&NSArray::from_retained_slice(&items))
+        {
+            log::error!("the pasteboard did not take the copied paths");
         }
     }
 
     fn write_plaintext(&self, string: &ClipboardString) {
-        unsafe {
-            self.inner.clearContents();
-            self.set_plaintext(string);
+        self.inner.clearContents();
+        for (data, kind) in self.plaintext_data(string) {
+            self.set_data(&data, &kind);
         }
     }
 
-    unsafe fn set_plaintext(&self, string: &ClipboardString) {
-        unsafe {
-            let text_bytes = NSData::dataWithBytes_length_(
-                nil,
-                string.text.as_ptr() as *const c_void,
-                string.text.len() as u64,
-            );
-            self.inner
-                .setData_forType(text_bytes, NSPasteboardTypeString);
+    fn plaintext_data(
+        &self,
+        string: &ClipboardString,
+    ) -> Vec<(Retained<NSData>, Retained<NSPasteboardType>)> {
+        let mut data = vec![(
+            NSData::with_bytes(string.text.as_bytes()),
+            // SAFETY: This is a constant that AppKit sets before any of our code runs.
+            unsafe { NSPasteboardTypeString }.retain(),
+        )];
+        if let Some(metadata) = string.metadata.as_ref() {
+            let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();
+            data.push((NSData::with_bytes(&hash_bytes), self.text_hash_type.clone()));
+            data.push((
+                NSData::with_bytes(metadata.as_bytes()),
+                self.metadata_type.clone(),
+            ));
+        }
+        data
+    }
 
-            if let Some(metadata) = string.metadata.as_ref() {
-                let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();
-                let hash_bytes = NSData::dataWithBytes_length_(
-                    nil,
-                    hash_bytes.as_ptr() as *const c_void,
-                    hash_bytes.len() as u64,
-                );
-                self.inner.setData_forType(hash_bytes, *self.text_hash_type);
+    fn write_image(&self, image: &Image) {
+        self.inner.clearContents();
+        self.set_data(&NSData::with_bytes(&image.bytes), &image_type(image.format));
+    }
 
-                let metadata_bytes = NSData::dataWithBytes_length_(
-                    nil,
-                    metadata.as_ptr() as *const c_void,
-                    metadata.len() as u64,
-                );
-                self.inner
-                    .setData_forType(metadata_bytes, *self.metadata_type);
+    fn set_data(&self, data: &NSData, kind: &NSPasteboardType) {
+        if !self.inner.setData_forType(Some(data), kind) {
+            log::error!("the pasteboard did not take the copied {kind}");
+        }
+    }
+}
+
+/// The files on a pasteboard: the one of a copy, or the one of a drag.
+pub(crate) fn file_paths(pasteboard: &NSPasteboard) -> SmallVec<[PathBuf; 2]> {
+    let files_only = NSNumber::new_bool(true);
+    let files_only: &AnyObject = &files_only;
+    // SAFETY: The key is a constant of AppKit's that takes a boolean number, and NSURL is a class
+    // that can be read from a pasteboard.
+    let urls = unsafe {
+        pasteboard.readObjectsForClasses_options(
+            &NSArray::from_slice(&[NSURL::class()]),
+            Some(&NSDictionary::from_slices(
+                &[NSPasteboardURLReadingFileURLsOnlyKey],
+                &[files_only],
+            )),
+        )
+    };
+    urls.iter()
+        .flat_map(|urls| urls.iter())
+        .filter_map(|url| {
+            let url = url.downcast::<NSURL>().ok()?;
+            // Finder refers to a file by its number rather than by its path.
+            let url = url.filePathURL().unwrap_or(url);
+            match ns_url_to_path(&url) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    log::warn!("skipped a file on the pasteboard: {error}");
+                    None
+                }
             }
-        }
-    }
-
-    unsafe fn write_image(&self, image: &Image) {
-        unsafe {
-            self.inner.clearContents();
-
-            let bytes = NSData::dataWithBytes_length_(
-                nil,
-                image.bytes.as_ptr() as *const c_void,
-                image.bytes.len() as u64,
-            );
-
-            self.inner
-                .setData_forType(bytes, Into::<UTType>::into(image.format).inner_mut());
-        }
-    }
-}
-
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {
-    /// [Apple's documentation](https://developer.apple.com/documentation/appkit/nspasteboardnamefind?language=objc)
-    pub static NSPasteboardNameFind: id;
-}
-
-impl From<ImageFormat> for UTType {
-    fn from(value: ImageFormat) -> Self {
-        match value {
-            ImageFormat::Png => Self::png(),
-            ImageFormat::Jpeg => Self::jpeg(),
-            ImageFormat::Tiff => Self::tiff(),
-            ImageFormat::Webp => Self::webp(),
-            ImageFormat::Gif => Self::gif(),
-            ImageFormat::Bmp => Self::bmp(),
-            ImageFormat::Svg => Self::svg(),
-            ImageFormat::Ico => Self::ico(),
-            ImageFormat::Pnm => Self::pnm(),
-        }
-    }
+        })
+        .collect()
 }
 
 // See https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/
-pub struct UTType(id);
-
-impl UTType {
-    pub fn png() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/png
-        Self(unsafe { NSPasteboardTypePNG }) // This is a rare case where there's a built-in NSPasteboardType
-    }
-
-    pub fn jpeg() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/jpeg
-        Self(unsafe { ns_string("public.jpeg") })
-    }
-
-    pub fn gif() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/gif
-        Self(unsafe { ns_string("com.compuserve.gif") })
-    }
-
-    pub fn webp() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/webp
-        Self(unsafe { ns_string("org.webmproject.webp") })
-    }
-
-    pub fn bmp() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/bmp
-        Self(unsafe { ns_string("com.microsoft.bmp") })
-    }
-
-    pub fn svg() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/svg
-        Self(unsafe { ns_string("public.svg-image") })
-    }
-
-    pub fn ico() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/ico
-        Self(unsafe { ns_string("com.microsoft.ico") })
-    }
-
-    pub fn tiff() -> Self {
-        // https://developer.apple.com/documentation/uniformtypeidentifiers/uttype-swift.struct/tiff
-        Self(unsafe { NSPasteboardTypeTIFF }) // This is a rare case where there's a built-in NSPasteboardType
-    }
-
-    pub fn pnm() -> Self {
-        //https://en.wikipedia.org/w/index.php?title=Netpbm&oldid=1336679433 under Uniform Type Identifier
-        Self(unsafe { ns_string("public.pbm") })
-    }
-
-    fn inner(&self) -> *const Object {
-        self.0
-    }
-
-    pub fn inner_mut(&self) -> *mut Object {
-        self.0 as *mut _
-    }
+fn image_type(format: ImageFormat) -> Retained<NSPasteboardType> {
+    let identifier = match format {
+        // The two formats that AppKit has a pasteboard type for.
+        // SAFETY: These are constants that AppKit sets before any of our code runs.
+        ImageFormat::Png => return unsafe { NSPasteboardTypePNG }.retain(),
+        ImageFormat::Tiff => return unsafe { NSPasteboardTypeTIFF }.retain(),
+        ImageFormat::Jpeg => "public.jpeg",
+        ImageFormat::Gif => "com.compuserve.gif",
+        ImageFormat::Webp => "org.webmproject.webp",
+        ImageFormat::Bmp => "com.microsoft.bmp",
+        ImageFormat::Svg => "public.svg-image",
+        ImageFormat::Ico => "com.microsoft.ico",
+        // https://en.wikipedia.org/w/index.php?title=Netpbm&oldid=1336679433 under Uniform Type Identifier
+        ImageFormat::Pnm => "public.pbm",
+    };
+    NSString::from_str(identifier)
 }
 
 #[cfg(test)]
 mod tests {
-    use cocoa::{
-        appkit::{NSFilenamesPboardType, NSPasteboard, NSPasteboardTypeString},
-        base::{id, nil},
-        foundation::{NSArray, NSData},
-    };
-    use std::ffi::c_void;
-
     use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ImageFormat};
-    use objc::rc::autoreleasepool;
+    use objc2::rc::autoreleasepool;
 
     use super::*;
 
-    unsafe fn simulate_external_file_copy(pasteboard: &Pasteboard, paths: &[&str]) {
-        unsafe {
-            let ns_paths: Vec<id> = paths.iter().map(|p| ns_string(p)).collect();
-            let ns_array = NSArray::arrayWithObjects(nil, &ns_paths);
-
-            let mut types = vec![NSFilenamesPboardType];
-            types.push(NSPasteboardTypeString);
-
-            let types_array = NSArray::arrayWithObjects(nil, &types);
-            pasteboard.inner.declareTypes_owner(types_array, nil);
-
+    /// Writes files the way Finder does, with their paths as text beside them.
+    fn simulate_external_file_copy(pasteboard: &Pasteboard, paths: &[&str]) {
+        let items = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let item = NSPasteboardItem::new();
+                let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+                let url = url.absoluteString().expect("a file URL has a string");
+                unsafe {
+                    assert!(item.setString_forType(&url, NSPasteboardTypeFileURL));
+                    if index == 0 {
+                        let text = NSString::from_str(&paths.join("\n"));
+                        assert!(item.setString_forType(&text, NSPasteboardTypeString));
+                    }
+                }
+                ProtocolObject::from_retained(item)
+            })
+            .collect::<Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>>>();
+        pasteboard.inner.clearContents();
+        assert!(
             pasteboard
                 .inner
-                .setPropertyList_forType(ns_array, NSFilenamesPboardType);
-
-            let joined = paths.join("\n");
-            let bytes = NSData::dataWithBytes_length_(
-                nil,
-                joined.as_ptr() as *const c_void,
-                joined.len() as u64,
-            );
-            pasteboard
-                .inner
-                .setData_forType(bytes, NSPasteboardTypeString);
-        }
+                .writeObjects(&NSArray::from_retained_slice(&items))
+        );
     }
 
     #[test]
@@ -399,7 +332,10 @@ mod tests {
         pasteboard.write(item.clone());
 
         let read = pasteboard.read().expect("expected pasteboard contents");
-        assert_eq!(read.external_paths().map(|p| p.paths()), Some(paths.as_slice()));
+        assert_eq!(
+            read.external_paths().map(|p| p.paths()),
+            Some(paths.as_slice())
+        );
         assert_eq!(read.text().as_deref(), Some("/tmp/one.txt\n/tmp/two"));
         assert_eq!(read, item);
     }
@@ -422,16 +358,8 @@ mod tests {
         assert_eq!(pasteboard.read(), Some(item));
 
         let text_from_other_app = "text from other app";
-        unsafe {
-            let bytes = NSData::dataWithBytes_length_(
-                nil,
-                text_from_other_app.as_ptr() as *const c_void,
-                text_from_other_app.len() as u64,
-            );
-            pasteboard
-                .inner
-                .setData_forType(bytes, NSPasteboardTypeString);
-        }
+        let data = NSData::with_bytes(text_from_other_app.as_bytes());
+        pasteboard.set_data(&data, unsafe { NSPasteboardTypeString });
         assert_eq!(
             pasteboard.read(),
             Some(ClipboardItem::new_string(text_from_other_app.to_string()))
@@ -440,23 +368,17 @@ mod tests {
 
     #[test]
     fn test_custom_types_survive_creation_autorelease_pool() {
-        let pasteboard = autoreleasepool(|| unsafe { Pasteboard::new(nil) });
+        let pasteboard = autoreleasepool(|_| Pasteboard::unique());
 
-        unsafe {
-            let text_hash_type = CStr::from_ptr(NSString::UTF8String(*pasteboard.text_hash_type));
-            let metadata_type = CStr::from_ptr(NSString::UTF8String(*pasteboard.metadata_type));
-            assert_eq!(text_hash_type.to_bytes(), b"zed-text-hash");
-            assert_eq!(metadata_type.to_bytes(), b"zed-metadata");
-        }
+        assert_eq!(pasteboard.text_hash_type.to_string(), "zed-text-hash");
+        assert_eq!(pasteboard.metadata_type.to_string(), "zed-metadata");
     }
 
     #[test]
     fn test_read_external_path() {
         let pasteboard = Pasteboard::unique();
 
-        unsafe {
-            simulate_external_file_copy(&pasteboard, &["/test.txt"]);
-        }
+        simulate_external_file_copy(&pasteboard, &["/test.txt"]);
 
         let item = pasteboard.read().expect("should read clipboard item");
 
@@ -485,9 +407,7 @@ mod tests {
         let pasteboard = Pasteboard::unique();
         let paths = ["/some file with spaces.txt"];
 
-        unsafe {
-            simulate_external_file_copy(&pasteboard, &paths);
-        }
+        simulate_external_file_copy(&pasteboard, &paths);
 
         let item = pasteboard.read().expect("should read clipboard item");
 
@@ -504,9 +424,7 @@ mod tests {
         let pasteboard = Pasteboard::unique();
         let paths = ["/file.txt", "/image.png"];
 
-        unsafe {
-            simulate_external_file_copy(&pasteboard, &paths);
-        }
+        simulate_external_file_copy(&pasteboard, &paths);
 
         let item = pasteboard.read().expect("should read clipboard item");
         assert_eq!(item.entries.len(), 2);
@@ -544,18 +462,10 @@ mod tests {
             0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
 
-        unsafe {
-            let ns_png_type = NSPasteboardTypePNG;
-            let types_array = NSArray::arrayWithObjects(nil, &[ns_png_type]);
-            pasteboard.inner.declareTypes_owner(types_array, nil);
-
-            let data = NSData::dataWithBytes_length_(
-                nil,
-                png_bytes.as_ptr() as *const c_void,
-                png_bytes.len() as u64,
-            );
-            pasteboard.inner.setData_forType(data, ns_png_type);
-        }
+        pasteboard.inner.clearContents();
+        pasteboard.set_data(&NSData::with_bytes(png_bytes), unsafe {
+            NSPasteboardTypePNG
+        });
 
         let item = pasteboard.read().expect("should read PNG image");
 

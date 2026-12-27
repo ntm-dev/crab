@@ -67,6 +67,8 @@
   "Change Scope": "Đổi phạm vi",
   "Character counts at which to show wrap guides in the editor.": "Số ký tự tại đó hiển thị đường kẻ ngắt dòng trong trình soạn thảo.",
   "Character counts at which to show wrap guides.": "Số ký tự tại đó hiển thị đường kẻ ngắt dòng.",
+  "Clean Up Workflow Worktrees": "Dọn worktree của workflow",
+  "Remove the git worktrees of a workflow's finished tasks when it ends. Their work is saved first; those of failed tasks and of the last results stay until the workflow runs again.": "Xóa git worktree của các tác vụ đã xong khi workflow kết thúc. Phần việc được lưu trước khi xóa; worktree của tác vụ thất bại và của kết quả cuối được giữ đến lần chạy sau.",
   "Chat": "Trò chuyện",
   "Chat Panel Dock": "Vị trí dock bảng trò chuyện",
   "Choose a static, fixed theme or dynamically select themes based on appearance and light/dark modes.": "Chọn một giao diện cố định, hoặc tự động chọn giao diện theo chế độ hiển thị sáng/tối.",

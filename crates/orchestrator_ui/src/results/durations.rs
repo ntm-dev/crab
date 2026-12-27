@@ -1,4 +1,5 @@
-//! "Durations": how long the diagram's last runs took, oldest on the left, the run shown marked.
+//! "Durations", in the run history: how long the diagram's last runs took, oldest on the left,
+//! the run shown marked.
 //! With a node selected, how long its task took in each of them instead. A press on a bar shows
 //! that run.
 
@@ -44,12 +45,15 @@ pub(crate) fn duration_of(run: &Run, task: Option<&str>, now: u64) -> Option<(u6
             let start = crate::results::overview::run_start(run)?;
             let Some(end) = run.ended_at else {
                 // A run that ended before times were kept has none to show.
-                return (!run.is_finished())
-                    .then(|| (now.saturating_sub(start), Ending::Running));
+                return (!run.is_finished()).then(|| (now.saturating_sub(start), Ending::Running));
             };
             let ending = if run.stopped {
                 Ending::Stopped
-            } else if run.states.values().any(|state| state.status == Status::Failed) {
+            } else if run
+                .states
+                .values()
+                .any(|state| state.status == Status::Failed)
+            {
                 Ending::Failed
             } else {
                 Ending::Done
@@ -93,12 +97,7 @@ fn is_shown(past: &RunHandle, shown: &RunHandle) -> bool {
 }
 
 impl DiagramView {
-    pub(super) fn render_durations(
-        &self,
-        shown: &RunHandle,
-        palette: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(crate) fn render_durations(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(runs) = self.running.drawer.runs.as_ref() else {
             return empty(t!("Reading the runs…")).into_any_element();
         };
@@ -113,64 +112,74 @@ impl DiagramView {
             return empty(t!("No finished runs yet")).into_any_element();
         }
         let heading = match &task {
-            Some(id) => t!("How long {task} took in the last runs", task = self.task_title(id, cx)),
+            Some(id) => t!(
+                "How long {task} took in the last runs",
+                task = self.task_title(id, cx)
+            ),
             None => t!("How long the last runs took"),
         };
         let status = cx.theme().status();
-        let columns = bars.into_iter().enumerate().map(|(index, (past, duration))| {
-            let marked = is_shown(&past.handle, shown);
-            let started = crate::history::started_label(past.started);
-            let (height, color, tip) = match duration {
-                Some((ms, ending)) => (
-                    (ms as f32 / longest as f32).max(0.02),
-                    match ending {
-                        Ending::Done => outcome_color(Some(Status::Done), cx),
-                        Ending::Failed => outcome_color(Some(Status::Failed), cx),
-                        Ending::Stopped => status.warning,
-                        Ending::Running => outcome_color(None, cx),
-                    },
-                    if ending == Ending::Running {
+        let columns = bars
+            .into_iter()
+            .enumerate()
+            .map(|(index, (past, duration))| {
+                let marked = self
+                    .run_handle()
+                    .is_some_and(|shown| is_shown(&past.handle, shown));
+                let started = crate::history::started_label(past.started);
+                let (height, color, tip) = match duration {
+                    Some((ms, ending)) => (
+                        (ms as f32 / longest as f32).max(0.02),
+                        match ending {
+                            Ending::Done => outcome_color(Some(Status::Done), cx),
+                            Ending::Failed => outcome_color(Some(Status::Failed), cx),
+                            Ending::Stopped => status.warning,
+                            Ending::Running => outcome_color(None, cx),
+                        },
+                        if ending == Ending::Running {
+                            format!(
+                                "{started} · {}",
+                                t!("{duration} so far", duration = format_duration(ms))
+                            )
+                        } else {
+                            format!("{started} · {}", format_duration(ms))
+                        },
+                    ),
+                    None => (
+                        0.02,
+                        palette.controls_separator,
                         format!(
                             "{started} · {}",
-                            t!("{duration} so far", duration = format_duration(ms))
-                        )
-                    } else {
-                        format!("{started} · {}", format_duration(ms))
-                    },
-                ),
-                None => (
-                    0.02,
-                    palette.controls_separator,
-                    format!(
-                        "{started} · {}",
-                        if crate::follow::interrupted(&past.handle, cx) {
-                            t!("Interrupted")
-                        } else {
-                            t!("No times kept")
-                        }
+                            if crate::follow::interrupted(&past.handle, cx) {
+                                t!("Interrupted")
+                            } else {
+                                t!("No times kept")
+                            }
+                        ),
                     ),
-                ),
-            };
-            v_flex()
-                .id(SharedString::from(format!("diagram-duration-{index}")))
-                .debug_selector(move || format!("diagram-duration-{index}"))
-                .h_full()
-                .w(px(BAR_WIDTH + 6.))
-                .px(px(3.))
-                .justify_end()
-                .rounded_sm()
-                .when(marked, |column| column.bg(palette.controls_separator.opacity(0.6)))
-                .cursor_pointer()
-                .tooltip(Tooltip::text(tip))
-                .on_click(cx.listener(move |view, _, _, cx| view.show_past(past.clone(), cx)))
-                .child(
-                    div()
-                        .w(px(BAR_WIDTH))
-                        .h(relative(height))
-                        .rounded_t_sm()
-                        .bg(color),
-                )
-        });
+                };
+                v_flex()
+                    .id(SharedString::from(format!("diagram-duration-{index}")))
+                    .debug_selector(move || format!("diagram-duration-{index}"))
+                    .h_full()
+                    .w(px(BAR_WIDTH + 6.))
+                    .px(px(3.))
+                    .justify_end()
+                    .rounded_sm()
+                    .when(marked, |column| {
+                        column.bg(palette.controls_separator.opacity(0.6))
+                    })
+                    .cursor_pointer()
+                    .tooltip(Tooltip::text(tip))
+                    .on_click(cx.listener(move |view, _, _, cx| view.show_past(past.clone(), cx)))
+                    .child(
+                        div()
+                            .w(px(BAR_WIDTH))
+                            .h(relative(height))
+                            .rounded_t_sm()
+                            .bg(color),
+                    )
+            });
         v_flex()
             .debug_selector(|| "diagram-durations".into())
             .size_full()
@@ -180,14 +189,28 @@ impl DiagramView {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(Label::new(heading).size(LabelSize::Small).color(Color::Muted))
                     .child(
-                        Label::new(t!("Longest: {duration}", duration = format_duration(longest)))
-                            .size(LabelSize::XSmall)
+                        Label::new(heading)
+                            .size(LabelSize::Small)
                             .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(t!(
+                            "Longest: {duration}",
+                            duration = format_duration(longest)
+                        ))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
                     ),
             )
-            .child(h_flex().flex_1().min_h_0().items_end().gap_1().children(columns))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_end()
+                    .gap_1()
+                    .children(columns),
+            )
             .into_any_element()
     }
 }
@@ -233,9 +256,15 @@ mod tests {
     fn a_run_and_a_task_in_it_have_their_own_durations() {
         let run = finished((1_000, 4_000), (4_000, 10_000), Status::Done);
         assert_eq!(duration_of(&run, None, 99_000), Some((9_000, Ending::Done)));
-        assert_eq!(duration_of(&run, Some("build"), 99_000), Some((6_000, Ending::Done)));
+        assert_eq!(
+            duration_of(&run, Some("build"), 99_000),
+            Some((6_000, Ending::Done))
+        );
         let failed = finished((1_000, 2_000), (2_000, 3_000), Status::Failed);
-        assert_eq!(duration_of(&failed, None, 99_000), Some((2_000, Ending::Failed)));
+        assert_eq!(
+            duration_of(&failed, None, 99_000),
+            Some((2_000, Ending::Failed))
+        );
     }
 
     #[test]
@@ -244,8 +273,14 @@ mod tests {
         assert_eq!(duration_of(&run, Some("build"), 9_000), None, "never ran");
         run.start("plan").unwrap();
         run.states.get_mut("plan").unwrap().tries[0].started_at = 1_000;
-        assert_eq!(duration_of(&run, None, 9_000), Some((8_000, Ending::Running)));
-        assert_eq!(duration_of(&run, Some("plan"), 9_000), Some((8_000, Ending::Running)));
+        assert_eq!(
+            duration_of(&run, None, 9_000),
+            Some((8_000, Ending::Running))
+        );
+        assert_eq!(
+            duration_of(&run, Some("plan"), 9_000),
+            Some((8_000, Ending::Running))
+        );
     }
 
     #[test]

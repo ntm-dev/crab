@@ -190,33 +190,21 @@ impl DiagramStore {
         self.save_new(copy)
     }
 
-    /// Deleting a diagram that is already gone is fine.
-    /// Deletes the diagram's file, and its scratchpad (see [`scratch_root`]) if its runs made one.
+    /// Deletes the diagram's file. Its [`Self::scratchpad`] stays: tasks of its runs may still have
+    /// work there, so whoever deletes the runs decides. Deleting a diagram that is already gone is
+    /// fine.
     pub fn delete(&self, id: &str) -> Result<()> {
         let _writing = write_lock();
         match std::fs::remove_file(self.path(id)?) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot delete diagram {id}"));
-            }
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("cannot delete diagram {id}")),
         }
-        if let Some(scratch) = self.scratch(id) {
-            match std::fs::remove_dir_all(&scratch) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("cannot delete the scratchpad {}", scratch.display())
-                    });
-                }
-            }
-        }
-        Ok(())
     }
 
-    /// The scratchpad of diagram `id`: [`scratch_root`] beside the diagrams folder.
-    fn scratch(&self, id: &str) -> Option<PathBuf> {
+    /// Where the runs of diagram `id` work when its project has no git, if they ever did:
+    /// [`scratch_root`] beside the diagrams folder.
+    pub fn scratchpad(&self, id: &str) -> Option<PathBuf> {
         let orchestrator = self.directory.parent()?;
         Some(
             orchestrator
@@ -279,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_diagram_deletes_its_scratchpad_and_no_other() {
+    fn deleting_a_diagram_leaves_its_scratchpad_to_whoever_deletes_its_runs() {
         let directory = tempfile::tempdir().unwrap();
         let store = DiagramStore::new(diagrams_directory(directory.path()));
         let diagram = Diagram::new("Scratch");
@@ -297,9 +285,8 @@ mod tests {
         }
 
         store.delete(&diagram.id).unwrap();
-        assert!(!scratch(&diagram.id).exists());
-        assert!(scratch(&other.id).exists(), "another diagram's scratchpad stays");
-        // A diagram whose runs never needed a scratchpad deletes fine too.
+        assert!(scratch(&diagram.id).exists());
+        assert_eq!(store.scratchpad(&diagram.id), Some(scratch(&diagram.id)));
         store.delete(&other.id).unwrap();
         store.delete(&other.id).unwrap();
         assert_eq!(

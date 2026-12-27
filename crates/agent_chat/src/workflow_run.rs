@@ -5,8 +5,8 @@ use crate::{
     AgentChatSettings, AgentKind,
     agent_panel::{chat_roots, create_session_in_worktree_from, open_chat, store_for},
     scratch_repo::ScratchRepo,
-    session::{AgentSession, AgentStore, RunSettings, SessionEvent},
-    turn_history,
+    session::{AgentSession, AgentStore, RunSettings, SessionEvent, WORKFLOW_RUNS_DIRECTORY},
+    turn_history, workflow_worktrees,
 };
 use agent_harness::{PermissionMode, ReasoningLevel};
 use collections::{HashMap, HashSet};
@@ -39,13 +39,14 @@ struct WorkflowToast;
 
 /// Keeps the runs alive for as long as the app lives.
 #[derive(Default)]
-struct Drivers(Vec<Entity<Driver>>);
+pub(crate) struct Drivers(Vec<Entity<Driver>>);
 
 impl Global for Drivers {}
 
 pub(crate) struct Driver {
     run: Run,
     run_path: PathBuf,
+    _lock: Option<RunLock>,
     project: Entity<Project>,
     store: Entity<AgentStore>,
     workspace: WeakEntity<Workspace>,
@@ -73,6 +74,8 @@ pub(crate) struct Driver {
     message_turns: HashMap<String, u32>,
     /// What waits for the coordinator between its turns.
     coordinators: Coordinators,
+    /// Removes the worktrees that are not needed once the run has ended.
+    cleaning: gpui::Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -94,7 +97,7 @@ fn reported_on_canvas(run: &Run) -> bool {
 }
 
 pub(crate) fn runs_directory() -> PathBuf {
-    crate::note_blocks::notes_directory().join("workflow_runs")
+    crate::note_blocks::notes_directory().join(WORKFLOW_RUNS_DIRECTORY)
 }
 
 fn agent_for(task: &TaskSpec, cx: &App) -> Option<AgentKind> {
@@ -211,6 +214,14 @@ fn task_prompt(run: &Run, id: &str, run_path: &Path, command: &Path) -> String {
         for (earlier, error) in failures {
             prompt.push_str(&format!("## Task `{earlier}` failed\n{}\n\n", error.trim()));
         }
+    }
+    let never_ran = run.never_ran_before(id);
+    if !never_ran.is_empty() {
+        let names: Vec<String> = never_ran.iter().map(|task| format!("`{task}`")).collect();
+        prompt.push_str(&format!(
+            "These tasks never ran, because a task they needed failed: {}.\n\n",
+            names.join(", ")
+        ));
     }
     if task.integrator {
         prompt.push_str(
@@ -694,16 +705,13 @@ fn ended_message(run: &Run) -> String {
         message.push_str(
             &t!(
                 "Task '{task}' failed: {error}",
-                task = task.to_string(),
-                error = error.to_string()
-            )
-            .to_string(),
+                task = task,
+                error = error
+            ),
         );
         if failures.len() > 1 {
             message.push(' ');
-            message.push_str(
-                &t!("({count} more failed)", count = failures.len() - 1).to_string(),
-            );
+            message.push_str(&t!("({count} more failed)", count = failures.len() - 1));
         }
     }
     message
@@ -848,19 +856,163 @@ pub(crate) fn start_new_run(
     let run_path = runs_directory().join(format!("{}.json", uuid::Uuid::new_v4()));
     if !reported_on_canvas(&run) {
         let total = run.workflow.tasks.len();
-        let name = run.workflow.name.clone();
         show(
             workspace,
             t!(
                 "Workflow '{name}' started: {total} tasks",
-                name = name,
+                name = run.workflow.name,
                 total = total
             )
             .to_string(),
             cx,
         );
     }
-    Some(start_driver(workspace, run, run_path, cx))
+    let mut roots = chat_roots(workspace.project(), cx);
+    if roots.is_empty() {
+        roots.push(paths::home_dir().clone());
+    }
+    clean_up_earlier_runs(&run, roots, store_for(workspace, cx), cx);
+    let lock = RunLock::take(&run_path).log_err().flatten();
+    Some(start_driver(workspace, run, run_path, lock, cx))
+}
+
+/// Held for as long as this process has a run open, so that another Crab, which shares the saved
+/// runs, does not clean up under it. The system lets go of it when the process ends in any way.
+struct RunLock {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl RunLock {
+    fn path(run_path: &Path) -> PathBuf {
+        run_path.with_extension("lock")
+    }
+
+    /// `None` when another process has the run open.
+    fn take(run_path: &Path) -> anyhow::Result<Option<Self>> {
+        let path = Self::path(run_path);
+        if let Some(directory) = path.parent() {
+            std::fs::create_dir_all(directory)?;
+        }
+        let file = std::fs::File::create(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { path, _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// Whether some process, this one included, has the run open.
+    fn is_held(run_path: &Path) -> bool {
+        let file = match std::fs::File::open(Self::path(run_path)) {
+            Ok(file) => file,
+            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+        };
+        file.try_lock().is_err()
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.path).log_err();
+    }
+}
+
+/// The runs that must be left alone: those going on here, and all that another process has open.
+pub(crate) struct RunsInUse {
+    going: HashSet<PathBuf>,
+    open_here: HashSet<PathBuf>,
+}
+
+impl RunsInUse {
+    pub(crate) fn new(cx: &App) -> Self {
+        Self {
+            going: going_runs(cx),
+            open_here: cx
+                .try_global::<Drivers>()
+                .map(|drivers| {
+                    let drivers = drivers.0.iter().map(|driver| driver.read(cx));
+                    drivers
+                        .filter(|driver| driver._lock.is_some())
+                        .map(|driver| driver.run_path.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn contains(&self, run_path: &Path) -> bool {
+        self.going.contains(run_path)
+            || (!self.open_here.contains(run_path) && RunLock::is_held(run_path))
+    }
+}
+
+/// The saved runs being carried out that have not ended, by where each is saved.
+fn going_runs(cx: &App) -> HashSet<PathBuf> {
+    cx.try_global::<Drivers>()
+        .map(|drivers| {
+            drivers
+                .0
+                .iter()
+                .map(|driver| driver.read(cx))
+                .filter(|driver| !driver.run.is_finished())
+                .map(|driver| driver.run_path.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `run` takes the place of the earlier runs of its workflow in the project with folders `roots`:
+/// the worktrees those kept go. It must not be saved yet, or it would count as one of them.
+fn clean_up_earlier_runs(run: &Run, roots: Vec<PathBuf>, store: Entity<AgentStore>, cx: &App) {
+    if !AgentChatSettings::get_global(cx).clean_up_workflow_worktrees {
+        return;
+    }
+    let (source, name) = workflow_worktrees::workflow_of(run);
+    let (source, name) = (source.map(str::to_string), name.to_string());
+    let in_use = RunsInUse::new(cx);
+    let started_at = run.started_at;
+    cx.spawn(async move |cx| {
+        let chats = cx
+            .background_spawn(async move {
+                Run::saved_runs(&runs_directory())
+                    .into_iter()
+                    .filter(|saved| {
+                        workflow_worktrees::workflow_of(&saved.run)
+                            == (source.as_deref(), name.as_str())
+                            // The run may have been saved by the time the files are read.
+                            && saved.run.started_at < started_at
+                            && !in_use.contains(&saved.path)
+                    })
+                    .flat_map(|saved| {
+                        workflow_worktrees::chats_to_clean(
+                            &saved.run,
+                            workflow_worktrees::Scope::Superseded,
+                        )
+                    })
+                    .collect()
+            })
+            .await;
+        let removing = cx.update(|cx| {
+            let mut worktrees = workflow_worktrees::worktrees_of(chats, &store, cx);
+            worktrees.retain(|worktree| roots.contains(&worktree.project));
+            workflow_worktrees::remove_worktrees(worktrees, store.clone(), cx)
+        });
+        removing.await;
+    })
+    .detach();
+}
+
+/// Forgets the runs saved at `paths`, which are deleted.
+pub(crate) fn forget_runs(paths: &[PathBuf], cx: &mut App) {
+    if cx.has_global::<Drivers>() {
+        let drivers = std::mem::take(&mut cx.global_mut::<Drivers>().0);
+        let drivers = drivers
+            .into_iter()
+            .filter(|driver| !paths.contains(&driver.read(cx).run_path))
+            .collect();
+        cx.global_mut::<Drivers>().0 = drivers;
+    }
 }
 
 /// Carries on with the last workflow that was left unfinished, for instance when Crab was closed.
@@ -892,6 +1044,21 @@ pub(crate) fn resume_workflow(
         );
         return;
     }
+    let lock = match RunLock::take(&run_path) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            show(
+                workspace,
+                t!("That workflow is running in another Crab.").to_string(),
+                cx,
+            );
+            return;
+        }
+        Err(error) => {
+            log::error!("locking {}: {error:#}", run_path.display());
+            None
+        }
+    };
     run.recover_after_restart();
     show(
         workspace,
@@ -902,13 +1069,14 @@ pub(crate) fn resume_workflow(
         .to_string(),
         cx,
     );
-    start_driver(workspace, run, run_path, cx);
+    start_driver(workspace, run, run_path, lock, cx);
 }
 
 fn start_driver(
     workspace: &mut Workspace,
     run: Run,
     run_path: PathBuf,
+    lock: Option<RunLock>,
     cx: &mut Context<Workspace>,
 ) -> Entity<Driver> {
     let project = workspace.project().clone();
@@ -917,6 +1085,7 @@ fn start_driver(
     let driver = cx.new(|_| Driver {
         run,
         run_path,
+        _lock: lock,
         project,
         store,
         workspace: weak,
@@ -929,6 +1098,7 @@ fn start_driver(
         inbox: HashMap::default(),
         message_turns: HashMap::default(),
         coordinators: Coordinators::default(),
+        cleaning: gpui::Task::ready(()),
         _subscriptions: Vec::new(),
     });
     if !cx.has_global::<Drivers>() {
@@ -973,6 +1143,8 @@ impl Driver {
     fn save(&self, cx: &mut Context<Self>) {
         self.run.save(&self.run_path).log_err();
         cx.notify();
+        // Those who only watch which runs are going (see `observe_live_runs`) hear of it too.
+        cx.default_global::<Drivers>();
     }
 
     /// Sets what the user wrote about the run, and saves it.
@@ -1004,6 +1176,38 @@ impl Driver {
         }
         self.save(cx);
         self.toast(ended_message(&self.run), cx);
+        self.clean_up(cx);
+    }
+
+    /// Removes the worktrees of the tasks whose results others took in, now that the run ended.
+    /// Those of failed tasks and of the last results stay until the next run of the workflow.
+    fn clean_up(&mut self, cx: &mut Context<Self>) {
+        if !AgentChatSettings::get_global(cx).clean_up_workflow_worktrees {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.cleaning, gpui::Task::ready(()));
+        self.cleaning = cx.spawn(async move |this, cx| {
+            previous.await;
+            let removing = this.update(cx, |this, cx| {
+                // It goes on after all: a coordinator, or the user, had a task run again.
+                if !this.run.is_finished() {
+                    return None;
+                }
+                let chats = workflow_worktrees::chats_to_clean(
+                    &this.run,
+                    workflow_worktrees::Scope::Ended,
+                );
+                let worktrees = workflow_worktrees::worktrees_of(chats, &this.store, cx);
+                Some(workflow_worktrees::remove_worktrees(
+                    worktrees,
+                    this.store.clone(),
+                    cx,
+                ))
+            });
+            if let Ok(Some(removing)) = removing {
+                removing.await;
+            }
+        });
     }
 
     /// Starts every task that may start, and says so when nothing more can happen. Before the
@@ -1028,6 +1232,7 @@ impl Driver {
         if self.run.is_finished() {
             // One toast at a time: this one replaces a failure's, so it says why itself.
             self.toast(ended_message(&self.run), cx);
+            self.clean_up(cx);
         }
     }
 
@@ -1311,12 +1516,24 @@ impl Driver {
         created: anyhow::Result<(Entity<AgentSession>, Vec<String>)>,
         cx: &mut Context<Self>,
     ) {
+        if let Ok((session, _)) = &created {
+            session.update(cx, |session, cx| {
+                session.update_metadata(|metadata| metadata.workflow = true, cx)
+            });
+        }
         // The run was stopped while the chat was being made: it never gets the prompt.
         if self.run.status(&task.id) != Some(Status::Running) {
             return;
         }
         match created {
             Ok((session, conflicted)) => {
+                // Only a task with nothing finished before it starts where the run did: an older
+                // run being resumed is past that.
+                if self.run.base.is_none()
+                    && self.run.states.values().all(|state| state.result.is_none())
+                {
+                    self.run.base = session.read(cx).metadata().base_commit.clone();
+                }
                 apply_task_settings(&session, &task.settings, cx);
                 let prompt = if conflicted.is_empty() {
                     self.conflicted.remove(&task.id);
@@ -1474,7 +1691,7 @@ impl Driver {
         session: Entity<AgentSession>,
         cx: &mut Context<Self>,
     ) {
-        let id = task.id.clone();
+        let id = task.id;
         let watched = session.clone();
         self.active.insert(id.clone(), session.entity_id());
         self.chats.insert(id.clone(), session.clone());
@@ -1573,12 +1790,13 @@ impl Driver {
             // Where both commits stay readable once the worktree is gone, for the files the
             // task changed (see `task_file_changes`).
             let repository = turn_history::git_common_directory(&worktree).await.log_err();
-            anyhow::Ok((commit, base, repository))
+            let head = turn_history::merged_head(&worktree).await.log_err();
+            anyhow::Ok((commit, base, repository, head))
         });
         cx.spawn(async move |this, cx| {
             let saved = saving.await;
             this.update(cx, |this, cx| match saved {
-                Ok((commit, base, repository)) => {
+                Ok((commit, base, repository, head)) => {
                     this.run
                         .set_result(
                             &id,
@@ -1588,6 +1806,7 @@ impl Driver {
                                 stop,
                                 base,
                                 repository,
+                                head,
                             },
                         )
                         .log_err();
@@ -1859,6 +2078,31 @@ mod tests {
     use orchestrator::{Diagram, STOPPED_ERROR};
 
     #[test]
+    fn a_run_is_held_for_as_long_as_it_is_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let run_path = directory.path().join("runs/1234.json");
+        assert!(!RunLock::is_held(&run_path));
+        let lock = RunLock::take(&run_path).unwrap().unwrap();
+        assert!(RunLock::is_held(&run_path));
+        assert!(RunLock::take(&run_path).unwrap().is_none());
+
+        let elsewhere = RunsInUse {
+            going: HashSet::default(),
+            open_here: HashSet::default(),
+        };
+        assert!(elsewhere.contains(&run_path));
+        let ended_here = RunsInUse {
+            going: HashSet::default(),
+            open_here: HashSet::from_iter([run_path.clone()]),
+        };
+        assert!(!ended_here.contains(&run_path));
+
+        drop(lock);
+        assert!(!RunLock::is_held(&run_path));
+        assert!(!RunLock::path(&run_path).exists());
+    }
+
+    #[test]
     fn a_task_sets_the_model_effort_permission_and_options_of_its_chat() {
         let mut settings = RunSettings {
             model: Some("sonnet".into()),
@@ -2104,8 +2348,9 @@ mod tests {
             Workflow::parse(
                 "name = \"w\"\n[[task]]\nid = \"a\"\nprompt = \"one\"\n\
                  [[task]]\nid = \"b\"\nprompt = \"two\"\n\
+                 [[task]]\nid = \"c\"\nprompt = \"three\"\ndepends_on = [\"b\"]\n\
                  [[task]]\nid = \"gather\"\nprompt = \"put together\"\nintegrator = true\n\
-                 after = [\"a\", \"b\"]\n",
+                 after = [\"a\", \"b\", \"c\"]\n",
             )
             .unwrap(),
         )
@@ -2124,6 +2369,7 @@ mod tests {
         assert!(prompt.contains("You integrate this workflow"));
         assert!(prompt.contains("## Task `a`\ndid A"));
         assert!(prompt.contains("## Task `b` failed\nbroke"));
+        assert!(prompt.contains("never ran, because a task they needed failed: `c`."));
         assert!(!prompt_of(&run, "a").contains("You integrate"));
     }
 

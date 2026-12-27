@@ -623,6 +623,10 @@ pub struct TaskResult {
     /// outlives the task's worktree. Results saved before this was recorded have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<std::path::PathBuf>,
+    /// The commit checked out in the task's worktree when it ended: one made there later is
+    /// someone's own. Results saved before this was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 /// A workflow being carried out. Not `Eq`: the diagram it keeps has `f32` positions.
@@ -639,6 +643,10 @@ pub struct Run {
     /// its tasks from the same files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch_base: Option<String>,
+    /// The commit the run's first task started from: what the whole run changed is the
+    /// difference from it. Runs saved before this field existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     /// How many times each loop went back, by the task it goes back from ([`Loop::from`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub looped: BTreeMap<String, u32>,
@@ -731,6 +739,7 @@ impl Run {
             states,
             source: None,
             scratch_base: None,
+            base: None,
             looped: BTreeMap::new(),
             started_at: None,
             diagram: None,
@@ -850,13 +859,15 @@ impl Run {
     }
 
     /// Whether what `task` waits for lets it start: every [`TaskSpec::depends_on`] done, every
-    /// [`TaskSpec::after`] done or failed.
+    /// [`TaskSpec::after`] done or failed. The integrator, which gathers whatever is left, does
+    /// not wait for those that will never run.
     fn may_start(&self, task: &TaskSpec) -> bool {
         task.depends_on
             .iter()
             .all(|dependency| self.status(dependency) == Some(Status::Done))
             && task.after.iter().all(|earlier| {
                 matches!(self.status(earlier), Some(Status::Done | Status::Failed))
+                    || (task.integrator && self.stuck().contains(&earlier.as_str()))
             })
     }
 
@@ -1063,6 +1074,15 @@ impl Run {
         false
     }
 
+    /// Whether what `earlier` left is part of what `later` works on. A coordinator is given the
+    /// work of the tasks it added, and passes it on to what waits for the coordinator.
+    fn builds_on(&self, later: &str, earlier: &str) -> bool {
+        self.waits_through(later, earlier)
+            || self.added_by.get(earlier).is_some_and(|coordinator| {
+                coordinator == later || self.waits_through(later, coordinator)
+            })
+    }
+
     /// The other tasks that changed a file task `id` changed too, with those files, sorted. Only
     /// tasks that could run side by side count: one that waits for the other, even through
     /// others, started from what the other left. `changed` gives the files a task changed, or
@@ -1077,7 +1097,7 @@ impl Run {
             return clashes;
         };
         for other in self.workflow.tasks.iter().map(|task| task.id.as_str()) {
-            if other == id || self.waits_through(id, other) || self.waits_through(other, id) {
+            if other == id || self.builds_on(id, other) || self.builds_on(other, id) {
                 continue;
             }
             let Some(theirs) = changed(other) else {
@@ -1148,6 +1168,20 @@ impl Run {
                 (state.status == Status::Failed)
                     .then(|| (earlier.as_str(), state.error.as_deref().unwrap_or_default()))
             })
+            .collect()
+    }
+
+    /// The tasks `id` runs after that never ran, as one they need failed, in the order it lists
+    /// them.
+    pub fn never_ran_before(&self, id: &str) -> Vec<&str> {
+        let Ok(spec) = self.spec(id) else {
+            return Vec::new();
+        };
+        let stuck = self.stuck();
+        spec.after
+            .iter()
+            .map(String::as_str)
+            .filter(|earlier| stuck.contains(earlier))
             .collect()
     }
 
@@ -1266,7 +1300,7 @@ impl Run {
 
     /// Blocked tasks that can never start: something they need to succeed failed or never
     /// starts, or something they run after never starts. A failure alone does not hold back a
-    /// task that runs after it.
+    /// task that runs after it, and the integrator goes on without those that never start.
     pub fn stuck(&self) -> Vec<&str> {
         let failed: BTreeSet<&str> = self
             .states
@@ -1282,7 +1316,7 @@ impl Run {
                 if self.status(&task.id) == Some(Status::Blocked)
                     && (task.depends_on.iter().any(|dependency| {
                         failed.contains(dependency.as_str()) || doomed(dependency)
-                    }) || task.after.iter().any(doomed))
+                    }) || (!task.integrator && task.after.iter().any(doomed)))
                 {
                     never.insert(task.id.as_str());
                 }
@@ -2137,6 +2171,46 @@ depends_on = ["api", "ui"]
         assert_eq!(run.added_by["extra"], "lead");
         assert_eq!(run.status("extra"), Some(Status::Ready));
         assert!(!run.added_by.contains_key("solo"));
+    }
+
+    #[test]
+    fn the_integrator_goes_on_without_what_a_failure_kept_from_running() {
+        let mut run = Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"a\"\nprompt = \"p\"\n\
+                 [[task]]\nid = \"other\"\nprompt = \"p\"\n\
+                 [[task]]\nid = \"b\"\nprompt = \"p\"\ndepends_on = [\"a\"]\n\
+                 [[task]]\nid = \"c\"\nprompt = \"p\"\nafter = [\"b\"]\n\
+                 [[task]]\nid = \"gather\"\nprompt = \"p\"\nintegrator = true\n\
+                 after = [\"a\", \"other\", \"b\", \"c\"]\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        run.start("a").unwrap();
+        run.start("other").unwrap();
+        run.fail("a", "broke").unwrap();
+        assert_eq!(run.status("gather"), Some(Status::Blocked), "`other` still runs");
+        run.finish("other").unwrap();
+        assert_eq!(run.status("gather"), Some(Status::Ready));
+        assert_eq!(run.stuck(), ["b", "c"]);
+        assert_eq!(run.never_ran_before("gather"), ["b", "c"]);
+        assert!(!run.is_finished());
+    }
+
+    #[test]
+    fn a_coordinator_does_not_clash_with_the_work_it_was_given() {
+        let mut run = coordinated_run();
+        run.add_task_by("lead", spec("extra", &[])).unwrap();
+        run.add_task_by("lead", spec("other", &[])).unwrap();
+        let clashing = |id: &str| -> Vec<String> {
+            run.file_clashes(id, |_| Some(vec!["shared.rs"]))
+                .into_keys()
+                .collect()
+        };
+        assert_eq!(clashing("lead"), ["solo"]);
+        assert_eq!(clashing("build"), ["solo"], "it starts from what lead gathered");
+        assert_eq!(clashing("extra"), ["other", "solo"], "added tasks run side by side");
     }
 
     #[test]

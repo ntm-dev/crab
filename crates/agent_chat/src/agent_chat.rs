@@ -21,6 +21,7 @@ mod usage_rings;
 mod workflow_api;
 mod workflow_canvas;
 mod workflow_run;
+mod workflow_worktrees;
 
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
 pub use agent_panel::AgentPanel;
@@ -30,9 +31,12 @@ pub use commit_message::{
     commit_message_agent_label, commit_message_menu, generate_commit_message,
 };
 pub use workflow_api::{
-    ChangedFile, DiagramRuns, PastRun, RunHandle, WorkflowAgent, WorkflowChoice, WorkflowModel,
-    WorkflowOption, load_workflow_models, observe_workflow_agents, open_chat_with_prompt,
-    open_task_chat, open_task_file_diff, open_task_terminal, run_diagram, run_for_diagram, run_loaded_workflow,
+    ChangedFile, DiagramRuns, FileStatus, PastRun, RunHandle, WorkflowAgent, WorkflowChoice,
+    WorkflowModel,
+    WorkflowOption, delete_runs_of_diagram, delete_scratchpad, diagram_is_running, load_workflow_models, observe_live_runs,
+    observe_workflow_agents, open_chat_with_prompt,
+    open_task_chat, open_task_file_diff, open_task_terminal, run_changed_files, run_diagram,
+    run_for_diagram, run_loaded_workflow,
     runs_of_diagram, runs_of_diagrams, task_changed_files, workflow_agent_ids, workflow_agents,
 };
 

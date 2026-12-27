@@ -37,6 +37,17 @@ impl EdgePath {
         }
     }
 
+    fn reversed(&self) -> EdgePath {
+        match self {
+            EdgePath::Bezier([start, control_a, control_b, end]) => {
+                EdgePath::Bezier([*end, *control_b, *control_a, *start])
+            }
+            EdgePath::Polyline(points) => {
+                EdgePath::Polyline(points.iter().rev().copied().collect())
+            }
+        }
+    }
+
     /// The path as straight pieces: the bezier cut into [`EDGE_HIT_SEGMENTS`], or the polyline.
     pub(crate) fn pieces(&self) -> Vec<Point> {
         match self {
@@ -128,10 +139,18 @@ pub(crate) fn edge_paths(diagram: &Diagram) -> Vec<(Edge, EdgePath)> {
                 .filter(|(id, _)| is_other(id))
                 .map(|(_, rect)| *rect)
                 .collect();
-            let blocked = EdgePath::Bezier(curve)
-                .pieces()
-                .windows(2)
-                .any(|piece| others.iter().any(|r| segment_enters(piece[0], piece[1], r)));
+            // A loop goes back past its own two cards, which would cover it too.
+            let own: &[Rect] = if edge.kind.is_loop() {
+                &[from, to]
+            } else {
+                &[]
+            };
+            let blocked = EdgePath::Bezier(curve).pieces().windows(2).any(|piece| {
+                others
+                    .iter()
+                    .chain(own)
+                    .any(|r| segment_enters(piece[0], piece[1], r))
+            });
             let path = match blocked
                 .then(|| layout::route_sided((&from, &to), sides, &others))
                 .flatten()
@@ -197,23 +216,32 @@ pub(crate) struct EdgeShape {
     pub path: EdgePath,
     pub arrow: [Point; 3],
     pub selected: bool,
-    /// Whether the task the edge leads to is running: dots travel along it.
+    /// Whether the task the arrow points to is running: dots travel along it.
     pub active: bool,
     /// Dash and gap, in world units, of an arrow that is not the default kind; `None`: solid.
     pub dash: Option<(f32, f32)>,
     /// Whether the task the edge leaves failed, so the run won't go along it: drawn dashed in
     /// the error color.
     pub failed: bool,
-    /// Whether the edge only shows where a task the coordinator added came from: drawn light
-    /// and dotted, never active, as the run does not follow it.
+    /// Whether the edge joins the coordinator and a task it added, rather than being part of the
+    /// diagram: drawn dotted, and light while nothing travels along it.
     pub origin: bool,
+}
+
+/// Which way the arrow between the coordinator and a task it added points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OriginDirection {
+    /// The task was given out and has not ended.
+    ToTask,
+    /// The task ended, so its result went back to the coordinator.
+    BackToCoordinator,
 }
 
 /// The point `fraction` (0 to 1) of the way along the polyline `points`, measured by length.
 pub(crate) fn point_along(points: &[Point], fraction: f32) -> Option<Point> {
     let length = |a: Point, b: Point| (b.x - a.x).hypot(b.y - a.y);
     let total: f32 = points.windows(2).map(|p| length(p[0], p[1])).sum();
-    if !(total > 0.) {
+    if total.is_nan() || total <= 0. {
         return points.first().copied();
     }
     let mut left = fraction.clamp(0., 1.) * total;
@@ -232,21 +260,26 @@ pub(crate) fn point_along(points: &[Point], fraction: f32) -> Option<Point> {
 }
 
 /// The shapes of `paths`. Computed in world units and then mapped to the screen, so the
-/// arrowhead scales with the zoom like the rest of the diagram. `is_origin` tells the arrows
-/// that only show where a task the coordinator added came from.
+/// arrowhead scales with the zoom like the rest of the diagram. `origin_direction` tells the
+/// arrows between the coordinator and a task it added, and which way each points now.
 pub(crate) fn edge_shapes(
     paths: &[(Edge, EdgePath)],
     view: &Viewport,
     selection: Option<&Selection>,
     is_active: &dyn Fn(&Edge) -> bool,
     has_failed: &dyn Fn(&str) -> bool,
-    is_origin: &dyn Fn(&Edge) -> bool,
+    origin_direction: &dyn Fn(&Edge) -> Option<OriginDirection>,
 ) -> Vec<EdgeShape> {
     paths
         .iter()
         .filter_map(|(edge, path)| {
+            let direction = origin_direction(edge);
+            let origin = direction.is_some();
+            let path = match direction {
+                Some(OriginDirection::BackToCoordinator) => path.reversed(),
+                Some(OriginDirection::ToTask) | None => path.clone(),
+            };
             let (end, tangent) = path.arrival()?;
-            let origin = is_origin(edge);
             // An arrow "after it ends, even if it failed" still leads on from a failed task.
             let failed = !origin
                 && !matches!(edge.kind, orchestrator::EdgeKind::AfterFinish)
@@ -255,7 +288,7 @@ pub(crate) fn edge_shapes(
                 path: path.map(|world| to_screen(view, world)),
                 arrow: arrow_head(end, tangent).map(|world| to_screen(view, world)),
                 selected: selection == Some(&Selection::Edge(edge.clone())),
-                active: !origin && is_active(edge),
+                active: is_active(edge),
                 dash: match edge.kind {
                     _ if origin => Some((EDGE_ORIGIN_DASH, EDGE_ORIGIN_GAP)),
                     _ if failed => Some((EDGE_DASH, EDGE_DASH_GAP)),
@@ -394,7 +427,7 @@ mod tests {
         assert_eq!(points.first(), Some(&Point { x: 240., y: 44. }));
         assert_eq!(points.last(), Some(&Point { x: 800., y: 44. }));
         // The arrow still arrives from the left, at the input handle.
-        let shapes = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false, &|_| false);
+        let shapes = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false, &|_| None);
         assert_eq!(shapes[0].arrow[0], Point { x: 800., y: 44. });
         assert!(shapes[0].arrow[1].x < 800.);
     }
@@ -524,7 +557,7 @@ mod tests {
         assert_eq!((*start, *end), (Point { x: 220., y: 88. }, Point { x: 220., y: 300. }));
         assert_eq!((control_a.x, control_b.x), (220., 220.));
         assert!(control_a.y > start.y && control_b.y < end.y);
-        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false, &|_| false);
+        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false, &|_| None);
         assert_eq!(shapes[0].arrow[0], Point { x: 220., y: 300. });
         assert!(shapes[0].arrow[1].y < 300. && shapes[0].arrow[2].y < 300.);
         // A click on the middle of the line selects it.
@@ -539,7 +572,7 @@ mod tests {
                 vec![node("a", 0., 0.), node("b", 600., 300.)],
                 vec![sided_edge("a", Side::Right, "b", to_side)],
             );
-            let shape = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false, &|_| false);
+            let shape = edge_shapes(&edge_paths(&d), &Viewport::default(), None, &|_| false, &|_| false, &|_| None);
             shape[0].arrow
         };
         let [tip, base_a, base_b] = arrow_for(Side::Left);
@@ -565,7 +598,7 @@ mod tests {
             None,
             &|_| false,
             &|id| id == "a",
-            &|_| false,
+            &|_| None,
         );
         let marks: Vec<_> = shapes.iter().map(|s| (s.failed, s.dash)).collect();
         assert_eq!(
@@ -589,24 +622,36 @@ mod tests {
         for edge in &mut d.edges {
             edge.kind = orchestrator::EdgeKind::AfterFinish;
         }
-        let shapes = edge_shapes(
-            &edge_paths(&d),
-            &Viewport::default(),
-            None,
-            &|_| true,
-            &|_| false,
-            &|edge| edge.from == "lead" && edge.to == "x",
-        );
-        let marks: Vec<_> = shapes.iter().map(|s| (s.origin, s.active, s.dash)).collect();
+        let paths = edge_paths(&d);
+        let shapes_when = |direction: OriginDirection| {
+            edge_shapes(
+                &paths,
+                &Viewport::default(),
+                None,
+                &|_| true,
+                &|_| false,
+                &|edge| (edge.from == "lead" && edge.to == "x").then_some(direction),
+            )
+        };
+        let given = shapes_when(OriginDirection::ToTask);
+        let marks: Vec<_> = given.iter().map(|s| (s.origin, s.dash)).collect();
         assert_eq!(
             marks,
             [
-                // Not followed by the run: no dots travel along it while "x" runs.
-                (true, false, Some((EDGE_ORIGIN_DASH, EDGE_ORIGIN_GAP))),
-                (false, true, Some((EDGE_DASH, EDGE_DASH_GAP))),
+                (true, Some((EDGE_ORIGIN_DASH, EDGE_ORIGIN_GAP))),
+                (false, Some((EDGE_DASH, EDGE_DASH_GAP))),
             ]
         );
         assert_ne!((EDGE_ORIGIN_DASH, EDGE_ORIGIN_GAP), (EDGE_DASH, EDGE_DASH_GAP));
+
+        // Once "x" has ended its arrow leads back to "lead"; the one to "a" stays as it was.
+        let returned = shapes_when(OriginDirection::BackToCoordinator);
+        let tip = |shape: &EdgeShape| shape.path.pieces().last().copied();
+        let tail = |shape: &EdgeShape| shape.path.pieces().first().copied();
+        assert_eq!(tip(&given[0]), tail(&returned[0]));
+        assert_eq!(tail(&given[0]), tip(&returned[0]));
+        assert_ne!(given[0].arrow, returned[0].arrow);
+        assert_eq!(given[1], returned[1]);
     }
 
     #[test]
@@ -629,7 +674,7 @@ mod tests {
                 .all(|piece| !segment_enters(piece[0], piece[1], &middle)),
             "{points:?}"
         );
-        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false, &|_| false);
+        let shapes = edge_shapes(&paths, &Viewport::default(), None, &|_| false, &|_| false, &|_| None);
         assert_eq!(shapes[0].arrow[0], Point { x: 120., y: 600. });
         assert!(shapes[0].arrow[1].y < 600., "arrives from above");
     }
@@ -677,6 +722,38 @@ mod tests {
         assert_eq!(d.edges[2].from_side, Some(orchestrator::Side::Bottom));
         assert_eq!(d.edges[2].to_side, Some(orchestrator::Side::Bottom));
         assert_eq!(d.edges[0].from_side, None);
+    }
+
+    #[test]
+    fn a_loop_arrow_stays_clear_of_every_card() {
+        for sides in [Some(Side::Bottom), Some(Side::Top), None] {
+            for (from, to) in [("b", "a"), ("c", "a")] {
+                let mut back = edge(from, to);
+                back.kind = orchestrator::EdgeKind::new_loop();
+                back.from_side = sides;
+                back.to_side = sides;
+                let d = diagram(
+                    vec![node("a", 0., 0.), node("b", 332., 0.), node("c", 664., 40.)],
+                    vec![back],
+                );
+                let pieces = edge_paths(&d)[0].1.pieces();
+                for card in d.nodes.iter().map(node_rect) {
+                    assert!(
+                        pieces
+                            .windows(2)
+                            .all(|piece| !segment_enters(piece[0], piece[1], &card)),
+                        "{sides:?} {from}->{to}: {pieces:?} runs through {card:?}"
+                    );
+                }
+                // Well away from the cards in the middle, not along their edges.
+                let middle = pieces[pieces.len() / 2];
+                let bottom = 40. + node_rect(&d.nodes[0]).size.height;
+                assert!(
+                    sides.is_none() || middle.y > bottom || middle.y < -30.,
+                    "{sides:?} {from}->{to}: {middle:?}"
+                );
+            }
+        }
     }
 
     #[test]

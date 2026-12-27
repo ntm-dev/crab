@@ -88,7 +88,7 @@ fn render_chip(chip: Chip, node: &str, view: WeakEntity<DiagramView>) -> AnyElem
             }))
         });
     div()
-        .debug_selector(move || selector.clone())
+        .debug_selector(move || selector)
         .child(menu)
         .into_any_element()
 }

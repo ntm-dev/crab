@@ -8,8 +8,9 @@ use crate::{
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ForkWorktree, SessionSummary},
     session_worktree::{
         RemovalOutcome, changed_file_count, create_session_worktree, create_session_worktree_at,
-        remove_orphaned_session_worktrees, remove_session_worktree,
+        orphaned_session_worktrees, remove_session_worktree,
     },
+    workflow_worktrees::{self, TaskWorktree},
 };
 use anyhow::{Result, anyhow};
 use collections::{HashMap, HashSet};
@@ -25,7 +26,7 @@ use gpui::{
     deferred, div, percentage, point, px, rgb, svg,
 };
 use i18n::{n, t, tc};
-use project::Project;
+use project::{Project, git_store::Repository};
 use settings::{DockSide, Settings as _};
 use std::{
     cell::Cell,
@@ -242,44 +243,196 @@ pub(crate) struct CleanUpSummary {
     pub kept: usize,
 }
 
-/// Removes worktrees Crab created that no chat uses any more. Runs only on request: at startup the
-/// chat store may not be loaded yet, and every worktree would then look unused.
-pub(crate) fn clean_up_worktrees(
+/// The worktrees that may be removed, for the user to agree to, and those that stay.
+#[derive(Default)]
+pub(crate) struct CleanUpPlan {
+    /// Worktrees no chat uses any more, with the repository each is of.
+    orphans: Vec<(Entity<Repository>, PathBuf)>,
+    /// Worktrees of workflow tasks that are over (see [`crate::workflow_worktrees`]).
+    tasks: Vec<TaskWorktree>,
+    /// What stays, with why.
+    kept: Vec<(String, String)>,
+}
+
+/// How many worktrees the question names; a longer list would not fit in it.
+const LISTED_WORKTREES: usize = 12;
+
+impl CleanUpPlan {
+    fn removable(&self) -> usize {
+        self.orphans.len() + self.tasks.len()
+    }
+
+    /// Names what goes and what stays, with why.
+    fn describe(&self) -> String {
+        fn list(heading: SharedString, lines: Vec<String>) -> String {
+            let more = lines.len().saturating_sub(LISTED_WORKTREES);
+            let mut text = heading.to_string();
+            for line in lines.iter().take(LISTED_WORKTREES) {
+                text.push('\n');
+                text.push_str(line);
+            }
+            if more > 0 {
+                text.push('\n');
+                text.push_str(&t!("and {count} more", count = more));
+            }
+            text
+        }
+        let names = self
+            .orphans
+            .iter()
+            .map(|(_, path)| path.display().to_string())
+            .chain(self.tasks.iter().map(TaskWorktree::name))
+            .collect();
+        let mut parts = vec![
+            t!(
+                "The work in them is saved first, and opening a workflow task's chat or terminal makes its worktree again. The failed tasks and last results of each workflow's latest run keep theirs."
+            )
+            .to_string(),
+            list(t!("To remove:"), names),
+        ];
+        if !self.kept.is_empty() {
+            let kept = self
+                .kept
+                .iter()
+                .map(|(name, reason)| format!("{name}: {reason}"))
+                .collect();
+            parts.push(list(t!("Kept:"), kept));
+        }
+        parts.join("\n\n")
+    }
+}
+
+/// Finds the worktrees of the project that Crab created and that nothing needs any more. Runs only
+/// on request: at startup the chat store may not be loaded yet, and every worktree would then look
+/// unused.
+pub(crate) fn plan_clean_up(
     project: Entity<Project>,
     store: Entity<AgentStore>,
     cx: &mut App,
-) -> Task<Result<CleanUpSummary>> {
+) -> Task<Result<CleanUpPlan>> {
     let repositories: Vec<_> = project
         .read(cx)
         .repositories(cx)
         .values()
         .cloned()
         .collect();
+    let roots = chat_roots(&project, cx);
+    let runs_directory = store
+        .read(cx)
+        .directory()
+        .join(crate::session::WORKFLOW_RUNS_DIRECTORY);
     cx.spawn(async move |cx| {
-        let mut summary = CleanUpSummary::default();
+        let mut plan = CleanUpPlan::default();
         for repository in repositories {
             let store = store.clone();
-            let results = remove_orphaned_session_worktrees(
-                repository,
-                move |cx, path| {
-                    store.read_with(cx, |store, _| {
-                        store
-                            .sessions_metadata()
-                            .any(|metadata| metadata.cwd == path)
-                    })
-                },
+            let orphans = orphaned_session_worktrees(
+                repository.clone(),
+                move |cx, path| is_used_by_a_chat(&store, path, cx),
                 cx,
             )
             .await?;
-            for (_, outcome) in results {
-                if outcome == RemovalOutcome::Removed {
-                    summary.removed += 1;
-                } else {
-                    summary.kept += 1;
+            for (path, checked) in orphans {
+                match checked.reason() {
+                    None => plan.orphans.push((repository.clone(), path)),
+                    Some(reason) => plan.kept.push((path.display().to_string(), reason)),
                 }
             }
         }
-        Ok(summary)
+
+        let runs = cx
+            .background_spawn(async move { orchestrator::Run::saved_runs(&runs_directory) })
+            .await;
+        let previewing = cx.update(|cx| {
+            let in_use = crate::workflow_run::RunsInUse::new(cx);
+            let going = runs
+                .iter()
+                .map(|saved| saved.path.clone())
+                .filter(|path| in_use.contains(path))
+                .collect();
+            let of_project: HashSet<String> = store
+                .read(cx)
+                .sessions_metadata()
+                .filter(|metadata| {
+                    metadata.workflow && roots.iter().any(|root| root == metadata.project_root())
+                })
+                .map(|metadata| metadata.id.clone())
+                .collect();
+            let projects: HashMap<&str, &Path> = store
+                .read(cx)
+                .sessions_metadata()
+                .map(|metadata| (metadata.id.as_str(), metadata.project_root()))
+                .collect();
+            let mut chats = workflow_worktrees::chats_of_saved_runs(
+                &runs,
+                &going,
+                of_project.iter().cloned(),
+                |run| {
+                    run.states
+                        .values()
+                        .filter_map(|state| projects.get(state.chat.as_deref()?))
+                        .map(|project| project.to_path_buf())
+                        .next()
+                },
+            );
+            chats.retain(|chat| of_project.contains(&chat.chat));
+            let worktrees = workflow_worktrees::worktrees_of(chats, &store, cx);
+            workflow_worktrees::preview(worktrees, store.clone(), cx)
+        });
+        for (worktree, outcome) in previewing.await {
+            match outcome {
+                workflow_worktrees::Outcome::Kept(kept) => {
+                    plan.kept.push((worktree.name(), kept.reason()))
+                }
+                workflow_worktrees::Outcome::Removed => plan.tasks.push(worktree),
+                workflow_worktrees::Outcome::Gone => {}
+            }
+        }
+        Ok(plan)
+    })
+}
+
+/// Removes what `plan` says may go, each checked again first.
+pub(crate) fn carry_out_clean_up(
+    plan: CleanUpPlan,
+    store: Entity<AgentStore>,
+    cx: &mut App,
+) -> Task<Result<CleanUpSummary>> {
+    cx.spawn(async move |cx| {
+        let planned = plan.removable();
+        let mut removed = 0;
+        for (repository, path) in plan.orphans {
+            let outcome = remove_session_worktree(
+                repository,
+                path.clone(),
+                |cx| is_used_by_a_chat(&store, &path, cx),
+                cx,
+            )
+            .await?;
+            removed += usize::from(outcome == RemovalOutcome::Removed);
+        }
+        let removing = cx
+            .update(|cx| workflow_worktrees::remove_worktrees(plan.tasks, store.clone(), cx));
+        removed += removing
+            .await
+            .iter()
+            .filter(|(_, outcome)| *outcome == workflow_worktrees::Outcome::Removed)
+            .count();
+        Ok(CleanUpSummary {
+            removed,
+            kept: plan.kept.len() + planned.saturating_sub(removed),
+        })
+    })
+}
+
+fn is_used_by_a_chat(
+    store: &Entity<AgentStore>,
+    path: &Path,
+    cx: &mut gpui::AsyncApp,
+) -> bool {
+    store.read_with(cx, |store, _| {
+        store
+            .sessions_metadata()
+            .any(|metadata| metadata.cwd == path)
     })
 }
 
@@ -290,10 +443,34 @@ fn clean_up_worktrees_action(
 ) {
     let project = workspace.project().clone();
     let store = store_for(workspace, cx);
-    let cleaning = clean_up_worktrees(project, store, cx);
+    let planning = plan_clean_up(project, store.clone(), cx);
     cx.spawn_in(window, async move |workspace, cx| {
-        let message = match cleaning.await {
-            Ok(CleanUpSummary { removed, kept }) => t!(
+        let cleaned = async {
+            let plan = planning.await?;
+            if plan.removable() > 0 {
+                let answer = cx.update(|window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        &t!("Remove {count} worktrees?", count = plan.removable()),
+                        Some(&plan.describe()),
+                        &[
+                            PromptButton::new(t!("Remove")),
+                            PromptButton::cancel(t!("Cancel")),
+                        ],
+                        cx,
+                    )
+                })?;
+                if answer.await.ok() != Some(0) {
+                    return anyhow::Ok(None);
+                }
+            }
+            let cleaning = cx.update(|_, cx| carry_out_clean_up(plan, store, cx))?;
+            Ok(Some(cleaning.await?))
+        }
+        .await;
+        let message = match cleaned {
+            Ok(None) => return anyhow::Ok(()),
+            Ok(Some(CleanUpSummary { removed, kept })) => t!(
                 "Removed {removed} unused worktrees, kept {kept} with changes or other uses.",
                 removed = removed,
                 kept = kept
@@ -671,7 +848,7 @@ impl AgentPanel {
         let summaries = self
             .store
             .read(cx)
-            .sessions_in(&chat_roots(&self.project, cx), cx);
+            .listed_sessions_in(&chat_roots(&self.project, cx), cx);
         let working: HashSet<String> = summaries
             .iter()
             .filter(|summary| summary.working)
@@ -1670,7 +1847,7 @@ impl AgentPanel {
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
         let searching = !query.is_empty();
         let sessions: Vec<SessionSummary> = store
-            .sessions_in(&roots, cx)
+            .listed_sessions_in(&roots, cx)
             .into_iter()
             .filter(|session| Self::matches_search(session, &query))
             .collect();
@@ -2315,7 +2492,7 @@ impl Render for AgentPanel {
         let has_any = !self
             .store
             .read(cx)
-            .sessions_in(&chat_roots(&self.project, cx), cx)
+            .listed_sessions_in(&chat_roots(&self.project, cx), cx)
             .is_empty();
         let body: AnyElement = if self.showing_saved {
             self.render_saved_messages(cx)
@@ -2501,6 +2678,7 @@ mod tests {
             branch: None,
             worktree: None,
             native_session_id: None,
+            workflow: false,
         }
     }
 
@@ -2789,8 +2967,18 @@ mod tests {
             // A crash between deleting the chat and removing its worktree leaves this state.
             store.update(cx, |store, cx| store.delete_session(&orphan_id, cx));
 
+            let plan = cx
+                .update(|cx| plan_clean_up(project.clone(), store.clone(), cx))
+                .await
+                .expect("planning does not error");
+            assert_eq!(plan.removable(), 1);
+            assert!(plan.describe().contains(&orphan_cwd.display().to_string()));
+            assert!(
+                listed_worktrees(&project, cx).await.contains(&orphan_cwd),
+                "nothing goes before the user agrees"
+            );
             let summary = cx
-                .update(|cx| clean_up_worktrees(project.clone(), store.clone(), cx))
+                .update(|cx| carry_out_clean_up(plan, store.clone(), cx))
                 .await
                 .expect("cleanup does not error");
 

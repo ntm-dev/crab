@@ -1,7 +1,9 @@
 use collections::HashMap;
-use std::ffi::{CStr, c_void};
-
-use objc::{msg_send, runtime::Object, sel, sel_impl};
+use core_foundation::{
+    base::{CFRelease, CFTypeRef, TCFType},
+    string::{CFString, CFStringRef},
+};
+use std::ffi::c_void;
 
 use gpui::{KeybindingKeystroke, Keystroke, PlatformKeyboardLayout, PlatformKeyboardMapper};
 
@@ -54,25 +56,31 @@ impl MacKeyboardLayout {
     pub(crate) fn new() -> Self {
         unsafe {
             let current_keyboard = TISCopyCurrentKeyboardLayoutInputSource();
-
-            let id: *mut Object = TISGetInputSourceProperty(
-                current_keyboard,
-                kTISPropertyInputSourceID as *const c_void,
-            );
-            let id: *const std::os::raw::c_char = msg_send![id, UTF8String];
-            let id = CStr::from_ptr(id).to_str().unwrap().to_string();
-
-            let name: *mut Object = TISGetInputSourceProperty(
-                current_keyboard,
-                kTISPropertyLocalizedName as *const c_void,
-            );
-            let name: *const std::os::raw::c_char = msg_send![name, UTF8String];
-            let name = CStr::from_ptr(name).to_str().unwrap().to_string();
-
-            let _: () = msg_send![current_keyboard, release];
+            if current_keyboard.is_null() {
+                return Self {
+                    id: String::new(),
+                    name: String::new(),
+                };
+            }
+            let id = input_source_string(current_keyboard, kTISPropertyInputSourceID);
+            let name = input_source_string(current_keyboard, kTISPropertyLocalizedName);
+            CFRelease(current_keyboard as CFTypeRef);
 
             Self { id, name }
         }
+    }
+}
+
+/// # Safety
+///
+/// `input_source` must be a live input source and `property` one of its string properties.
+unsafe fn input_source_string(input_source: *mut c_void, property: CFStringRef) -> String {
+    unsafe {
+        let value = TISGetInputSourceProperty(input_source, property as *const c_void);
+        if value.is_null() {
+            return String::new();
+        }
+        CFString::wrap_under_get_rule(value as CFStringRef).to_string()
     }
 }
 

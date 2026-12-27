@@ -7772,7 +7772,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn chat_section() -> [SettingsPageItem; 8] {
+    fn chat_section() -> [SettingsPageItem; 9] {
         [
             SettingsPageItem::SectionHeader(n!("Chat")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -7898,6 +7898,30 @@ fn agent_chat_page() -> SettingsPage {
                             .agent_chat
                             .get_or_insert_default()
                             .prevent_idle_sleep = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Clean Up Workflow Worktrees"),
+                description: n!(
+                    "Remove the git worktrees of a workflow's finished tasks when it ends. Their work is saved first; those of failed tasks and of the last results stay until the workflow runs again."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.clean_up_workflow_worktrees"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .clean_up_workflow_worktrees
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .clean_up_workflow_worktrees = value;
                     },
                 }),
                 metadata: None,

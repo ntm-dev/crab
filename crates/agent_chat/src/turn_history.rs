@@ -1,4 +1,5 @@
 use anyhow::{Context as _, Result, ensure};
+use collections::HashSet;
 #[cfg(test)]
 use language::BufferEvent;
 use serde::{Deserialize, Serialize};
@@ -70,15 +71,246 @@ pub(crate) async fn git_common_directory(worktree: &Path) -> Result<PathBuf> {
 /// Writes a tree object for everything in the worktree that git does not ignore, using a
 /// throwaway index so the worktree's own index (what the user staged) is untouched.
 pub(crate) async fn snapshot_tree(worktree: &Path) -> Result<String> {
+    let (_directory, index_file) = snapshot_index(worktree).await?;
+    write_tree(worktree, &index_file).await
+}
+
+async fn write_tree(worktree: &Path, index_file: &Path) -> Result<String> {
+    let tree = run_git(worktree, Some(index_file), &["write-tree"]).await?;
+    Ok(String::from_utf8_lossy(&tree).trim().to_string())
+}
+
+/// The throwaway index of [`snapshot_tree`], which goes with the directory it is in.
+async fn snapshot_index(worktree: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
     let index_directory = tempfile::tempdir().context("creating a temporary index directory")?;
     let index_file = index_directory.path().join("index");
+    // A file that is tracked although a `.gitignore` names it is only added to an index that has
+    // it already. There is no HEAD to start from in a repository without commits.
+    if merged_head(worktree).await.is_ok() {
+        run_git(worktree, Some(&index_file), &["read-tree", "HEAD"]).await?;
+    }
     run_git(worktree, Some(&index_file), &["add", "--all"]).await?;
-    let tree = run_git(worktree, Some(&index_file), &["write-tree"]).await?;
-    Ok(String::from_utf8_lossy(&tree).trim().to_string())
+    Ok((index_directory, index_file))
+}
+
+/// What a worktree holds: what a snapshot of it saves, and what one leaves out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorktreeState {
+    pub tree: String,
+    /// The ignored files, and the folders that hold nothing else, as git lists them.
+    pub left_out: Vec<String>,
+    /// Folders that are repositories of their own: a snapshot has only the commit each is at.
+    pub nested_repositories: Vec<String>,
+    /// What is staged, as a tree, when some file in it is neither in `tree` nor in the HEAD commit.
+    pub staged: Option<String>,
+}
+
+/// Whether the worktree with git directory `git_directory` is in the middle of a merge, a rebase
+/// or the like, which no snapshot can bring back.
+pub(crate) async fn is_unfinished(worktree: &Path, git_directory: &Path) -> Result<bool> {
+    let in_progress = [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .iter()
+    .any(|name| git_directory.join(name).exists());
+    if in_progress {
+        return Ok(true);
+    }
+    let unmerged = run_git(worktree, None, &["ls-files", "--unmerged"]).await?;
+    Ok(!unmerged.is_empty())
+}
+
+pub(crate) async fn worktree_state(worktree: &Path) -> Result<WorktreeState> {
+    let (_directory, index_file) = snapshot_index(worktree).await?;
+    let left_out = run_git(
+        worktree,
+        Some(&index_file),
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+        ],
+    )
+    .await?;
+    let entries = run_git(worktree, Some(&index_file), &["ls-files", "-z", "--stage"]).await?;
+    let nested_repositories = String::from_utf8_lossy(&entries)
+        .split('\0')
+        .filter(|entry| entry.starts_with("160000 "))
+        .filter_map(|entry| Some(entry.split_once('\t')?.1.to_string()))
+        // A submodule that was never checked out is an empty folder.
+        .filter(|folder| {
+            std::fs::read_dir(worktree.join(folder))
+                .is_ok_and(|mut entries| entries.next().is_some())
+        })
+        .collect();
+    let tree = write_tree(worktree, &index_file).await?;
+    let staged = run_git(worktree, None, &["write-tree"]).await?;
+    let staged = String::from_utf8_lossy(&staged).trim().to_string();
+    // An agent that stages some of its files leaves a tree like no other, with nothing in it that
+    // the files do not have.
+    let not_in_files = files_not_in(worktree, &staged, &tree).await?;
+    let is_elsewhere = not_in_files.is_empty()
+        || files_not_in(worktree, &staged, "HEAD")
+            .await?
+            .is_disjoint(&not_in_files);
+    Ok(WorktreeState {
+        tree,
+        staged: (!is_elsewhere).then_some(staged),
+        left_out: String::from_utf8_lossy(&left_out)
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect(),
+        nested_repositories,
+    })
 }
 
 pub(crate) fn history_ref(session_id: &str) -> String {
     format!("refs/crab/chats/{session_id}")
+}
+
+/// The chat's latest snapshot, if it has one.
+pub(crate) async fn saved_commit(repository: &Path, session_id: &str) -> Option<String> {
+    run_git(
+        repository,
+        None,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &history_ref(session_id),
+        ],
+    )
+    .await
+    .ok()
+    .map(|output| String::from_utf8_lossy(&output).trim().to_string())
+    .filter(|commit| !commit.is_empty())
+}
+
+/// The files of `tree` that `other` does not have, or has with another content.
+async fn files_not_in(repository: &Path, tree: &str, other: &str) -> Result<HashSet<String>> {
+    let output = run_git(
+        repository,
+        None,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=d",
+            other,
+            tree,
+        ],
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&output)
+        .split('\0')
+        .filter(|file| !file.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The files of the chat's latest snapshot, if it has one.
+pub(crate) async fn saved_tree(repository: &Path, session_id: &str) -> Result<Option<String>> {
+    let Some(commit) = saved_commit(repository, session_id).await else {
+        return Ok(None);
+    };
+    tree_of(repository, &commit).await.map(Some)
+}
+
+/// The files of `commit`.
+pub(crate) async fn tree_of(repository: &Path, commit: &str) -> Result<String> {
+    let tree = run_git(
+        repository,
+        None,
+        &["rev-parse", &format!("{commit}^{{tree}}")],
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&tree).trim().to_string())
+}
+
+pub(crate) async fn is_ancestor(repository: &Path, earlier: &str, later: &str) -> bool {
+    run_git(
+        repository,
+        None,
+        &["merge-base", "--is-ancestor", earlier, later],
+    )
+    .await
+    .is_ok()
+}
+
+/// Makes the chat's hidden ref reach everything its worktree has, so the worktree and its branch
+/// can go: its files as `tree`, what is only `staged`, its `head` with the commits made there, and
+/// `result`. Two snapshots taken at once chain after the same one, and the ref then misses either.
+pub(crate) async fn save_everything(
+    worktree: &Path,
+    session_id: &str,
+    tree: &str,
+    staged: Option<&str>,
+    head: &str,
+    result: Option<&str>,
+) -> Result<()> {
+    let saved = saved_commit(worktree, session_id).await;
+    let staged = match staged {
+        Some(staged) => {
+            let message = "Crab: what was staged in a workflow task's worktree";
+            let commit =
+                run_git(worktree, None, &["commit-tree", staged, "-m", message, "-p", head])
+                    .await?;
+            Some(String::from_utf8_lossy(&commit).trim().to_string())
+        }
+        None => None,
+    };
+    let mut parents: Vec<&str> = saved.as_deref().into_iter().chain(staged.as_deref()).collect();
+    for commit in std::iter::once(head).chain(result) {
+        let mut reached = false;
+        for parent in &parents {
+            reached |= is_ancestor(worktree, commit, parent).await;
+        }
+        if !reached {
+            parents.push(commit);
+        }
+    }
+    let is_saved = saved.is_some()
+        && staged.is_none()
+        && parents.len() == 1
+        && saved_tree(worktree, session_id).await?.as_deref() == Some(tree);
+    if is_saved {
+        return Ok(());
+    }
+    let mut arguments = vec![
+        "commit-tree",
+        tree,
+        "-m",
+        "Crab: a workflow task's worktree before it was removed",
+    ];
+    for parent in &parents {
+        arguments.extend(["-p", parent]);
+    }
+    let commit = run_git(worktree, None, &arguments).await?;
+    let commit = String::from_utf8_lossy(&commit).trim().to_string();
+    // Refused when another snapshot moved the ref meanwhile.
+    run_git(
+        worktree,
+        None,
+        &[
+            "update-ref",
+            &history_ref(session_id),
+            &commit,
+            saved.as_deref().unwrap_or_default(),
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Saves the worktree as a commit on the chat's hidden ref, chained after the chat's previous
@@ -270,22 +502,84 @@ pub(crate) async fn diff_trees(
         &["diff", "--numstat", "-z", "--no-renames", before, after],
     )
     .await?;
+    String::from_utf8_lossy(&output)
+        .split('\0')
+        .filter(|record| !record.is_empty())
+        .map(numstat_change)
+        .collect()
+}
+
+fn numstat_change(record: &str) -> Result<FileChange> {
+    let mut fields = record.splitn(3, '\t');
+    let (Some(added), Some(removed), Some(path)) = (fields.next(), fields.next(), fields.next())
+    else {
+        anyhow::bail!("unexpected numstat record {record:?}");
+    };
+    Ok(FileChange {
+        path: path.to_string(),
+        added: added.parse().ok(),
+        removed: removed.parse().ok(),
+    })
+}
+
+/// Like [`diff_trees`], each change with git's letter for it: `A`, `M`, `D` or `T`.
+pub(crate) async fn diff_trees_with_status(
+    repository: &Path,
+    before: &str,
+    after: &str,
+) -> Result<Vec<(FileChange, char)>> {
+    let output = run_git(
+        repository,
+        None,
+        &[
+            "diff",
+            "--raw",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            before,
+            after,
+        ],
+    )
+    .await?;
     let text = String::from_utf8_lossy(&output);
+    let mut letters: Vec<(&str, char)> = Vec::new();
     let mut changes = Vec::new();
-    for record in text.split('\0').filter(|record| !record.is_empty()) {
-        let mut fields = record.splitn(3, '\t');
-        let (Some(added), Some(removed), Some(path)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            anyhow::bail!("unexpected numstat record {record:?}");
-        };
-        changes.push(FileChange {
-            path: path.to_string(),
-            added: added.parse().ok(),
-            removed: removed.parse().ok(),
-        });
+    // Every raw record (":modes hashes letter", then the path) comes before the numstat ones.
+    let mut records = text.split('\0').filter(|record| !record.is_empty());
+    while let Some(record) = records.next() {
+        if record.starts_with(':') {
+            let letter = record
+                .rsplit(' ')
+                .next()
+                .and_then(|status| status.chars().next());
+            let (Some(letter), Some(path)) = (letter, records.next()) else {
+                anyhow::bail!("unexpected raw record {record:?}");
+            };
+            letters.push((path, letter));
+        } else {
+            changes.push(numstat_change(record)?);
+        }
     }
-    Ok(changes)
+    let letters: collections::HashMap<&str, char> = letters.into_iter().collect();
+    Ok(changes
+        .into_iter()
+        .map(|change| {
+            let letter = letters.get(change.path.as_str()).copied().unwrap_or('M');
+            (change, letter)
+        })
+        .collect())
+}
+
+/// Those of `commits` that no other of them descends from.
+pub(crate) async fn latest_of(repository: &Path, commits: &[String]) -> Result<Vec<String>> {
+    let mut arguments = vec!["merge-base", "--independent"];
+    arguments.extend(commits.iter().map(String::as_str));
+    let output = run_git(repository, None, &arguments).await?;
+    Ok(String::from_utf8_lossy(&output)
+        .lines()
+        .map(str::to_string)
+        .collect())
 }
 
 /// Snapshots the worktree at the end of a turn and records what changed since `base_commit`.
@@ -573,6 +867,26 @@ pub(crate) enum LineOrigin {
     BeforeChat,
 }
 
+/// Makes a commit after `parent` that only takes `path` as the worktree has it now. Blaming it
+/// stands for `git blame --contents <path> <parent>`, which git before 2.41 (such as the one that
+/// comes with macOS) refuses. No ref points to the commit, so git cleans it up in time.
+async fn commit_file_as_it_is(worktree: &Path, parent: &str, path: &str) -> Result<String> {
+    let index_directory = tempfile::tempdir().context("creating a temporary index directory")?;
+    let index_file = index_directory.path().join("index");
+    let index = Some(index_file.as_path());
+    run_git(worktree, index, &["read-tree", parent]).await?;
+    run_git(worktree, index, &["add", "--force", "--", path]).await?;
+    let tree = run_git(worktree, index, &["write-tree"]).await?;
+    let tree = String::from_utf8_lossy(&tree).trim().to_string();
+    let commit = run_git(
+        worktree,
+        None,
+        &["commit-tree", &tree, "-p", parent, "-m", "Current file"],
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&commit).trim().to_string())
+}
+
 /// Finds which turn wrote `line` (1-based) of `path`, by blaming the worktree file against the
 /// chat's chain of snapshot commits. Lines edited after the last snapshot show as `SinceLastTurn`.
 pub(crate) async fn line_origin(
@@ -584,20 +898,11 @@ pub(crate) async fn line_origin(
 ) -> Result<LineOrigin> {
     ensure!(line >= 1, "lines are numbered from 1");
     let range = format!("{line},{line}");
+    let current = commit_file_as_it_is(worktree, &history_ref(session_id), path).await?;
     let output = run_git(
         worktree,
         None,
-        &[
-            "blame",
-            "--porcelain",
-            "-L",
-            &range,
-            "--contents",
-            path,
-            &history_ref(session_id),
-            "--",
-            path,
-        ],
+        &["blame", "--porcelain", "-L", &range, &current, "--", path],
     )
     .await?;
     let text = String::from_utf8_lossy(&output);
@@ -605,7 +910,7 @@ pub(crate) async fn line_origin(
         .split_whitespace()
         .next()
         .context("git blame printed nothing")?;
-    if sha.chars().all(|character| character == '0') {
+    if sha == current {
         return Ok(LineOrigin::SinceLastTurn);
     }
     for turn in turns {
@@ -677,38 +982,42 @@ pub(crate) fn classify_edits(events: &[BufferEvent]) -> Vec<EditOrigin> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fs::FakeFs;
     use gpui::TestAppContext;
     use project::Project;
     use serde_json::json;
     use settings::SettingsStore;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, process::Output, rc::Rc};
     use util::path;
+
+    /// Runs the real git in `directory` and gives back how it ended.
+    pub(crate) fn git_output(directory: &Path, arguments: &[&str]) -> Output {
+        futures::executor::block_on(
+            new_command("git")
+                .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .current_dir(directory)
+                .output(),
+        )
+        .expect("git runs")
+    }
+
+    /// Runs the real git in `directory`, which must succeed, and gives back what it printed.
+    pub(crate) fn git(directory: &Path, arguments: &[&str]) -> String {
+        let output = git_output(directory, arguments);
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
 
     fn git_repository() -> tempfile::TempDir {
         let directory = tempfile::tempdir().expect("temporary directory");
-        for arguments in [
-            &["init", "-b", "main"][..],
-            &[
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=t@example.com",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "initial",
-            ],
-        ] {
-            let output = std::process::Command::new("git")
-                .args(arguments)
-                .current_dir(directory.path())
-                .output()
-                .expect("git runs");
-            assert!(output.status.success(), "{output:?}");
-        }
+        git(directory.path(), &["init", "-b", "main"]);
+        git(
+            directory.path(),
+            &["commit", "--allow-empty", "-m", "initial"],
+        );
         directory
     }
 
@@ -716,16 +1025,7 @@ mod tests {
     fn a_conflicting_merge_is_kept_with_its_markers_for_an_agent_to_resolve() {
         let repository = git_repository();
         let root = repository.path();
-        let git = |arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
-                .args(arguments)
-                .current_dir(root)
-                .output()
-                .expect("git runs");
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        };
+        let git = |arguments: &[&str]| git(root, arguments);
         let commit_on = |branch: &str, app: Option<&str>| {
             git(&["checkout", "--quiet", "-B", branch, "main"]);
             if let Some(app) = app {
@@ -777,16 +1077,7 @@ mod tests {
     ) -> (tempfile::TempDir, impl Fn(&[&str]) -> String, String) {
         let repository = git_repository();
         let root = repository.path().to_path_buf();
-        let git = move |arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
-                .args(arguments)
-                .current_dir(&root)
-                .output()
-                .expect("git runs");
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        };
+        let git = move |arguments: &[&str]| git(&root, arguments);
         std::fs::write(repository.path().join("a.txt"), "one\n").unwrap();
         git(&["add", "--all"]);
         git(&["commit", "--quiet", "-m", "a"]);
@@ -857,6 +1148,41 @@ mod tests {
         assert_eq!(conflicted, ["a.txt"]);
         let text = std::fs::read_to_string(root.join("a.txt")).unwrap();
         assert!(text.contains("<<<<<<< ") && text.contains(">>>>>>> "), "{text}");
+    }
+
+    #[gpui::test]
+    async fn a_diff_with_status_tells_added_modified_and_deleted_files_apart(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let repository = git_repository();
+        let root = repository.path();
+        std::fs::write(root.join("kept.txt"), "one\n").expect("write");
+        std::fs::write(root.join("gone.txt"), "bye\n").expect("write");
+        let before = snapshot_tree(root).await.expect("snapshot before");
+        std::fs::write(root.join("kept.txt"), "one\ntwo\n").expect("write");
+        std::fs::write(root.join("with a space.txt"), "new\n").expect("write");
+        std::fs::write(root.join("blob.bin"), [0u8, 159, 146]).expect("write");
+        std::fs::remove_file(root.join("gone.txt")).expect("remove");
+        let after = snapshot_tree(root).await.expect("snapshot after");
+
+        let mut files: Vec<(String, Option<u32>, char)> =
+            diff_trees_with_status(root, &before, &after)
+                .await
+                .expect("diff")
+                .into_iter()
+                .map(|(change, letter)| (change.path, change.added, letter))
+                .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                ("blob.bin".to_string(), None, 'A'),
+                ("gone.txt".to_string(), Some(0), 'D'),
+                ("kept.txt".to_string(), Some(1), 'M'),
+                ("with a space.txt".to_string(), Some(1), 'A'),
+            ]
+        );
     }
 
     #[gpui::test]
@@ -954,16 +1280,7 @@ mod tests {
         cx.executor().allow_parking();
         let repository = git_repository();
         let root = repository.path();
-        let git = |arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
-                .args(arguments)
-                .current_dir(root)
-                .output()
-                .expect("git runs");
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        };
+        let git = |arguments: &[&str]| git(root, arguments);
         std::fs::write(root.join("f.txt"), "a\nb\nc\nz\n").expect("write");
         git(&["add", "f.txt"]);
         git(&["commit", "-m", "add f"]);

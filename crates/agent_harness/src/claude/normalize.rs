@@ -742,7 +742,18 @@ impl Normalizer {
                     input_tokens: f.usage.input_tokens,
                     output_tokens: f.usage.output_tokens,
                 };
-                let done = if f.subtype == "success" {
+                let done = if f.subtype == "success" && f.is_error {
+                    AgentEvent::Done {
+                        status: if interrupted {
+                            DoneStatus::Interrupted
+                        } else {
+                            DoneStatus::Errored
+                        },
+                        result: None,
+                        error: f.result.filter(|text| !text.trim().is_empty()),
+                        session_id: f.session_id,
+                    }
+                } else if f.subtype == "success" {
                     AgentEvent::Done {
                         status: if interrupted {
                             DoneStatus::Interrupted
@@ -1529,6 +1540,22 @@ mod tests {
                     message: "Couldn't compact the conversation: prompt_too_long".into()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_success_marked_as_an_error_is_an_error() {
+        let done = result_done(
+            r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":404,"result":"There's an issue with the selected model (nope).","session_id":"s1"}"#,
+        );
+        assert_eq!(
+            done,
+            AgentEvent::Done {
+                status: DoneStatus::Errored,
+                result: None,
+                error: Some("There's an issue with the selected model (nope).".into()),
+                session_id: Some("s1".into()),
+            }
         );
     }
 

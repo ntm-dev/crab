@@ -4,9 +4,23 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+- **Agent Workflows**, opened from the activity bar: draw a diagram of tasks, choose the agent that does each one, connect them, and run them. Tasks that do not depend on each other run at the same time, each in its own git worktree.
+- A Coordinator node can add tasks while the workflow runs. An Integrator node runs last and gathers what the other nodes left.
+- The results of a run show an overview, the time each task took, its failures and the files it changed. Each node shows its result, the prompt it was sent and its earlier tries.
+- Workflows can be imported from TOML, and earlier runs can be opened again from the run history.
+- When a workflow ends, the git worktrees of its finished tasks are removed after their work is saved. Turn off `clean_up_workflow_worktrees` in the `agent_chat` settings to keep them.
+
+## 1.0.9 - 2026-12-28
+
 - Settings has an **Update Channel** option. Choose **Beta** to receive pre-releases with features that are still being tested; Crab checks for them right away. Choose **Stable** (or run the `auto update: return to stable` command) to go back: Crab installs the latest stable release even when it is older than the beta you are running.
 - Fixed the scrollbar of the Stashes and Worktrees lists in the Git panel: after you scrolled the list, the thumb jumped to the top and could not be dragged. It now stays where the scroll position puts it.
 - The terminal tooltip shows the full working directory of the terminal right above the shell integration line, and not only with Show Details. The text in the tooltip can be selected and copied. Tabs and the header still show the folder name.
+- When a beta newer than your stable version is out, Crab tells you once, with a button that switches to the Beta channel and another that shows what the beta has that stable has not.
+- Bookmarks have their own panel, opened from the activity bar: each one is listed with its file, line and label. Right-click a bookmark to rename it or give it a color. The Go menu has Toggle Bookmark and Bookmarks.
+- Right-click the empty space of the activity bar to choose which entries it shows.
+- The active tab of the editor and of the bottom panel has rounded corners that flow into the content below it, and hovering another tab rounds it the same way.
+- Drag the corner where the sidebar meets the bottom panel to resize both at once.
+- Fixed split terminals, and the panel's hidden tabs, not coming back after a restart.
 
 ## 1.0.8 - 2026-12-17
 

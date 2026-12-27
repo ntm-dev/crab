@@ -1,10 +1,7 @@
-#![allow(unused, non_upper_case_globals)]
-
-use cocoa::appkit::CGFloat;
 use core_foundation::{
     array::{
-        CFArray, CFArrayAppendArray, CFArrayAppendValue, CFArrayCreateMutable, CFArrayGetCount,
-        CFArrayGetValueAtIndex, CFArrayRef, CFMutableArrayRef, kCFTypeArrayCallBacks,
+        CFArray, CFArrayAppendValue, CFArrayCreateMutable, CFArrayRef, CFMutableArrayRef,
+        kCFTypeArrayCallBacks,
     },
     base::{CFRelease, TCFType, kCFAllocatorDefault},
     dictionary::{
@@ -14,22 +11,18 @@ use core_foundation::{
     string::{CFString, CFStringRef},
 };
 use core_foundation_sys::locale::CFLocaleCopyPreferredLanguages;
-use core_graphics::{display::CFDictionary, geometry::CGAffineTransform};
-use core_text::font_descriptor::{
-    TraitAccessors, kCTFontFamilyNameAttribute, kCTFontItalicTrait, kCTFontSlantTrait,
-    kCTFontTraitsAttribute, kCTFontWeightTrait, kCTFontWidthTrait,
-};
+use core_graphics::{base::CGFloat, geometry::CGAffineTransform};
 use core_text::{
-    font::{CTFont, CTFontRef, cascade_list_for_languages},
+    font::{CTFont, CTFontRef},
     font_descriptor::{
-        CTFontDescriptor, CTFontDescriptorCopyAttributes, CTFontDescriptorCreateCopyWithFeature,
-        CTFontDescriptorCreateWithAttributes, CTFontDescriptorCreateWithNameAndSize,
-        CTFontDescriptorRef, kCTFontCascadeListAttribute, kCTFontFeatureSettingsAttribute,
+        CTFontDescriptor, CTFontDescriptorCreateWithAttributes, CTFontDescriptorRef,
+        TraitAccessors, kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute,
+        kCTFontFeatureSettingsAttribute, kCTFontItalicTrait, kCTFontSlantTrait,
+        kCTFontTraitsAttribute, kCTFontWeightTrait,
     },
 };
 use font_kit::font::Font as FontKitFont;
 use gpui::{FontFallbacks, FontFeatures};
-use std::ptr;
 
 pub fn apply_features_and_fallbacks(
     font: &mut FontKitFont,

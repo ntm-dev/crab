@@ -537,7 +537,7 @@ mod tests {
         );
         // Nothing changed: nothing more.
         let count = feed.messages().len();
-        feed.observe(key.clone(), &run, titles, now);
+        feed.observe(key, &run, titles, now);
         assert_eq!(feed.messages().len(), count);
     }
 

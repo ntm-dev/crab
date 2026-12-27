@@ -5,6 +5,7 @@
 * Prefer implementing functionality in existing files unless it is a new logical component. Avoid creating many small files.
 * Avoid using functions that panic like `unwrap()`, instead use mechanisms like `?` to propagate errors.
 * Be careful with operations like indexing which may panic if the indexes are out of bounds.
+* Never ignore or hide warnings from the compiler, Clippy or the build. Fix the cause: no `#[allow(...)]`, no lint or Cargo setting that mutes them, no local alias that only dodges a deprecation. If a warning cannot be fixed, say which one and why.
 * Never silently discard errors with `let _ =` on fallible operations. Always handle errors appropriately:
   - Propagate errors with `?` when the calling function should handle them
   - Use `.log_err()` or similar when you need to ignore errors but want visibility

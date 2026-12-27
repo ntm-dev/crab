@@ -3,6 +3,7 @@
 
 use super::{format_duration, time_of};
 use crate::{
+    chrome,
     history::{started_label, stopped_tasks},
     inspector::field,
     interaction::SAVE_DELAY,
@@ -103,6 +104,7 @@ impl DiagramView {
         &self,
         handle: &RunHandle,
         palette: &Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let run = handle.run(cx);
@@ -153,11 +155,9 @@ impl DiagramView {
             .note
             .as_ref()
             .map(|note| field(t!("Note"), &note.editor, palette));
-        v_flex()
+        let content = v_flex()
             .id("diagram-overview")
             .debug_selector(|| "diagram-overview".into())
-            .size_full()
-            .overflow_y_scroll()
             .px_3()
             .py_2()
             .gap_1p5()
@@ -189,7 +189,9 @@ impl DiagramView {
                     .pt_1()
                     .children(self.render_broadcast(palette, cx)),
             )
-            .child(div().max_w(px(560.)).pt_1().children(note))
+            .child(div().max_w(px(560.)).pt_1().children(note));
+        let scroll = &self.running.drawer.tab_scroll;
+        chrome::scrolled("diagram-overview-scrollbar", content, scroll, window, cx)
             .into_any_element()
     }
 

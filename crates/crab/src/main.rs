@@ -216,67 +216,52 @@ fn install_panic_hook() {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(clippy::disallowed_methods, reason = "the string is autoreleased")]
-#[allow(deprecated, reason = "`cocoa` is deprecated in favor of `objc2`")]
 fn set_macos_process_name() {
-    use cocoa::{
-        base::{id, nil},
-        foundation::{NSAutoreleasePool, NSString},
-    };
-    use objc::{class, msg_send, sel, sel_impl};
+    use objc2::{rc::autoreleasepool, runtime::AnyObject, runtime::ProtocolObject};
+    use objc2_foundation::{NSBundle, NSMutableDictionary, NSProcessInfo, NSString};
 
-    unsafe {
-        let pool = NSAutoreleasePool::new(nil);
-        let info: id = msg_send![class!(NSProcessInfo), processInfo];
-        let name = NSString::alloc(nil).init_str("Crab");
-        let _: () = msg_send![info, setProcessName: name];
+    autoreleasepool(|_| {
+        let name = NSString::from_str("Crab");
+        NSProcessInfo::processInfo().setProcessName(&name);
 
-        let bundle: id = msg_send![class!(NSBundle), mainBundle];
-        let bundle_info: id = msg_send![bundle, infoDictionary];
-        if bundle_info != nil {
-            let is_mutable: bool =
-                msg_send![bundle_info, isKindOfClass: class!(NSMutableDictionary)];
-            if is_mutable {
-                let key = NSString::alloc(nil).init_str("CFBundleName");
-                let _: () = msg_send![bundle_info, setObject: name forKey: key];
-            }
+        let Some(bundle_info) = NSBundle::mainBundle().infoDictionary() else {
+            return;
+        };
+        let bundle_info: &AnyObject = &bundle_info;
+        if let Some(bundle_info) = bundle_info.downcast_ref::<NSMutableDictionary>() {
+            let key = NSString::from_str("CFBundleName");
+            // SAFETY: `CFBundleName` holds a string, and `NSString` can be copied as a key.
+            unsafe { bundle_info.setObject_forKey(&name, ProtocolObject::from_ref(&*key)) };
         }
-        let _: () = msg_send![pool, drain];
-    }
+    });
 }
 
 #[cfg(target_os = "macos")]
-#[allow(deprecated, reason = "`cocoa` is deprecated in favor of `objc2`")]
 fn set_macos_dock_icon() {
-    use cocoa::{
-        base::{id, nil},
-        foundation::{NSAutoreleasePool, NSString},
-    };
-    use objc::{class, msg_send, sel, sel_impl};
+    use objc2::{AnyThread as _, MainThreadMarker, rc::autoreleasepool};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{NSBundle, NSData, NSString};
 
     static ICON: &[u8] = include_bytes!("../resources/app-icon@2x.png");
 
-    unsafe {
-        let pool = NSAutoreleasePool::new(nil);
-        let bundle: id = msg_send![class!(NSBundle), mainBundle];
-        let bundle_path: id = msg_send![bundle, bundlePath];
-        let app_suffix = NSString::alloc(nil).init_str(".app");
-        let in_app_bundle: bool = bundle_path != nil && msg_send![bundle_path, hasSuffix: app_suffix];
-        if !in_app_bundle {
-            let data: id = msg_send![
-                class!(NSData),
-                dataWithBytes: ICON.as_ptr() as *const std::ffi::c_void
-                length: ICON.len()
-            ];
-            let image: id = msg_send![class!(NSImage), alloc];
-            let image: id = msg_send![image, initWithData: data];
-            if image != nil {
-                let app: id = msg_send![class!(NSApplication), sharedApplication];
-                let _: () = msg_send![app, setApplicationIconImage: image];
-            }
+    let Some(main_thread) = MainThreadMarker::new() else {
+        log::error!("the dock icon can only be set from the main thread");
+        return;
+    };
+    autoreleasepool(|_| {
+        let bundle_path = NSBundle::mainBundle().bundlePath();
+        if bundle_path.hasSuffix(&NSString::from_str(".app")) {
+            return;
         }
-        let _: () = msg_send![pool, drain];
-    }
+        let data = NSData::with_bytes(ICON);
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            // SAFETY: the image is not nil.
+            unsafe {
+                NSApplication::sharedApplication(main_thread)
+                    .setApplicationIconImage(Some(&image))
+            };
+        }
+    });
 }
 
 fn main() {

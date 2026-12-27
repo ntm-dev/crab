@@ -17,8 +17,10 @@ pub const NODE_BORDER_WIDTH: f32 = 1.0;
 pub const NODE_SELECTED_BORDER_WIDTH: f32 = 2.0;
 /// Inner space of a node card (`.xy-flow__node { padding: 10px }`).
 pub const NODE_PADDING: f32 = 10.0;
-/// Text size of a node title: xyflow's 12 px (`.xy-flow__node { font-size: 12px }`) plus 2.
-pub const NODE_FONT_SIZE: f32 = 14.0;
+/// How much smaller than a node's title the rest of its text is: the prompt and the badges.
+pub const NODE_SMALL_TEXT_DIFFERENCE: f32 = 4.0;
+/// The least that smaller text gets down to, whatever font size is set.
+pub const NODE_SMALL_TEXT_MIN: f32 = 7.0;
 /// The dashed border of a running node: dash and gap lengths and the speed the dashes travel
 /// around the card, in world units (per second for the speed).
 pub const NODE_RUNNING_DASH: f32 = 6.0;
@@ -72,8 +74,8 @@ pub const TOOLBAR_PADDING: f32 = 4.0;
 /// dragged, in world units like [`EDGE_STROKE_WIDTH`].
 pub const EDGE_SELECTED_STROKE_WIDTH: f32 = 2.0;
 
-/// Width of the inspector on the right of the diagram, in screen pixels.
-pub const INSPECTOR_WIDTH: f32 = 280.0;
+/// Width of the sidebar on the right of the diagram until it is dragged, in screen pixels.
+pub const SIDEBAR_WIDTH: f32 = 300.0;
 /// Space around and between the fields of the inspector.
 pub const INSPECTOR_PADDING: f32 = 8.0;
 /// Inner space of a text field in the inspector.
@@ -98,19 +100,37 @@ pub const NODE_ICON_SIZE: f32 = 20.0;
 pub const NODE_ICON_TILE_BORDER_WIDTH: f32 = 1.0;
 /// The tile's background is the node's color with its alpha times this.
 pub const NODE_ICON_TILE_BACKGROUND_FACTOR: f32 = 0.5;
-/// Text size of the prompt under a node's title, in world units.
-pub const NODE_SUBTITLE_FONT_SIZE: f32 = 10.0;
-/// Line heights of a node's title and of its prompt, in world units: fixed, so that how many
-/// prompt lines fit in a card can be worked out before layout.
-pub const NODE_TITLE_LINE_HEIGHT: f32 = 22.0;
-pub const NODE_SUBTITLE_LINE_HEIGHT: f32 = 14.0;
+/// Line heights of a node's title and of its smaller text, as multiples of their sizes: fixed,
+/// so that how many prompt lines fit in a card can be worked out before layout.
+pub const NODE_TITLE_LINE_HEIGHT: f32 = 22.0 / 14.0;
+pub const NODE_SMALL_LINE_HEIGHT: f32 = 1.4;
 /// Space between a node's title and its prompt, in world units.
 pub const NODE_TEXT_GAP: f32 = 2.0;
-/// A guess at the average width of a title character, as a fraction of [`NODE_FONT_SIZE`]. On
-/// the wide side for a bold font, so a title near the limit counts as two lines.
-pub const NODE_TITLE_CHARACTER_WIDTH: f32 = 0.6;
 /// Side of a color or icon choice in the settings and the inspector, in screen pixels.
 pub const SWATCH_SIZE: f32 = 22.0;
+
+/// The text sizes of a node card, in world units: the title has the size of the interface font in
+/// the settings, and the rest is [`NODE_SMALL_TEXT_DIFFERENCE`] smaller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NodeText {
+    pub title: f32,
+    pub title_line: f32,
+    pub small: f32,
+    pub small_line: f32,
+}
+
+impl NodeText {
+    pub fn of(cx: &App) -> Self {
+        let title = f32::from(theme::theme_settings(cx).ui_font_size(cx));
+        let small = (title - NODE_SMALL_TEXT_DIFFERENCE).max(NODE_SMALL_TEXT_MIN);
+        Self {
+            title,
+            title_line: title * NODE_TITLE_LINE_HEIGHT,
+            small,
+            small_line: small * NODE_SMALL_LINE_HEIGHT,
+        }
+    }
+}
 
 /// The colors of a diagram, taken from the active theme.
 #[derive(Clone, Copy, Debug)]

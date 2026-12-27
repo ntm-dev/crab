@@ -2,9 +2,15 @@
 //! start to the end of the run (to now while it goes). A press on a bar selects its node.
 
 use super::{clock_time, format_duration};
-use crate::{edit::Selection, style::Palette, view::{DiagramView, display_title}};
+use crate::{
+    chrome,
+    edit::Selection,
+    history::SCROLLBAR_ROOM,
+    style::Palette,
+    view::{DiagramView, display_title},
+};
 use agent_chat::RunHandle;
-use gpui::{Hsla, SharedString, px, relative};
+use gpui::{Hsla, SharedString, Window, px, relative};
 use i18n::t;
 use orchestrator::{Run, Status, now_ms};
 use ui::{Tooltip, prelude::*};
@@ -128,6 +134,7 @@ impl DiagramView {
         &self,
         handle: &RunHandle,
         palette: &Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let going = !handle.run(cx).is_finished() && !crate::follow::interrupted(handle, cx);
@@ -187,7 +194,7 @@ impl DiagramView {
                 let node = row.id.clone();
                 let selector = format!("diagram-gantt-bar-{}-{number}", row.id);
                 div()
-                    .debug_selector(move || selector.clone())
+                    .debug_selector(move || selector)
                     .id(SharedString::from(format!("diagram-gantt-bar-{}-{number}", row.id)))
                     .absolute()
                     .top(px((ROW_HEIGHT - BAR_HEIGHT) / 2.))
@@ -227,15 +234,16 @@ impl DiagramView {
                         .children(bars),
                 )
         });
-        v_flex()
+        let content = v_flex()
             .id("diagram-gantt")
             .debug_selector(|| "diagram-gantt".into())
-            .size_full()
-            .px_3()
+            .pl_3()
+            .pr(px(SCROLLBAR_ROOM))
             .py_1()
-            .overflow_y_scroll()
             .child(axis)
-            .children(rows)
+            .children(rows);
+        let scroll = &self.running.drawer.tab_scroll;
+        chrome::scrolled("diagram-gantt-scrollbar", content, scroll, window, cx)
             .into_any_element()
     }
 }

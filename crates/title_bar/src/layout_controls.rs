@@ -256,9 +256,8 @@ impl TitleBar {
                         cx,
                     )
                 })
-                .on_click({
-                    let workspace = workspace.clone();
-                    move |_, window, cx| toggle_dock(&workspace, DockPosition::Bottom, window, cx)
+                .on_click(move |_, window, cx| {
+                    toggle_dock(&workspace, DockPosition::Bottom, window, cx)
                 }),
             )
     }
@@ -412,9 +411,8 @@ fn build_layout_menu(
                 },
             )
             .separator()
-            .entry(t!("Restore Defaults"), None, {
-                let workspace = workspace.clone();
-                move |_, cx| restore_defaults(&workspace, cx)
+            .entry(t!("Restore Defaults"), None, move |_, cx| {
+                restore_defaults(&workspace, cx)
             })
     })
 }
