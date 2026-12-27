@@ -4,6 +4,12 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+- **Agent Workflows**, opened from the activity bar: draw a diagram of tasks, choose the agent that does each one, connect them, and run them. Tasks that do not depend on each other run at the same time, each in its own git worktree.
+- A Coordinator node can add tasks while the workflow runs. An Integrator node runs last and gathers what the other nodes left.
+- The results of a run show an overview, the time each task took, its failures and the files it changed. Each node shows its result, the prompt it was sent and its earlier tries.
+- Workflows can be imported from TOML, and earlier runs can be opened again from the run history.
+- When a workflow ends, the git worktrees of its finished tasks are removed after their work is saved. Turn off `clean_up_workflow_worktrees` in the `agent_chat` settings to keep them.
+
 ## 1.0.9 - 2026-12-28
 
 - Settings has an **Update Channel** option. Choose **Beta** to receive pre-releases with features that are still being tested; Crab checks for them right away. Choose **Stable** (or run the `auto update: return to stable` command) to go back: Crab installs the latest stable release even when it is older than the beta you are running.

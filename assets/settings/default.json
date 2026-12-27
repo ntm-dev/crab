@@ -141,6 +141,9 @@
     "confirm_quit_while_working": true,
     // Keeps the computer from going to sleep while an agent is working.
     "prevent_idle_sleep": true,
+    // Removes the git worktrees of a workflow's finished tasks when it ends. Their work is saved
+    // first. Those of failed tasks and of the last results stay until the workflow runs again.
+    "clean_up_workflow_worktrees": true,
     // Lets Claude Code chats use Chrome through the Claude in Chrome extension.
     "claude_in_chrome": true,
     // How the Git panel writes commit messages.

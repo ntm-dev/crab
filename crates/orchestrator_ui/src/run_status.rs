@@ -17,7 +17,11 @@ use util::ResultExt as _;
 /// How many running tasks the bar names before it only counts the rest.
 const NAMED_TASKS: usize = 2;
 pub(crate) const STATUS_HEIGHT: f32 = 28.;
-const STATUS_MAX_WIDTH: f32 = 640.;
+const STATUS_MAX_WIDTH: f32 = 920.;
+/// The bar may get this wide even where the canvas is too narrow to stay clear of the mini map.
+const STATUS_MIN_ROOM: f32 = 400.;
+/// How wide the bar must be allowed to get to say how long ago the run started.
+const STATUS_STARTED_ROOM: f32 = 820.;
 /// How strongly the ended tasks tint the bar behind its text.
 const PROGRESS_OPACITY: f32 = 0.22;
 /// How often the bar is drawn again for how long ago the run started.
@@ -71,8 +75,11 @@ impl NamedText {
                 )
             })
         };
+        // Clipped, so that a line with no room even for its fixed parts never runs over what
+        // stands next to it.
         h_flex()
             .min_w_0()
+            .overflow_hidden()
             .children(fixed(&self.before))
             .when(!self.names.is_empty(), |line| {
                 line.child(
@@ -190,6 +197,24 @@ pub(crate) fn started_label(seconds: u64) -> SharedString {
     t!("Started {time} ago", time = time)
 }
 
+/// The mark of something that runs: an open circle that turns, still when `animated` is off or
+/// the system asks for less motion.
+pub(crate) fn running_icon(
+    id: impl Into<ElementId>,
+    size: IconSize,
+    animated: bool,
+    cx: &App,
+) -> AnyElement {
+    let icon = Icon::new(IconName::LoadCircle)
+        .size(size)
+        .color(Color::Accent);
+    if animated && !cx.reduce_motion() {
+        icon.with_keyed_rotate_animation(id, 1).into_any_element()
+    } else {
+        icon.into_any_element()
+    }
+}
+
 impl DiagramView {
     /// Draws the bar again now and then while a run goes, so how long ago it started stays true.
     pub(crate) fn sync_clock(&mut self, cx: &mut Context<Self>) {
@@ -257,14 +282,12 @@ impl DiagramView {
             .filter(|node| running.contains(&node.id))
             .map(|node| display_title(&node.title))
             .collect();
-        let icon = Icon::new(IconName::ArrowCircle)
-            .size(IconSize::XSmall)
-            .color(Color::Accent);
-        let icon = if self.drawn().settings.animation && !cx.reduce_motion() {
-            icon.with_rotate_animation(2).into_any_element()
-        } else {
-            icon.into_any_element()
-        };
+        let icon = running_icon(
+            "diagram-run-status-icon",
+            IconSize::XSmall,
+            self.drawn().settings.animation,
+            cx,
+        );
         // The bar fills from the left as tasks end: the done ones, then the failed ones. A clip
         // only cuts straight, so each fill is a whole pill the shape of the bar, cut at its share
         // from the left: its ends stay as round as the bar's. The failed fill goes from the left
@@ -300,6 +323,16 @@ impl DiagramView {
             share(done),
             cx.theme().status().success,
         );
+        // Centered, so it keeps clear of the mini map in the corner on both sides.
+        let corner = if self.editing.minimap_hidden {
+            CONTROLS_MARGIN
+        } else {
+            crate::minimap::MINIMAP_WIDTH + 2. * CONTROLS_MARGIN
+        };
+        let room = f32::from(self.bounds.get().size.width) - 2. * corner;
+        let max_width = room.clamp(STATUS_MIN_ROOM, STATUS_MAX_WIDTH);
+        // The least important part, left out where the names of the running tasks need the room.
+        let started = started.filter(|_| max_width >= STATUS_STARTED_ROOM);
         let dot = || Label::new("·").size(LabelSize::Small).color(Color::Muted);
         let fixed = |label: Label| div().flex_none().child(label);
         let pill = h_flex()
@@ -308,7 +341,7 @@ impl DiagramView {
             .occlude()
             .overflow_hidden()
             .h(px(STATUS_HEIGHT))
-            .max_w(px(STATUS_MAX_WIDTH))
+            .max_w(px(max_width))
             .px_3()
             .gap_1p5()
             .rounded_full()

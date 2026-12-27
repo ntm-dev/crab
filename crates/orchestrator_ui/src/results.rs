@@ -1,7 +1,8 @@
 //! The drawer under the diagram that shows the run on it the way a scheduler shows a run: an
-//! overview, a Gantt chart of every try, how long the diagram's last runs took, and what failed.
-//! The toolbar's "Results" opens it while a run is shown (see [`DiagramView::toggle_drawer`]);
-//! the diagram above it shrinks, so what floats over the diagram stays in sight.
+//! overview, a Gantt chart of every try, the history of the diagram's runs with how long they
+//! took, and what failed. The toolbar's "Results" opens it once the diagram has run (see
+//! [`DiagramView::toggle_drawer`]); the diagram above it shrinks, so what floats over the diagram
+//! stays in sight.
 
 mod durations;
 mod failures;
@@ -9,14 +10,12 @@ mod gantt;
 mod overview;
 
 use crate::{
+    chrome::{self, TabLook},
     style::{CONTROL_SEPARATOR_WIDTH, INSPECTOR_PADDING, Palette},
     view::DiagramView,
 };
 use agent_chat::PastRun;
-use gpui::{
-    CursorStyle, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Task, Window, canvas, px,
-};
+use gpui::{CursorStyle, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Task, Window, px};
 use i18n::t;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ui::prelude::*;
@@ -38,24 +37,28 @@ pub(crate) const DURATION_RUNS: usize = 20;
 pub(crate) enum DrawerTab {
     #[default]
     Overview,
+    /// Every file the run changed (see [`crate::changed_files`]).
+    Files,
     Gantt,
-    Durations,
+    History,
     Failures,
 }
 
 impl DrawerTab {
-    const ALL: [DrawerTab; 4] = [
+    const ALL: [DrawerTab; 5] = [
         DrawerTab::Overview,
+        DrawerTab::Files,
         DrawerTab::Gantt,
-        DrawerTab::Durations,
+        DrawerTab::History,
         DrawerTab::Failures,
     ];
 
     fn key(self) -> &'static str {
         match self {
             DrawerTab::Overview => "overview",
+            DrawerTab::Files => "files",
             DrawerTab::Gantt => "gantt",
-            DrawerTab::Durations => "durations",
+            DrawerTab::History => "history",
             DrawerTab::Failures => "failures",
         }
     }
@@ -63,8 +66,9 @@ impl DrawerTab {
     fn label(self) -> SharedString {
         match self {
             DrawerTab::Overview => t!("Overview"),
+            DrawerTab::Files => t!("Files changed"),
             DrawerTab::Gantt => t!("Gantt"),
-            DrawerTab::Durations => t!("Durations"),
+            DrawerTab::History => t!("Run history"),
             DrawerTab::Failures => t!("Failures"),
         }
     }
@@ -79,9 +83,15 @@ pub(crate) struct Drawer {
     height: Option<f32>,
     /// While its top edge is dragged: where the pointer was at the press, and the height then.
     resizing: Option<(f32, f32)>,
-    /// The diagram's runs for "Durations", newest first, once read.
+    /// The diagram's runs for "Run history", newest first, once read.
     pub(crate) runs: Option<Vec<PastRun>>,
-    _loading: Option<Task<()>>,
+    pub(crate) _loading: Option<Task<()>>,
+    /// Whether the history shows how long the runs took instead of listing them.
+    pub(crate) chart: bool,
+    /// Where the list of runs is scrolled to, for its scrollbar.
+    pub(crate) scroll: ScrollHandle,
+    /// Where the tab shown, when it is not the history, is scrolled to.
+    pub(crate) tab_scroll: ScrollHandle,
     /// The field for the note of the run shown.
     pub(crate) note: Option<NoteField>,
     /// The field for a message to the running tasks (see [`crate::broadcast`]).
@@ -125,10 +135,17 @@ pub(crate) fn clock_time(ms: u64) -> String {
 impl DiagramView {
     /// Opens or closes the drawer.
     pub(crate) fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
+        let no_run = self.run_handle().is_none();
         let drawer = &mut self.running.drawer;
         drawer.open = !drawer.open;
-        if drawer.open && drawer.tab == DrawerTab::Durations {
-            self.load_drawer_runs(cx);
+        if drawer.open {
+            // Opened to pick a run, it stays on the list once one is picked.
+            if no_run {
+                drawer.tab = DrawerTab::History;
+            }
+            if drawer.tab == DrawerTab::History {
+                self.load_history(cx);
+            }
         }
         cx.notify();
     }
@@ -139,23 +156,16 @@ impl DiagramView {
 
     pub(crate) fn show_drawer_tab(&mut self, tab: DrawerTab, cx: &mut Context<Self>) {
         self.running.drawer.tab = tab;
-        if tab == DrawerTab::Durations {
-            self.load_drawer_runs(cx);
+        self.running.drawer.tab_scroll.set_offset(Default::default());
+        if tab == DrawerTab::History {
+            self.load_history(cx);
         }
         cx.notify();
     }
 
-    /// (Re)reads the diagram's runs for "Durations"; the bars shown stay until they are read.
-    fn load_drawer_runs(&mut self, cx: &mut Context<Self>) {
-        let reading = self.run_starter().history(&self.diagram.id, cx);
-        self.running.drawer._loading = Some(cx.spawn(async move |view, cx| {
-            let runs = reading.await;
-            view.update(cx, |view, cx| {
-                view.running.drawer.runs = Some(runs);
-                cx.notify();
-            })
-            .ok();
-        }));
+    pub(crate) fn toggle_duration_chart(&mut self, cx: &mut Context<Self>) {
+        self.running.drawer.chart = !self.running.drawer.chart;
+        cx.notify();
     }
 
     fn start_drawer_resize(
@@ -172,7 +182,8 @@ impl DiagramView {
 
     /// Follows the pointer dragging the drawer's top edge, leaving the diagram at least
     /// [`CANVAS_MIN_HEIGHT`].
-    fn resize_drawer(&mut self, y: Pixels, cx: &mut Context<Self>) {
+    fn resize_drawer(&mut self, pointer: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let y = pointer.y;
         let Some((from, height)) = self.running.drawer.resizing else {
             return;
         };
@@ -192,7 +203,7 @@ impl DiagramView {
         }
     }
 
-    /// The drawer, while it is open and a run is shown.
+    /// The drawer, while it is open and the diagram has run.
     pub(crate) fn render_drawer(
         &self,
         palette: &Palette,
@@ -200,31 +211,55 @@ impl DiagramView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let drawer = &self.running.drawer;
-        if !drawer.open {
+        if !drawer.open || !self.has_history() {
             return None;
         }
-        let handle = self.run_handle()?.clone();
-        let tabs = DrawerTab::ALL.map(|tab| {
-            let key = tab.key();
-            div()
-                .debug_selector(move || format!("diagram-drawer-tab-{key}"))
-                .child(
-                    Button::new(SharedString::from(format!("diagram-drawer-tab-{key}")), tab.label())
-                        .label_size(LabelSize::Small)
-                        .toggle_state(drawer.tab == tab)
-                        .on_click(cx.listener(move |view, _, _, cx| view.show_drawer_tab(tab, cx))),
+        let handle = self.run_handle().cloned();
+        // With no run shown, only the history has something to say: a run is picked there.
+        let shown_tab = if handle.is_some() {
+            drawer.tab
+        } else {
+            DrawerTab::History
+        };
+        let tabs: Vec<_> = DrawerTab::ALL
+            .into_iter()
+            .filter(|tab| handle.is_some() || *tab == DrawerTab::History)
+            .enumerate()
+            .map(|(index, tab)| {
+                chrome::tab(
+                    format!("diagram-drawer-tab-{}", tab.key()),
+                    tab.label(),
+                    (tab == DrawerTab::Files)
+                        .then(|| self.run_file_count())
+                        .flatten(),
+                    TabLook {
+                        selected: shown_tab == tab,
+                        at_border: index == 0,
+                        padding: TAB_PADDING,
+                    },
+                    palette,
+                    cx,
                 )
-        });
-        let close = div().debug_selector(|| "diagram-drawer-close".into()).child(
-            IconButton::new("diagram-drawer-close", IconName::Close)
-                .icon_size(IconSize::Small)
-                .on_click(cx.listener(|view, _, _, cx| view.toggle_drawer(cx))),
-        );
-        let body = match drawer.tab {
-            DrawerTab::Overview => self.render_overview(&handle, palette, cx),
-            DrawerTab::Gantt => self.render_gantt(&handle, palette, cx),
-            DrawerTab::Durations => self.render_durations(&handle, palette, cx),
-            DrawerTab::Failures => self.render_failures(&handle, palette, window, cx),
+                .on_click(cx.listener(move |view, _, _, cx| view.show_drawer_tab(tab, cx)))
+            })
+            .collect();
+        let close = div()
+            .debug_selector(|| "diagram-drawer-close".into())
+            .child(
+                IconButton::new("diagram-drawer-close", IconName::Close)
+                    .icon_size(IconSize::Small)
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_drawer(cx))),
+            );
+        let body = match (shown_tab, &handle) {
+            (DrawerTab::Overview, Some(handle)) => {
+                self.render_overview(handle, palette, window, cx)
+            }
+            (DrawerTab::Files, Some(_)) => self.render_run_files(palette, window, cx),
+            (DrawerTab::Gantt, Some(handle)) => self.render_gantt(handle, palette, window, cx),
+            (DrawerTab::Failures, Some(handle)) => {
+                self.render_failures(handle, palette, window, cx)
+            }
+            (DrawerTab::History, _) | (_, None) => self.render_run_history(palette, window, cx),
         };
         let grip = div()
             .debug_selector(|| "diagram-drawer-resize".into())
@@ -235,32 +270,12 @@ impl DiagramView {
             .h(px(RESIZE_GRIP))
             .cursor(CursorStyle::ResizeRow)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::start_drawer_resize));
-        // While the edge is dragged, the pointer is followed anywhere in the window.
         let resizing = drawer.resizing.is_some().then(|| {
-            let this = cx.entity().downgrade();
-            canvas(
-                |_, _, _| {},
-                move |_, _, window, _| {
-                    let moving = this.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            moving
-                                .update(cx, |view, cx| view.resize_drawer(event.position.y, cx))
-                                .ok();
-                        }
-                    });
-                    let releasing = this.clone();
-                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                            releasing
-                                .update(cx, |view, cx| view.end_drawer_resize(cx))
-                                .ok();
-                        }
-                    });
-                },
+            chrome::follow_drag(
+                cx.entity().downgrade(),
+                Self::resize_drawer,
+                Self::end_drawer_resize,
             )
-            .absolute()
-            .size_full()
         });
         Some(
             v_flex()
@@ -274,14 +289,15 @@ impl DiagramView {
                 .border_color(palette.controls_separator)
                 .child(
                     h_flex()
+                        .relative()
                         .flex_none()
                         .justify_between()
-                        .px(px(INSPECTOR_PADDING))
-                        .py(px(INSPECTOR_PADDING / 2.))
-                        .border_b(px(CONTROL_SEPARATOR_WIDTH))
-                        .border_color(palette.controls_separator)
-                        .child(h_flex().gap_1().children(tabs))
-                        .child(close),
+                        .items_end()
+                        .pr(px(INSPECTOR_PADDING))
+                        .bg(palette.background)
+                        .child(chrome::tab_line(palette))
+                        .child(chrome::tab_strip("diagram-drawer-tabs", tabs))
+                        .child(div().flex_none().self_center().child(close)),
                 )
                 .child(div().flex_1().min_h_0().child(body))
                 .child(grip)
@@ -289,6 +305,8 @@ impl DiagramView {
         )
     }
 }
+
+const TAB_PADDING: f32 = 12.;
 
 #[cfg(test)]
 mod tests {
@@ -326,28 +344,40 @@ mod tests {
             view.set_run_starter(Rc::new(FakeStarter::default()), cx)
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("diagram-results").is_none(), "no run: no results");
+        assert!(
+            cx.debug_bounds("diagram-results").is_none(),
+            "no run: no results"
+        );
 
         view.update(cx, |view, cx| {
             view.show_run(agent_chat::RunHandle::from_saved(going_run()), cx)
         });
         cx.run_until_parked();
-        let button = cx.debug_bounds("diagram-results").expect("a run: its results");
+        let button = cx
+            .debug_bounds("diagram-results")
+            .expect("a run: its results");
         let canvas_before = cx.debug_bounds("diagram-canvas").unwrap();
         cx.simulate_click(button.center(), Modifiers::none());
         cx.run_until_parked();
 
         let drawer = cx.debug_bounds("diagram-drawer").expect("open");
         let canvas = cx.debug_bounds("diagram-canvas").unwrap();
-        assert_eq!(canvas.bottom(), drawer.top(), "the diagram ends where the drawer starts");
+        assert_eq!(
+            canvas.bottom(),
+            drawer.top(),
+            "the diagram ends where the drawer starts"
+        );
         assert_eq!(drawer.bottom(), canvas_before.bottom());
         assert_eq!(f32::from(drawer.size.height), DRAWER_HEIGHT);
         let status = cx.debug_bounds("diagram-run-status").unwrap();
-        assert!(status.bottom() <= drawer.top(), "the status bar stays above it");
+        assert!(
+            status.bottom() <= drawer.top(),
+            "the status bar stays above it"
+        );
 
         for (tab, selector) in [
             ("gantt", "diagram-drawer-tab-gantt"),
-            ("durations", "diagram-drawer-tab-durations"),
+            ("history", "diagram-drawer-tab-history"),
             ("failures", "diagram-drawer-tab-failures"),
             ("overview", "diagram-drawer-tab-overview"),
         ] {
@@ -360,19 +390,63 @@ mod tests {
             );
         }
 
+        // Too narrow for its tabs, it keeps their width and scrolls them.
+        let failures = "diagram-drawer-tab-failures";
+        let wide = cx.debug_bounds(failures).unwrap();
+        cx.simulate_resize(gpui::size(px(380.), px(800.)));
+        cx.run_until_parked();
+        let narrow = cx.debug_bounds(failures).unwrap();
+        let close = cx.debug_bounds("diagram-drawer-close").unwrap();
+        assert_eq!(narrow.size.width, wide.size.width);
+        assert!(narrow.right() > close.left(), "out of sight at first");
+        assert!(close.right() <= px(380.));
+        let overview = cx.debug_bounds("diagram-drawer-tab-overview").unwrap();
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: overview.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(-1000.), px(0.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let scrolled = cx.debug_bounds(failures).unwrap();
+        assert!(scrolled.right() <= close.left() + px(1.), "{scrolled:?}");
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.run_until_parked();
+
         // Its top edge drags it taller, and no smaller than the least.
         let grip = cx.debug_bounds("diagram-drawer-resize").unwrap().center();
         cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(point(grip.x, grip.y - px(60.)), MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(point(grip.x, grip.y - px(60.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(grip.x, grip.y - px(60.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(grip.x, grip.y - px(60.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
         cx.run_until_parked();
-        assert_eq!(view.read_with(cx, |view, _| view.running.drawer.height()), DRAWER_HEIGHT + 60.);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.running.drawer.height()),
+            DRAWER_HEIGHT + 60.
+        );
         let grip = cx.debug_bounds("diagram-drawer-resize").unwrap().center();
         cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(point(grip.x, grip.y + px(1000.)), MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(point(grip.x, grip.y + px(1000.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(grip.x, grip.y + px(1000.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(grip.x, grip.y + px(1000.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
         cx.run_until_parked();
-        assert_eq!(view.read_with(cx, |view, _| view.running.drawer.height()), DRAWER_MIN_HEIGHT);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.running.drawer.height()),
+            DRAWER_MIN_HEIGHT
+        );
 
         let close = cx.debug_bounds("diagram-drawer-close").unwrap();
         cx.simulate_click(close.center(), Modifiers::none());

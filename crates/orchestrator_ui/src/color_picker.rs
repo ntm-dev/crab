@@ -775,7 +775,7 @@ impl Render for ColorPicker {
                 let selector = format!("color-picker-preset-{index}");
                 div()
                     .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
+                    .debug_selector(move || selector)
                     .size(px(SWATCH_SIZE))
                     .rounded_sm()
                     .cursor_pointer()
@@ -819,10 +819,9 @@ impl Render for ColorPicker {
                         })
                         .ok();
                 });
-                let releasing = dragging.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                        releasing.update(cx, |picker, _| picker.release()).ok();
+                        dragging.update(cx, |picker, _| picker.release()).ok();
                     }
                 });
             },

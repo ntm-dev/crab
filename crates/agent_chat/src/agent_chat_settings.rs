@@ -30,6 +30,7 @@ pub struct AgentChatSettings {
     pub steer_while_working: bool,
     pub confirm_quit_while_working: bool,
     pub prevent_idle_sleep: bool,
+    pub clean_up_workflow_worktrees: bool,
     pub claude_in_chrome: bool,
     pub commit_message: CommitMessageSettings,
 }
@@ -111,6 +112,7 @@ impl Settings for AgentChatSettings {
                 == AgentChatWhileWorking::Steer,
             confirm_quit_while_working: content.confirm_quit_while_working.unwrap_or(true),
             prevent_idle_sleep: content.prevent_idle_sleep.unwrap_or(true),
+            clean_up_workflow_worktrees: content.clean_up_workflow_worktrees.unwrap_or(true),
             claude_in_chrome: content.claude_in_chrome.unwrap_or(true),
             commit_message: {
                 let commit_message = content.commit_message.unwrap_or_default();

@@ -121,16 +121,13 @@ impl DiagramView {
             },
         )
         .label(t!("Keep the existing nodes"))
-        .on_click({
-            let this = this.clone();
-            move |state, _, cx| {
-                let keep_nodes = *state == ToggleState::Selected;
-                this.update(cx, |view, cx| {
-                    view.editing.ask_coordinator = Some(AskCoordinator { keep_nodes });
-                    cx.notify();
-                })
-                .ok();
-            }
+        .on_click(move |state, _, cx| {
+            let keep_nodes = *state == ToggleState::Selected;
+            this.update(cx, |view, cx| {
+                view.editing.ask_coordinator = Some(AskCoordinator { keep_nodes });
+                cx.notify();
+            })
+            .ok();
         });
         let buttons = h_flex()
             .gap_2()

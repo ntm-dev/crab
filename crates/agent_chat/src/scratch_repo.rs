@@ -21,6 +21,24 @@ const EXCLUDED: &str = "node_modules/\ntarget/\n.venv/\n__pycache__/\n";
 /// The branch of the scratchpad repository that holds the snapshots, one after the other.
 const SNAPSHOTS: &str = "refs/heads/snapshots";
 
+/// How many worktrees the scratchpad `directory` holds, which are in a folder for each run.
+pub(crate) fn worktrees_in(directory: &Path) -> Result<usize> {
+    let runs = directory.join("worktrees");
+    if !runs.try_exists()? {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for run in std::fs::read_dir(&runs)? {
+        let run = run?;
+        if run.file_type()?.is_dir() {
+            for worktree in std::fs::read_dir(run.path())? {
+                count += usize::from(worktree?.file_type()?.is_dir());
+            }
+        }
+    }
+    Ok(count)
+}
+
 pub(crate) struct ScratchRepo {
     directory: PathBuf,
 }
@@ -152,16 +170,26 @@ impl ScratchRepo {
     ) -> Result<(PathBuf, String)> {
         let parent = self.directory.join("worktrees").join(run);
         std::fs::create_dir_all(&parent)?;
-        let name = (1..)
-            .map(|attempt| {
-                if attempt == 1 {
-                    task.to_string()
-                } else {
-                    format!("{task}-{attempt}")
-                }
-            })
-            .find(|name| !parent.join(name).exists())
-            .context("no free worktree name")?;
+        let mut name = task.to_string();
+        let mut attempt = 1;
+        // A worktree that was removed leaves its branch, and may be made again in its folder.
+        while parent.join(&name).exists()
+            || self
+                .git(
+                    None,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{run}/{name}"),
+                    ],
+                )
+                .await
+                .is_ok()
+        {
+            attempt += 1;
+            name = format!("{task}-{attempt}");
+        }
         let path = parent.join(&name);
         let branch = format!("{run}/{name}");
         let system_git = which::which("git").context("git was not found on PATH")?;

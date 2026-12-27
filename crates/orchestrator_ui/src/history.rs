@@ -1,4 +1,4 @@
-//! The run history of a diagram: a popover under the toolbar lists every run of it, newest
+//! The run history of a diagram: a tab of the results drawer lists every run of it, newest
 //! first, with when it started and how far it got. Picking one shows that run on the nodes, its
 //! statuses and, in the inspector, what each task left (see [`DiagramView::render_node_result`]).
 //!
@@ -8,7 +8,9 @@
 //! are what gets saved. Only the viewport is shared, so panning stays where it was.
 
 use crate::{
+    chrome::{self, TabLook},
     run::node_status,
+    run_status::running_icon,
     style::{
         CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
         INSPECTOR_PADDING, Palette,
@@ -16,18 +18,19 @@ use crate::{
     view::{DiagramView, NodeStatus},
 };
 use agent_chat::{PastRun, RunHandle};
-use gpui::{App, Context, ScrollHandle, Task, Window};
+use gpui::{App, Context, ScrollHandle, Window};
 use i18n::t;
+use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use orchestrator::{Diagram, Run, Status};
 use std::time::SystemTime;
-use ui::{ListItem, WithScrollbar, prelude::*};
+use ui::{ListItem, Tooltip, WithScrollbar, prelude::*};
 
-/// The tallest the list of runs gets before it scrolls, in pixels.
-const HISTORY_MAX_HEIGHT: f32 = 320.;
 /// The width of the list's scrollbar track (a 6 px thumb and 4 px around it), kept free of rows.
 pub(crate) const SCROLLBAR_ROOM: f32 = 14.;
 /// The tallest a task's result gets in the inspector before it scrolls, in pixels.
-const RESULT_MAX_HEIGHT: f32 = 160.;
+const RESULT_MAX_HEIGHT: f32 = 320.;
+/// The room on each side of the name of a [`TaskTab`].
+const TASK_TAB_PADDING: f32 = 2.;
 
 /// The tabs of what the selected node's task did in the run shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,14 +59,6 @@ impl TaskTab {
             TaskTab::Tries => t!("Tries"),
         }
     }
-}
-
-/// The open run history: the runs, once read.
-pub(crate) struct History {
-    runs: Option<Vec<PastRun>>,
-    /// Where the list of runs is scrolled to, for its scrollbar.
-    scroll: ScrollHandle,
-    _loading: Task<()>,
 }
 
 /// A past run picked in the history, while the diagram shows it.
@@ -109,7 +104,11 @@ fn run_detail(run: &Run, live: bool) -> String {
     if !run.is_finished() {
         detail.push_str(" · ");
         // Not finished and not going on: Crab closed while it ran.
-        detail.push_str(&if live { t!("Running now") } else { t!("Interrupted") });
+        detail.push_str(&if live {
+            t!("Running now")
+        } else {
+            t!("Interrupted")
+        });
     }
     detail
 }
@@ -138,34 +137,10 @@ pub(crate) fn started_label(started: SystemTime) -> String {
 }
 
 impl DiagramView {
-    /// Opens or closes the history. It takes the place of the settings and of the inspector, so
-    /// opening it closes the one and clears the selection.
-    pub(crate) fn toggle_history(&mut self, cx: &mut Context<Self>) {
-        if self.running.history.take().is_none() {
-            self.close_settings(cx);
-            self.select(None, cx);
-            self.load_history(cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn close_history(&mut self, cx: &mut Context<Self>) {
-        if self.running.history.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn history_open(&self) -> bool {
-        self.running.history.is_some()
-    }
-
-    /// Whether the toolbar offers the history: the diagram has run (a run is shown, or some
-    /// were found), or the history is open or looked at, so it can be closed again.
+    /// Whether the toolbar offers "Results": the diagram has run (a run is shown or looked at,
+    /// or some were found).
     pub(crate) fn has_history(&self) -> bool {
-        self.running.has_runs
-            || self.run_handle().is_some()
-            || self.history_open()
-            || self.viewing()
+        self.running.has_runs || self.run_handle().is_some() || self.viewing()
     }
 
     /// Reads in the background whether the diagram has runs, for [`Self::has_history`].
@@ -183,41 +158,31 @@ impl DiagramView {
         }));
     }
 
-    /// (Re)reads the runs of the diagram for the open history; the list it showed stays until
-    /// they are read.
+    /// (Re)reads the runs of the diagram for the drawer's history; the list it showed stays
+    /// until they are read.
     pub(crate) fn load_history(&mut self, cx: &mut Context<Self>) {
         let reading = self.run_starter().history(&self.diagram.id, cx);
-        let loading = cx.spawn(async move |view, cx| {
+        self.running.drawer._loading = Some(cx.spawn(async move |view, cx| {
             let runs = reading.await;
             view.update(cx, |view, cx| {
                 view.running.has_runs = !runs.is_empty();
-                if let Some(history) = view.running.history.as_mut() {
-                    history.runs = Some(runs);
-                    cx.notify();
-                }
+                view.running.drawer.runs = Some(runs);
+                cx.notify();
             })
             .ok();
-        });
-        let (runs, scroll) = match self.running.history.take() {
-            Some(history) => (history.runs, history.scroll),
-            None => (None, ScrollHandle::new()),
-        };
-        self.running.history = Some(History {
-            runs,
-            scroll,
-            _loading: loading,
-        });
+        }));
     }
 
-    /// Shows run `index` of the open history on the diagram. A finished or stopped run is looked
+    /// Shows run `index` of the history on the diagram. A finished or stopped run is looked
     /// at on the diagram it ran (see [`Viewing`]); the run going on now is the diagram's own, so
     /// picking it goes back to editing.
     fn show_past_run(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(past) = self
             .running
-            .history
+            .drawer
+            .runs
             .as_ref()
-            .and_then(|history| history.runs.as_ref()?.get(index))
+            .and_then(|runs| runs.get(index))
         else {
             return;
         };
@@ -307,7 +272,6 @@ impl DiagramView {
             h_flex()
                 .debug_selector(|| "diagram-viewing".into())
                 .occlude()
-                .w(self.side_width())
                 .p(px(INSPECTOR_PADDING))
                 .gap(px(INSPECTOR_PADDING))
                 .justify_between()
@@ -363,21 +327,14 @@ impl DiagramView {
         };
         let prompt = SharedString::from(node.prompt.trim().to_string());
         let result = self.render_node_result(&id, palette, window, cx);
-        let section = |label: SharedString| {
-            Label::new(label)
-                .size(LabelSize::Small)
-                .color(Color::Muted)
-        };
+        let section =
+            |label: SharedString| Label::new(label).size(LabelSize::Small).color(Color::Muted);
         Some(
             v_flex()
                 .debug_selector(|| "diagram-inspector".into())
-                .occlude()
-                .w(self.side_width())
+                .w_full()
                 .p(px(INSPECTOR_PADDING))
                 .gap(px(INSPECTOR_PADDING))
-                .bg(palette.controls_background)
-                .border(px(CONTROL_SEPARATOR_WIDTH))
-                .border_color(palette.controls_separator)
                 .child(
                     v_flex()
                         .gap(px(INSPECTOR_PADDING / 2.))
@@ -411,61 +368,83 @@ impl DiagramView {
         self.run_handle()?.path()
     }
 
-    /// The popover under the toolbar, while it is open.
-    pub(crate) fn render_history(
+    /// The drawer's "Run history": every run, newest first, or with "Durations" on, a chart of
+    /// how long they took.
+    pub(crate) fn render_run_history(
         &self,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let history = self.running.history.as_ref()?;
-        let shown = self.marked_run().map(ToOwned::to_owned);
-        let body = match &history.runs {
-            None => Label::new(t!("Loading…"))
-                .size(LabelSize::Small)
-                .color(Color::Muted)
-                .into_any_element(),
-            Some(runs) if runs.is_empty() => Label::new(t!("This workflow has not been run yet."))
-                .size(LabelSize::Small)
-                .color(Color::Muted)
-                .into_any_element(),
-            Some(runs) => div()
-                .debug_selector(|| "diagram-history-runs".into())
-                .relative()
-                .child(
-                    v_flex()
-                        .id("diagram-history-runs")
-                        .max_h(px(HISTORY_MAX_HEIGHT))
-                        // The rows stop short of the scrollbar, drawn over the right edge.
-                        .pr(px(SCROLLBAR_ROOM))
-                        .overflow_y_scroll()
-                        .track_scroll(&history.scroll)
-                        .children(runs.iter().enumerate().map(|(index, past)| {
-                            let selected =
-                                shown.is_some() && past.handle.path() == shown.as_deref();
-                            self.render_past_run(index, past, selected, cx)
-                        })),
-                )
-                .vertical_scrollbar_for(&history.scroll, window, cx)
-                .into_any_element(),
+    ) -> AnyElement {
+        let chart = self.running.drawer.chart;
+        let toggle = Button::new("diagram-history-durations", t!("Durations"))
+            .label_size(LabelSize::Small)
+            .start_icon(Icon::new(IconName::Table).size(IconSize::Small))
+            .toggle_state(chart)
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_duration_chart(cx)));
+        let body = if chart {
+            self.render_durations(palette, cx)
+        } else {
+            self.render_past_runs(window, cx)
         };
-        Some(
-            v_flex()
-                .debug_selector(|| "diagram-history".into())
-                .occlude()
-                .w(self.side_width())
-                .p(px(INSPECTOR_PADDING))
-                .gap(px(INSPECTOR_PADDING / 2.))
-                .bg(palette.controls_background)
-                .border(px(CONTROL_SEPARATOR_WIDTH))
-                .border_color(palette.controls_separator)
-                .child(
-                    Label::new(t!("Run history"))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(body),
-        )
+        v_flex()
+            .debug_selector(|| "diagram-history".into())
+            .size_full()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .justify_end()
+                    .px(px(INSPECTOR_PADDING))
+                    .pt(px(INSPECTOR_PADDING / 2.))
+                    .child(
+                        div()
+                            .debug_selector(|| "diagram-history-durations".into())
+                            .child(toggle),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    fn render_past_runs(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let drawer = &self.running.drawer;
+        let message = |text: SharedString| {
+            div()
+                .px(px(INSPECTOR_PADDING))
+                .child(Label::new(text).size(LabelSize::Small).color(Color::Muted))
+                .into_any_element()
+        };
+        let Some(runs) = drawer.runs.as_ref() else {
+            return message(t!("Loading…"));
+        };
+        if runs.is_empty() {
+            return message(t!("This workflow has not been run yet."));
+        }
+        let shown = self.marked_run().map(ToOwned::to_owned);
+        let scroll = drawer.scroll.clone();
+        div()
+            .debug_selector(|| "diagram-history-runs".into())
+            .relative()
+            .size_full()
+            .child(
+                v_flex()
+                    .id("diagram-history-runs")
+                    .size_full()
+                    // The rows stop short of the scrollbar, drawn over the right edge.
+                    .pr(px(SCROLLBAR_ROOM))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(runs.iter().enumerate().map(|(index, past)| {
+                        let selected = shown.is_some() && past.handle.path() == shown.as_deref();
+                        self.render_past_run(index, past, selected, cx)
+                    })),
+            )
+            .custom_scrollbars(
+                chrome::scrollbar("diagram-history-scrollbar", &scroll, cx),
+                window,
+                cx,
+            )
+            .into_any_element()
     }
 
     fn render_past_run(
@@ -478,16 +457,27 @@ impl DiagramView {
         let run = past.handle.run(cx);
         let (_, _, failed) = run_counts(run);
         // The marks the nodes get (see [`crate::run::render_corner_mark`]).
-        let (icon, color) = if run.stopped {
-            (IconName::NodeStopped, Color::Warning)
+        let still = |icon: IconName, color: Color| {
+            Icon::new(icon)
+                .size(IconSize::Small)
+                .color(color)
+                .into_any_element()
+        };
+        let mark = if run.stopped {
+            still(IconName::NodeStopped, Color::Warning)
         } else if failed > 0 {
-            (IconName::NodeFailed, Color::Error)
+            still(IconName::NodeFailed, Color::Error)
         } else if run.is_finished() {
-            (IconName::NodeDone, Color::Success)
+            still(IconName::NodeDone, Color::Success)
         } else if past.handle.is_live() {
-            (IconName::ArrowCircle, Color::Accent)
+            running_icon(
+                ("diagram-history-running", index),
+                IconSize::Small,
+                self.drawn().settings.animation,
+                cx,
+            )
         } else {
-            (IconName::Dash, Color::Muted)
+            still(IconName::Dash, Color::Muted)
         };
         let detail = run_detail(run, past.handle.is_live());
         div()
@@ -496,7 +486,7 @@ impl DiagramView {
             .child(
                 ListItem::new(("diagram-history-run", index))
                     .toggle_state(selected)
-                    .start_slot(Icon::new(icon).size(IconSize::Small).color(color))
+                    .start_slot(mark)
                     .child(
                         v_flex()
                             .min_w_0()
@@ -529,7 +519,7 @@ impl DiagramView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let state = self.run_handle()?.run(cx).states.get(id)?.clone();
-        let result = self.render_result_text(id, palette, window, cx);
+        let result = self.render_result_text(id, state.tries.is_empty(), palette, window, cx);
         if state.tries.is_empty() {
             // A run that kept no tries: its result alone, as before tries were kept.
             return result.map(|result| {
@@ -541,19 +531,22 @@ impl DiagramView {
         }
         let current = self.running.task_tab;
         let tabs = TaskTab::ALL.map(|tab| {
-            let key = tab.key();
-            div()
-                .debug_selector(move || format!("diagram-inspector-tab-{key}"))
-                .child(
-                    Button::new(SharedString::from(format!("diagram-inspector-tab-{key}")), tab.label())
-                        .label_size(LabelSize::Small)
-                        .size(ButtonSize::Compact)
-                        .toggle_state(current == tab)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.running.task_tab = tab;
-                            cx.notify();
-                        })),
-                )
+            chrome::tab(
+                format!("diagram-inspector-tab-{}", tab.key()),
+                tab.label(),
+                None,
+                TabLook {
+                    selected: current == tab,
+                    at_border: false,
+                    padding: TASK_TAB_PADDING,
+                },
+                palette,
+                cx,
+            )
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.running.task_tab = tab;
+                cx.notify();
+            }))
         });
         let body = match current {
             TaskTab::Result => v_flex()
@@ -587,15 +580,37 @@ impl DiagramView {
                 let now = orchestrator::now_ms();
                 v_flex().gap(px(INSPECTOR_PADDING / 2.)).children(
                     state.tries.iter().enumerate().map(|(index, attempt)| {
-                        let (icon, color, outcome) = match attempt.outcome {
-                            Some(Status::Done) => (IconName::NodeDone, Color::Success, t!("Done")),
-                            Some(_) if attempt.error.as_deref() == Some(orchestrator::STOPPED_ERROR) => {
-                                (IconName::NodeStopped, Color::Warning, t!("Stopped"))
-                            }
-                            Some(_) => (IconName::NodeFailed, Color::Error, t!("Failed")),
-                            None => (IconName::ArrowCircle, Color::Accent, t!("Running")),
+                        let still = |icon: IconName, color: Color| {
+                            Icon::new(icon)
+                                .size(IconSize::XSmall)
+                                .color(color)
+                                .into_any_element()
                         };
-                        let length = attempt.ended_at.unwrap_or(now).saturating_sub(attempt.started_at);
+                        let (mark, outcome) = match attempt.outcome {
+                            Some(Status::Done) => {
+                                (still(IconName::NodeDone, Color::Success), t!("Done"))
+                            }
+                            Some(_)
+                                if attempt.error.as_deref()
+                                    == Some(orchestrator::STOPPED_ERROR) =>
+                            {
+                                (still(IconName::NodeStopped, Color::Warning), t!("Stopped"))
+                            }
+                            Some(_) => (still(IconName::NodeFailed, Color::Error), t!("Failed")),
+                            None => (
+                                running_icon(
+                                    ("diagram-try-running", index),
+                                    IconSize::XSmall,
+                                    self.drawn().settings.animation,
+                                    cx,
+                                ),
+                                t!("Running"),
+                            ),
+                        };
+                        let length = attempt
+                            .ended_at
+                            .unwrap_or(now)
+                            .saturating_sub(attempt.started_at);
                         let line = format!(
                             "{} · {} · {} · {}",
                             t!("Try {number}", number = index + 1),
@@ -613,11 +628,13 @@ impl DiagramView {
                             .child(
                                 h_flex()
                                     .gap_1p5()
-                                    .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                                    .child(mark)
                                     .child(Label::new(line).size(LabelSize::Small)),
                             )
                             .children(error.map(|error| {
-                                Label::new(error).size(LabelSize::XSmall).color(Color::Error)
+                                Label::new(error)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Error)
                             }))
                     }),
                 )
@@ -626,17 +643,45 @@ impl DiagramView {
         Some(
             v_flex()
                 .debug_selector(|| "diagram-inspector-run".into())
-                .gap(px(INSPECTOR_PADDING / 2.))
-                .child(h_flex().gap_1().children(tabs))
+                .gap(px(INSPECTOR_PADDING))
+                .child(
+                    h_flex()
+                        .relative()
+                        .items_end()
+                        .child(chrome::tab_line(palette))
+                        .child(chrome::tab_strip("diagram-inspector-tabs", tabs)),
+                )
                 .child(body),
         )
     }
 
-    /// What node `id`'s task left in the run the diagram shows: its final answer, or why it
-    /// failed, and a button to its chat. Nothing for a task that has not finished.
+    /// Reads the selected node's result as markdown, once per text.
+    pub(crate) fn sync_result_markdown(&mut self, cx: &mut Context<Self>) {
+        let text = self.selected().and_then(|id| {
+            let state = self.run_handle()?.run(cx).states.get(id)?;
+            (state.status == Status::Done)
+                .then(|| state.result.as_ref())
+                .flatten()
+                .map(|result| SharedString::from(result.summary.clone()))
+        });
+        let shown = self.running.result_markdown.as_ref().map(|(text, _)| text);
+        if shown == text.as_ref() {
+            return;
+        }
+        self.running.result_scroll.set_offset(Default::default());
+        self.running.result_markdown = text.map(|text| {
+            let markdown = cx.new(|cx| Markdown::new(text.clone(), None, None, cx));
+            (text, markdown)
+        });
+    }
+
+    /// What node `id`'s task left in the run the diagram shows: its final answer, as a preview or
+    /// as it was written, or why it failed, and a button to its chat. `titled`: no tab above says
+    /// that it is the result. Nothing for a task that has not finished.
     fn render_result_text(
         &self,
         id: &str,
+        titled: bool,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -649,10 +694,43 @@ impl DiagramView {
             _ => None,
         }?;
         let has_chat = state.chat.is_some();
-        let color = if status == NodeStatus::Failed {
-            Color::Error
-        } else {
-            Color::Default
+        let raw = self.running.raw_result;
+        let preview = self
+            .running
+            .result_markdown
+            .as_ref()
+            .filter(|(read, _)| status == NodeStatus::Done && read.as_ref() == text.as_str())
+            .map(|(_, markdown)| markdown.clone());
+        let toggle = preview.is_some().then(|| {
+            div()
+                .debug_selector(|| "diagram-inspector-result-raw".into())
+                .child(
+                    Button::new("diagram-inspector-result-raw", t!("Raw"))
+                        .label_size(LabelSize::Small)
+                        .size(ButtonSize::Compact)
+                        .start_icon(Icon::new(IconName::Code).size(IconSize::Small))
+                        .toggle_state(raw)
+                        .tooltip(Tooltip::text(t!("Show the text as the agent wrote it")))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.running.raw_result = !view.running.raw_result;
+                            view.running.result_scroll.set_offset(Default::default());
+                            cx.notify();
+                        })),
+                )
+        });
+        let body = match preview.filter(|_| !raw) {
+            Some(markdown) => div()
+                .debug_selector(|| "diagram-inspector-result-preview".into())
+                .child(MarkdownElement::new(markdown, result_style(window, cx)))
+                .into_any_element(),
+            None if status == NodeStatus::Failed => Label::new(text)
+                .size(LabelSize::Small)
+                .color(Color::Error)
+                .into_any_element(),
+            None => Label::new(text)
+                .size(LabelSize::Small)
+                .buffer_font(cx)
+                .into_any_element(),
         };
         let node = id.to_string();
         let open_chat = has_chat.then(|| {
@@ -677,16 +755,23 @@ impl DiagramView {
                         .justify_between()
                         .gap(px(INSPECTOR_PADDING))
                         .child(
-                            Label::new(t!("Result"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                            h_flex()
+                                .gap(px(INSPECTOR_PADDING / 2.))
+                                .when(titled, |this| {
+                                    this.child(
+                                        Label::new(t!("Result"))
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                })
+                                .children(toggle),
                         )
                         .children(open_chat),
                 )
                 .child(text_box(
                     "diagram-inspector-result-text",
                     &self.running.result_scroll,
-                    Label::new(text).size(LabelSize::Small).color(color),
+                    body,
                     palette,
                     window,
                     cx,
@@ -695,12 +780,41 @@ impl DiagramView {
     }
 }
 
+/// How a result reads as a preview: at the size of the inspector's other text, its headings
+/// hardly larger, to suit a narrow column.
+fn result_style(window: &Window, cx: &App) -> MarkdownStyle {
+    let mut style = MarkdownStyle::themed(MarkdownFont::Editor, window, cx);
+    let size = |scale: f32| (TextSize::Small.rems(cx) * scale).into();
+    style.base_text_style.font_size = size(1.);
+    // Body text takes its size from the container, code from its own style.
+    style.container_style.text.font_size = Some(size(1.));
+    style.code_block.text.font_size = Some(size(1.));
+    style.inline_code.font_size = Some(size(1.));
+    let heading = |scale: f32| {
+        Some(gpui::TextStyleRefinement {
+            font_size: Some(size(scale)),
+            font_weight: Some(gpui::FontWeight::SEMIBOLD),
+            ..Default::default()
+        })
+    };
+    style.heading_level_styles = Some(HeadingLevelStyles {
+        h1: heading(1.3),
+        h2: heading(1.2),
+        h3: heading(1.1),
+        h4: heading(1.),
+        h5: heading(1.),
+        h6: heading(1.),
+    });
+    style.soft_break_as_hard_break = true;
+    style
+}
+
 /// Text to read in a frame like the inspector's fields: past [`RESULT_MAX_HEIGHT`] it scrolls,
 /// with a scrollbar over its right edge.
 fn text_box(
     id: &'static str,
     scroll: &ScrollHandle,
-    text: Label,
+    text: impl IntoElement,
     palette: &Palette,
     window: &mut Window,
     cx: &mut App,
@@ -725,7 +839,7 @@ fn text_box(
                         .track_scroll(scroll)
                         .child(text),
                 )
-                .vertical_scrollbar_for(scroll, window, cx),
+                .custom_scrollbars(chrome::scrollbar((id, 0usize), scroll, cx), window, cx),
         )
 }
 
@@ -791,25 +905,24 @@ mod tests {
         view.update(cx, |view, cx| view.set_run_starter(starter.clone(), cx));
         cx.run_until_parked();
         let status = |cx: &mut VisualTestContext| {
-            view.read_with(cx, |view, cx| view.node_run("plan", cx).map(|run| run.status))
+            view.read_with(cx, |view, cx| {
+                view.node_run("plan", cx).map(|run| run.status)
+            })
         };
 
-        let shown =
-            |selector: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(selector).is_some();
+        let shown = |selector: &'static str, cx: &mut VisualTestContext| {
+            cx.debug_bounds(selector).is_some()
+        };
 
-        // The history, the settings and the inspector take one another's place.
+        // With no run shown, "Results" opens straight onto the history.
         click("diagram-node-plan", cx);
-        assert!(shown("diagram-inspector", cx));
-        click("diagram-history-button", cx);
+        click("diagram-results", cx);
         assert!(shown("diagram-history", cx));
-        assert!(!shown("diagram-inspector", cx), "the history closes the inspector");
-        click("diagram-settings-button", cx);
-        assert!(shown("diagram-settings", cx));
-        assert!(!shown("diagram-history", cx), "the settings close the history");
-        click("diagram-history-button", cx);
-        assert!(!shown("diagram-settings", cx), "the history closes the settings");
-
-        assert!(shown("diagram-history", cx));
+        assert!(shown("diagram-inspector", cx), "the sidebar stays");
+        assert!(
+            !shown("diagram-drawer-tab-overview", cx),
+            "no run to sum up"
+        );
         assert!(shown("diagram-history-run-0", cx));
         assert!(shown("diagram-history-run-1", cx));
         // The rows leave the scrollbar its own room.
@@ -823,34 +936,32 @@ mod tests {
 
         click("diagram-history-run-1", cx);
         assert_eq!(status(cx), Some(NodeStatus::Done));
-        // The inspector of "plan" says what it left; the history makes way for it.
+        assert!(shown("diagram-history", cx), "still on the list");
+        // The inspector of "plan" says what it left.
         click("diagram-node-plan", cx);
         assert!(shown("diagram-inspector-result", cx));
-        assert!(!shown("diagram-history", cx), "a selection closes the history");
         // "Open chat" is beside the "Result" label, above the framed text.
         let chat = cx.debug_bounds("diagram-inspector-result-chat").unwrap();
         let text = cx.debug_bounds("diagram-inspector-result-text").unwrap();
         assert!(chat.bottom() <= text.top(), "{chat:?} above {text:?}");
 
-        click("diagram-history-button", cx);
         click("diagram-history-run-0", cx);
         assert_eq!(status(cx), Some(NodeStatus::Failed));
-        click("diagram-node-plan", cx);
-        assert!(shown("diagram-inspector-result", cx));
 
-        // Escape closes it; the run picked stays on the diagram.
-        click("diagram-history-button", cx);
-        assert!(shown("diagram-history", cx));
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("diagram-history").is_none());
+        // "Durations" swaps the list for how long the runs took, and back.
+        click("diagram-history-durations", cx);
+        assert!(!shown("diagram-history-runs", cx));
+        click("diagram-history-durations", cx);
+        assert!(shown("diagram-history-runs", cx));
+
+        // Closing the drawer leaves the run picked on the diagram.
+        click("diagram-drawer-close", cx);
+        assert!(!shown("diagram-history", cx));
         assert_eq!(status(cx), Some(NodeStatus::Failed));
     }
 
     #[gpui::test]
-    async fn a_past_run_shows_the_diagram_it_ran_and_nothing_can_edit_it(
-        cx: &mut TestAppContext,
-    ) {
+    async fn a_past_run_shows_the_diagram_it_ran_and_nothing_can_edit_it(cx: &mut TestAppContext) {
         init(cx);
         // Since the run, "plan" was renamed and moved, and "review" was added.
         let ran = runnable();
@@ -872,7 +983,7 @@ mod tests {
         }];
         view.update(cx, |view, cx| view.set_run_starter(starter.clone(), cx));
         cx.run_until_parked();
-        let editing =view.read_with(cx, |view, _| view.diagram.clone());
+        let editing = view.read_with(cx, |view, _| view.diagram.clone());
         let titles = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, _| {
                 view.node_cards()
@@ -889,7 +1000,8 @@ mod tests {
         let marked = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, _| view.marked_run().map(ToOwned::to_owned))
         };
-        click("diagram-history-button", cx);
+        click("diagram-results", cx);
+        click("diagram-drawer-tab-history", cx);
         assert_eq!(marked(cx), None, "editing, no run is marked");
         click("diagram-history-run-0", cx);
         assert!(view.read_with(cx, |view, _| view.viewing()));
@@ -906,7 +1018,7 @@ mod tests {
         ] {
             assert!(cx.debug_bounds(edit).is_none(), "{edit} is hidden");
         }
-        assert!(cx.debug_bounds("diagram-history-button").is_some());
+        assert!(cx.debug_bounds("diagram-results").is_some());
         assert!(cx.debug_bounds("diagram-fit-view").is_some());
 
         // Every way to edit is shut: dragging the node, deleting it, undo, the context menu.
@@ -930,11 +1042,16 @@ mod tests {
         assert!(cx.debug_bounds("diagram-inspector-viewed-prompt").is_some());
         assert!(cx.debug_bounds("diagram-inspector-result").is_some());
         cx.simulate_keystrokes("backspace");
-        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        });
         cx.simulate_mouse_down(plan, gpui::MouseButton::Right, none);
         cx.run_until_parked();
         view.update(cx, |view, cx| view.add_node(cx));
-        cx.executor().advance_clock(crate::interaction::SAVE_DELAY * 2);
+        cx.executor()
+            .advance_clock(crate::interaction::SAVE_DELAY * 2);
         cx.run_until_parked();
         assert_eq!(titles(cx), ["Plan", "Build"]);
         assert_eq!(view.read_with(cx, |view, _| view.diagram.clone()), editing);
@@ -946,7 +1063,9 @@ mod tests {
         assert!(cx.debug_bounds("diagram-viewing").is_none());
         assert_eq!(titles(cx), ["Plan it", "Build", "Review"]);
         assert_eq!(
-            view.read_with(cx, |view, cx| view.node_run("plan", cx).map(|run| run.status)),
+            view.read_with(cx, |view, cx| view
+                .node_run("plan", cx)
+                .map(|run| run.status)),
             Some(NodeStatus::Done),
             "the run shown before is back"
         );
@@ -983,9 +1102,10 @@ mod tests {
         let starter = Rc::new(FakeStarter::default());
         view.update(cx, |view, cx| view.set_run_starter(starter.clone(), cx));
         cx.run_until_parked();
-        let shown =
-            |selector: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(selector).is_some();
-        assert!(!shown("diagram-history-button", cx), "it never ran");
+        let shown = |selector: &'static str, cx: &mut VisualTestContext| {
+            cx.debug_bounds(selector).is_some()
+        };
+        assert!(!shown("diagram-results", cx), "it never ran");
         assert!(!shown("diagram-fit-view", cx), "nothing to fit");
         assert!(shown("diagram-empty-add-node", cx));
 
@@ -1005,7 +1125,7 @@ mod tests {
         *starter.history.borrow_mut() = vec![past(Status::Done, "Wrote the plan.", "older", 60)];
         view.update(cx, |view, cx| view.set_run_starter(starter.clone(), cx));
         cx.run_until_parked();
-        assert!(shown("diagram-history-button", cx));
+        assert!(shown("diagram-results", cx));
     }
 
     #[test]
@@ -1034,9 +1154,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn the_inspector_shows_the_prompt_a_task_was_sent_and_its_tries(
-        cx: &mut TestAppContext,
-    ) {
+    async fn the_inspector_shows_the_prompt_a_task_was_sent_and_its_tries(cx: &mut TestAppContext) {
         init(cx);
         let (_directory, store) = saved(&runnable());
         let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(runnable(), store, cx));
@@ -1044,7 +1162,8 @@ mod tests {
         workflow.tasks[0].retries = 1;
         let mut run = Run::new(workflow).unwrap();
         run.start("plan").unwrap();
-        run.set_prompt("plan", "do plan, and what came before").unwrap();
+        run.set_prompt("plan", "do plan, and what came before")
+            .unwrap();
         run.fail("plan", "flaky").unwrap();
         run.start("plan").unwrap();
         run.set_prompt("plan", "do plan again").unwrap();

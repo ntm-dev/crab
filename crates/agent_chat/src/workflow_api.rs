@@ -6,19 +6,24 @@
 use crate::{
     AgentChatSettings,
     agent_panel::{agent_chat_enabled, chat_view_for, create_session, open_chat, store_for},
+    session::AgentStore,
     turn_history,
     workflow_run::{
-        Driver, StatusSource, agent_id, agent_named, live_driver, runs_directory, show,
-        start_new_run,
+        Driver, Drivers, RunsInUse, StatusSource, agent_id, agent_named, forget_runs, live_driver,
+        runs_directory, show, start_new_run,
     },
+    workflow_worktrees::{Outcome, Scope, Unsaved, chats_to_clean, remove_worktrees, worktrees_of},
 };
+use anyhow::Context as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, SharedString, Subscription, Task, TaskExt as _, Window,
+    App, AppContext as _, AsyncApp, Context, Entity, SharedString, Subscription, Task,
+    TaskExt as _, WeakEntity, Window,
 };
 use i18n::t;
-use orchestrator::{Diagram, Run, TaskResult, Workflow, diagram::run_source};
+use orchestrator::{Diagram, Run, SavedRun, TaskResult, Workflow, diagram::run_source};
 use settings::Settings as _;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -332,7 +337,20 @@ pub fn open_task_terminal(
     cx.spawn_in(window, async move |workspace, cx| {
         let session = opening.await?;
         let working_directory = session.read_with(cx, |session, _| session.metadata().cwd.clone());
-        workspace.update_in(cx, |_, window, cx| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            // A terminal would open in another folder without a word.
+            if !working_directory.is_dir() {
+                show(
+                    workspace,
+                    t!(
+                        "The task's folder {path} is gone and couldn't be made again.",
+                        path = working_directory.display()
+                    )
+                    .to_string(),
+                    cx,
+                );
+                return;
+            }
             window.dispatch_action(
                 gpui::Action::boxed_clone(&workspace::OpenTerminal {
                     working_directory,
@@ -347,13 +365,226 @@ pub fn open_task_terminal(
     true
 }
 
+/// Deletes the saved runs of diagram `diagram_id`, which was deleted, with the chats of their
+/// tasks and the worktrees those worked in. A worktree someone worked on after its task ended, or
+/// that is in use, stays, and its chat is listed among the ordinary ones. A run that is going on
+/// stays whole. Returns how many worktrees stayed.
+pub fn delete_runs_of_diagram(
+    workspace: WeakEntity<Workspace>,
+    diagram_id: &str,
+    cx: &App,
+) -> Task<anyhow::Result<usize>> {
+    let is_enabled = agent_chat_enabled(cx);
+    let in_use = RunsInUse::new(cx);
+    let source = run_source(diagram_id);
+    cx.spawn(async move |cx| {
+        let runs = cx
+            .background_spawn(async move { Run::all_from(&runs_directory(), &source) })
+            .await;
+        if runs.is_empty() {
+            return Ok(0);
+        }
+        // Chats are not loaded while agent chat is off, so there is no telling where they worked.
+        anyhow::ensure!(is_enabled, "{}", t!("agent chat is turned off"));
+        let store = workspace.update(cx, |workspace, cx| store_for(workspace, cx))?;
+        delete_saved_runs(runs, in_use, store, cx).await
+    })
+}
+
+pub(crate) async fn delete_saved_runs(
+    runs: Vec<SavedRun>,
+    in_use: RunsInUse,
+    store: Entity<AgentStore>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<usize> {
+    store
+        .update(cx, |store, cx| store.saved_chats_loaded(cx))
+        .await?;
+    let mut kept = 0;
+    let mut deleted = Vec::new();
+    for saved in runs {
+        let mut chats = chats_to_clean(&saved.run, Scope::Superseded);
+        for chat in &mut chats {
+            chat.unsaved = Unsaved::Refuse;
+        }
+        let mut ids: Vec<String> = chats.iter().map(|chat| chat.chat.clone()).collect();
+        let worktrees = cx.update(|cx| worktrees_of(chats, &store, cx));
+        if in_use.contains(&saved.path) {
+            kept += worktrees.len().max(1);
+            continue;
+        }
+        // One that failed is missing from the outcomes, and stays too.
+        let mut staying: Vec<String> = worktrees
+            .iter()
+            .map(|worktree| worktree.task.chat.clone())
+            .collect();
+        let holds_later_work = |chat: &str, cx: &AsyncApp| {
+            store.read_with(cx, |store, _| {
+                store
+                    .sessions_metadata()
+                    .any(|metadata| metadata.id == chat && metadata.holds_later_work)
+            })
+        };
+        let worktrees = worktrees
+            .into_iter()
+            .filter(|worktree| !holds_later_work(&worktree.task.chat, cx))
+            .collect();
+        let removing = cx.update(|cx| remove_worktrees(worktrees, store.clone(), cx));
+        for (worktree, outcome) in removing.await {
+            // A clean-up that was going on may have found some only now.
+            if matches!(outcome, Outcome::Removed | Outcome::Gone)
+                && !holds_later_work(&worktree.task.chat, cx)
+            {
+                staying.retain(|chat| *chat != worktree.task.chat);
+            }
+        }
+        ids.retain(|chat| !staying.contains(chat));
+        store.update(cx, |store, cx| {
+            // One whose metadata could not be read may still have a worktree.
+            ids.retain(|chat| {
+                store
+                    .sessions_metadata()
+                    .any(|metadata| metadata.id == *chat)
+            });
+            for chat in &ids {
+                store.delete_session(chat, cx);
+            }
+            // Nothing leads to a workflow's chat once its diagram is gone.
+            for chat in &staying {
+                store.update_session_metadata(chat, |metadata| metadata.workflow = false, cx);
+            }
+        });
+        deleted.push(saved.path);
+        kept += staying.len();
+    }
+    cx.update(|cx| forget_runs(&deleted, cx));
+    cx.background_spawn(async move {
+        for path in deleted {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("deleting {}", path.display()))?;
+            let requests = orchestrator::requests_directory(&path);
+            if requests.is_dir() {
+                std::fs::remove_dir_all(&requests)
+                    .with_context(|| format!("deleting {}", requests.display()))?;
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await?;
+    Ok(kept)
+}
+
+/// Deletes the scratchpad `directory` of a diagram that was deleted, unless a worktree is left in
+/// it. Returns how many are.
+pub fn delete_scratchpad(directory: &Path) -> anyhow::Result<usize> {
+    if !directory.try_exists()? {
+        return Ok(0);
+    }
+    let left = crate::scratch_repo::worktrees_in(directory)?;
+    if left == 0 {
+        std::fs::remove_dir_all(directory)
+            .with_context(|| format!("deleting {}", directory.display()))?;
+    }
+    Ok(left)
+}
+
 /// A file a finished task changed, with the lines it added and removed; `None` counts for a
 /// binary file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangedFile {
     pub path: String,
+    pub status: FileStatus,
     pub added: Option<u32>,
     pub removed: Option<u32>,
+}
+
+/// What happened to a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileStatus {
+    Added,
+    Modified,
+    Deleted,
+}
+
+async fn changed_files(
+    repository: &Path,
+    before: &str,
+    after: &str,
+) -> anyhow::Result<Vec<ChangedFile>> {
+    let changes = turn_history::diff_trees_with_status(repository, before, after).await?;
+    Ok(changes
+        .into_iter()
+        .map(|(change, letter)| ChangedFile {
+            path: change.path,
+            status: match letter {
+                'A' => FileStatus::Added,
+                'D' => FileStatus::Deleted,
+                _ => FileStatus::Modified,
+            },
+            added: change.added,
+            removed: change.removed,
+        })
+        .collect())
+}
+
+/// The files the whole of `run` changed so far, by path: the difference between where it started
+/// and what its finished tasks left. Each comes with a result to open its diff with (see
+/// [`open_task_file_diff`]). A file changed on two sides that no task brought together counts
+/// the lines of both, and opens the later one's.
+pub fn run_changed_files(
+    run: &Run,
+    cx: &App,
+) -> Task<anyhow::Result<Vec<(ChangedFile, TaskResult)>>> {
+    let mut results: Vec<(u64, TaskResult)> = run
+        .states
+        .values()
+        .filter_map(|state| {
+            let ended = state.tries.last().and_then(|latest| latest.ended_at);
+            Some((ended.unwrap_or_default(), state.result.clone()?))
+        })
+        .collect();
+    if results.is_empty() {
+        return Task::ready(Ok(Vec::new()));
+    }
+    results.sort_by_key(|(ended, _)| *ended);
+    let base = run
+        .base
+        .clone()
+        .or_else(|| run.scratch_base.clone())
+        .or_else(|| results.iter().find_map(|(_, result)| result.base.clone()));
+    let repository = results
+        .iter()
+        .find_map(|(_, result)| result.repository.clone());
+    let (Some(base), Some(repository)) = (base, repository) else {
+        return Task::ready(Err(anyhow::anyhow!(
+            "the run did not record where it started"
+        )));
+    };
+    cx.background_spawn(async move {
+        let commits: Vec<String> = results.into_iter().map(|(_, result)| result.commit).collect();
+        let latest = turn_history::latest_of(&repository, &commits).await?;
+        let mut files: BTreeMap<String, (ChangedFile, TaskResult)> = BTreeMap::new();
+        for commit in commits.iter().filter(|commit| latest.contains(*commit)) {
+            for mut file in changed_files(&repository, &base, commit).await? {
+                if let Some((other, _)) = files.get(&file.path) {
+                    let sum = |left: Option<u32>, right: Option<u32>| Some(left? + right?);
+                    file.added = sum(file.added, other.added);
+                    file.removed = sum(file.removed, other.removed);
+                    if file.status != other.status {
+                        file.status = FileStatus::Modified;
+                    }
+                }
+                let result = TaskResult {
+                    commit: commit.clone(),
+                    base: Some(base.clone()),
+                    repository: Some(repository.clone()),
+                    ..Default::default()
+                };
+                files.insert(file.path.clone(), (file, result));
+            }
+        }
+        Ok(files.into_values().collect())
+    })
 }
 
 /// The files a finished task changed: its result against the commit it started from. None for a
@@ -363,17 +594,7 @@ pub fn task_changed_files(result: &TaskResult, cx: &App) -> Task<anyhow::Result<
         return Task::ready(Ok(Vec::new()));
     };
     let commit = result.commit.clone();
-    cx.background_spawn(async move {
-        let changes = turn_history::diff_trees(&repository, &base, &commit).await?;
-        Ok(changes
-            .into_iter()
-            .map(|change| ChangedFile {
-                path: change.path,
-                added: change.added,
-                removed: change.removed,
-            })
-            .collect())
-    })
+    cx.background_spawn(async move { changed_files(&repository, &base, &commit).await })
 }
 
 /// Opens, in a tab of the workspace, what a finished task changed in file `path`: the file as
@@ -390,7 +611,11 @@ pub fn open_task_file_diff(
         return;
     };
     let (commit, path) = (result.commit.clone(), path.to_string());
-    let folder = paths::temp_dir().join("workflow-diffs").join(&commit);
+    // Both commits: a task's own diff and the whole run's can end at the same one.
+    let folder = paths::temp_dir()
+        .join("workflow-diffs")
+        .join(&commit)
+        .join(&base);
     let writing = cx.background_spawn(async move {
         let (before, after) =
             turn_history::file_before_after(&repository, &base, &commit, &path).await?;
@@ -464,6 +689,23 @@ pub fn open_chat_with_prompt(
     };
     view.update(cx, |view, cx| view.set_draft(prompt, window, cx));
     true
+}
+
+/// Whether a run of diagram `diagram_id` is being carried out and has tasks left. Reads no file.
+pub fn diagram_is_running(diagram_id: &str, cx: &App) -> bool {
+    let source = run_source(diagram_id);
+    live_driver(cx, |run| {
+        run.source.as_deref() == Some(source.as_str()) && !run.is_finished()
+    })
+    .is_some()
+}
+
+/// Calls `changed` when a run starts, and whenever one being carried out saves its progress.
+pub fn observe_live_runs<V: 'static>(
+    cx: &mut Context<V>,
+    mut changed: impl FnMut(&mut V, &mut Context<V>) + 'static,
+) -> Subscription {
+    cx.observe_global::<Drivers>(move |view, cx| changed(view, cx))
 }
 
 /// The latest run of diagram `diagram_id`: the one being carried out, or else the latest saved.

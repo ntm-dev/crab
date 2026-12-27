@@ -116,7 +116,7 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task": task.clone(),
+                    "task": task,
                     "text": { "type": "string", "description": "The message." },
                 },
                 "required": ["task", "text"],

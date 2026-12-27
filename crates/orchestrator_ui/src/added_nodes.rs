@@ -354,7 +354,7 @@ mod tests {
     ) -> (Entity<DiagramView>, tempfile::TempDir, &mut VisualTestContext) {
         let ran = coordinated();
         let run = run_with_added(&ran);
-        let mut diagram = ran.clone();
+        let mut diagram = ran;
         assert_eq!(diagram.add_node("X", 0., 400.), "x");
         init(cx);
         let (directory, store) = saved(&diagram);
@@ -507,7 +507,7 @@ mod tests {
         let ran = coordinated();
         let run = run_with_added(&ran);
         // A node of the diagram over part of the run's "x" (at 320, 312).
-        let mut diagram = ran.clone();
+        let mut diagram = ran;
         assert_eq!(diagram.add_node("Over", 420., 342.), "over");
         let (view, _directory, cx) = open(diagram, run, cx);
         let over = |view: &Entity<DiagramView>, cx: &mut VisualTestContext| {

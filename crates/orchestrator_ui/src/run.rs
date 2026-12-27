@@ -8,7 +8,7 @@
 
 use crate::{
     node_chat::{AgentChatOpener, ChatOpener},
-    style::{NODE_BORDER_WIDTH, NODE_PADDING, NODE_SELECTED_BORDER_WIDTH, node_border},
+    style::{NODE_BORDER_WIDTH, NODE_PADDING, NODE_SELECTED_BORDER_WIDTH, NodeText, node_border},
     view::{DiagramView, NodeBadge, NodeStatus, node_status_color},
 };
 use agent_chat::{PastRun, RunHandle};
@@ -23,11 +23,6 @@ use workspace::Workspace;
 /// Border of a node card whose task is in a run, in world units: thicker than the plain border,
 /// so the status color stands out.
 pub const NODE_STATUS_BORDER_WIDTH: f32 = 2.0;
-/// Text size of the badges along the bottom of a node card, in world units.
-pub const NODE_BADGE_FONT_SIZE: f32 = 10.0;
-/// The height of a line of badges, as a multiple of [`NODE_BADGE_FONT_SIZE`]: the card keeps
-/// that much free under its prompt while it has badges.
-pub const NODE_BADGE_LINE_HEIGHT: f32 = 1.4;
 /// Distance of the badges from the bottom of a node card, in world units.
 pub const NODE_BADGE_INSET: f32 = 4.0;
 /// Space between two badges, in world units.
@@ -123,8 +118,6 @@ pub(crate) struct Running {
     /// Opens the chats of the inspector's "Assign to agent" and "Explain".
     pub(crate) opener: Rc<dyn ChatOpener>,
     handle: Option<RunHandle>,
-    /// The run history popover, while it is open (see [`crate::history`]).
-    pub(crate) history: Option<crate::history::History>,
     /// The past run picked in the history, while it is looked at: nothing can be edited.
     pub(crate) viewing: Option<crate::history::Viewing>,
     /// Whether the diagram was found to have run before, so the toolbar offers its history
@@ -144,6 +137,12 @@ pub(crate) struct Running {
     /// The files each finished task changed, by its result's commit; `None` while being read
     /// (see [`crate::changed_files`]).
     pub(crate) changed_files: collections::HashMap<String, Option<Vec<agent_chat::ChangedFile>>>,
+    /// The files the whole run changed, for the results drawer.
+    pub(crate) run_files: Option<crate::changed_files::RunFiles>,
+    /// The result shown in the inspector, as markdown, once it is read (see [`crate::history`]).
+    pub(crate) result_markdown: Option<(SharedString, gpui::Entity<markdown::Markdown>)>,
+    /// Whether the inspector shows results as the agent wrote them instead of as a preview.
+    pub(crate) raw_result: bool,
     /// Where the inspector's result of a task is scrolled to, for its scrollbar.
     pub(crate) result_scroll: ScrollHandle,
     /// Where the prompt of a past run's task is scrolled to, for its scrollbar.
@@ -172,7 +171,6 @@ impl Default for Running {
             starter: Rc::new(AgentChatRuns),
             opener: Rc::new(AgentChatOpener),
             handle: None,
-            history: None,
             viewing: None,
             has_runs: false,
             _history_check: None,
@@ -182,6 +180,9 @@ impl Default for Running {
             follow: false,
             followed: Vec::new(),
             changed_files: Default::default(),
+            run_files: None,
+            result_markdown: None,
+            raw_result: false,
             result_scroll: ScrollHandle::new(),
             viewed_prompt_scroll: ScrollHandle::new(),
             task_tab: Default::default(),
@@ -304,10 +305,7 @@ pub(crate) fn card_border(
     color: Option<Hsla>,
     cx: &App,
 ) -> (Hsla, f32) {
-    if let Some(
-        status @ (NodeStatus::Running | NodeStatus::Done | NodeStatus::Failed),
-    ) = status
-    {
+    if let Some(status @ (NodeStatus::Running | NodeStatus::Done | NodeStatus::Failed)) = status {
         return (node_status_color(status, cx), NODE_STATUS_BORDER_WIDTH);
     }
     match (color, selected) {
@@ -334,6 +332,7 @@ pub(crate) fn run_refused_message(error: &anyhow::Error) -> SharedString {
 /// The badges along the bottom of the card of node `id`.
 pub(crate) fn render_run_badges(id: &str, run: &NodeRun, zoom: f32, cx: &App) -> Div {
     let id = id.to_string();
+    let text = NodeText::of(cx);
     h_flex()
         .debug_selector(move || format!("diagram-node-status-{id}"))
         .absolute()
@@ -342,8 +341,8 @@ pub(crate) fn render_run_badges(id: &str, run: &NodeRun, zoom: f32, cx: &App) ->
         .bottom(px(NODE_BADGE_INSET * zoom))
         .gap(px(NODE_BADGE_GAP * zoom))
         .overflow_hidden()
-        .text_size(px(NODE_BADGE_FONT_SIZE * zoom))
-        .line_height(px(NODE_BADGE_FONT_SIZE * NODE_BADGE_LINE_HEIGHT * zoom))
+        .text_size(px(text.small * zoom))
+        .line_height(px(text.small_line * zoom))
         .children(run.badges.iter().map(|badge| {
             div()
                 .flex_none()
@@ -404,7 +403,8 @@ impl DiagramView {
         self.running.picked.clear();
         self.sync_added_nodes(cx);
         // A run just started belongs at the top of an open history.
-        if live && self.running.history.is_some() {
+        let drawer = &self.running.drawer;
+        if live && drawer.open && drawer.tab == crate::results::DrawerTab::History {
             self.load_history(cx);
         }
         cx.notify();
@@ -437,7 +437,8 @@ impl DiagramView {
         // Crab closed while the task ran: it does not run any more, and never ended.
         if run.status == NodeStatus::Running && crate::follow::interrupted(handle, cx) {
             run.status = NodeStatus::Failed;
-            run.badges.retain(|badge| badge.label != status_label(NodeStatus::Running));
+            run.badges
+                .retain(|badge| badge.label != status_label(NodeStatus::Running));
             run.badges.push(NodeBadge {
                 label: t!("Interrupted"),
                 color: Color::Error,
@@ -565,7 +566,11 @@ impl DiagramView {
         let Some(handle) = self.running.handle.clone() else {
             return false;
         };
-        let Some(workspace) = self.workspace.clone().filter(|_| self.node_has_chat(id, cx)) else {
+        let Some(workspace) = self
+            .workspace
+            .clone()
+            .filter(|_| self.node_has_chat(id, cx))
+        else {
             return false;
         };
         self.editing.gesture = None;
@@ -728,10 +733,7 @@ pub(crate) mod tests {
             output_tokens: 2,
             micro_usd: 1_500,
         };
-        assert_eq!(
-            spent_label(&small).as_deref(),
-            Some("42 tokens · $0.0015")
-        );
+        assert_eq!(spent_label(&small).as_deref(), Some("42 tokens · $0.0015"));
         let no_cost = Spent {
             input_tokens: 2_500_000,
             ..Spent::default()
@@ -875,7 +877,10 @@ pub(crate) mod tests {
         cx.run_until_parked();
         let state = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, cx| {
-                (view.glowing_cards(cx).len(), view.wants_animation_frames(cx))
+                (
+                    view.glowing_cards(cx).len(),
+                    view.wants_animation_frames(cx),
+                )
             })
         };
         assert_eq!(state(cx), (1, true), "animation is on by default");
@@ -950,11 +955,21 @@ pub(crate) mod tests {
         assert_eq!(plain_color, selection);
         // Waiting and ready tasks keep the node's color; running, done and failed ones show
         // the status.
-        assert_eq!(drawn_border(&view, false, Some(NodeStatus::Blocked), cx), pink);
-        assert_eq!(drawn_border(&view, false, Some(NodeStatus::Ready), cx), pink);
+        assert_eq!(
+            drawn_border(&view, false, Some(NodeStatus::Blocked), cx),
+            pink
+        );
+        assert_eq!(
+            drawn_border(&view, false, Some(NodeStatus::Ready), cx),
+            pink
+        );
         for status in [NodeStatus::Done, NodeStatus::Failed] {
             let color = cx.update(|_, cx| node_status_color(status, cx));
-            assert_eq!(drawn_border(&view, false, Some(status), cx), Some(color), "{status:?}");
+            assert_eq!(
+                drawn_border(&view, false, Some(status), cx),
+                Some(color),
+                "{status:?}"
+            );
         }
 
         // A node with no color of its own has the diagram's, and with none the theme's.
@@ -963,7 +978,11 @@ pub(crate) mod tests {
             view.change_settings(|settings| settings.node_color = Some("#3b82f6".into()), cx)
         });
         cx.run_until_parked();
-        assert_eq!(drawn_border(&view, false, None, cx), pink, "its own color first");
+        assert_eq!(
+            drawn_border(&view, false, None, cx),
+            pink,
+            "its own color first"
+        );
         view.update(cx, |view, cx| {
             view.set_node_color("plan", None, cx);
         });
@@ -977,7 +996,11 @@ pub(crate) mod tests {
             view.change_settings(|settings| settings.node_color = None, cx)
         });
         cx.run_until_parked();
-        assert_eq!(drawn_border(&view, false, None, cx), Some(build_border), "the theme's");
+        assert_eq!(
+            drawn_border(&view, false, None, cx),
+            Some(build_border),
+            "the theme's"
+        );
     }
 
     #[gpui::test]
@@ -990,7 +1013,11 @@ pub(crate) mod tests {
         cx.run_until_parked();
         let dashed = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, cx| {
-                (view.running_cards(cx).len(), view.glowing_cards(cx).len(), view.wants_animation_frames(cx))
+                (
+                    view.running_cards(cx).len(),
+                    view.glowing_cards(cx).len(),
+                    view.wants_animation_frames(cx),
+                )
             })
         };
         assert_eq!(dashed(cx), (0, 0, false), "no run, no dashes");
@@ -1007,14 +1034,21 @@ pub(crate) mod tests {
         );
         let running = cx.update(|_, cx| node_status_color(NodeStatus::Running, cx));
         let palette = cx.update(|_, cx| crate::style::Palette::from_theme(cx));
-        assert_eq!(palette.flow_dot, running, "the dashes are drawn in the Running color");
+        assert_eq!(
+            palette.flow_dot, running,
+            "the dashes are drawn in the Running color"
+        );
 
         // Animation off: the dashes stay, and nothing asks for another frame.
         view.update(cx, |view, cx| {
             view.change_settings(|settings| settings.animation = false, cx)
         });
         cx.run_until_parked();
-        assert_eq!(dashed(cx), (1, 0, false), "still dashed, no frames requested");
+        assert_eq!(
+            dashed(cx),
+            (1, 0, false),
+            "still dashed, no frames requested"
+        );
 
         // Done: solid, in the status color.
         view.update(cx, |view, cx| {
@@ -1023,7 +1057,10 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(dashed(cx), (0, 0, false));
         let done = cx.update(|_, cx| node_status_color(NodeStatus::Done, cx));
-        assert_eq!(drawn_border(&view, false, Some(NodeStatus::Done), cx), Some(done));
+        assert_eq!(
+            drawn_border(&view, false, Some(NodeStatus::Done), cx),
+            Some(done)
+        );
     }
 
     #[gpui::test]
@@ -1031,18 +1068,27 @@ pub(crate) mod tests {
         init(cx);
         let mut diagram = runnable();
         diagram.nodes[0].title =
-            "A rather long task title that has to wrap onto a second line and then some more".into();
+            "A rather long task title that has to wrap onto a second line and then some more"
+                .into();
         let (_directory, store) = saved(&diagram);
         let (_view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
         cx.run_until_parked();
-        assert_eq!(crate::style::NODE_FONT_SIZE, 12. + 2., "two units bigger than xyflow's");
         let card = cx.debug_bounds("diagram-node-plan").unwrap();
         let title = cx.debug_bounds("diagram-node-title-plan").unwrap();
         let prompt = cx.debug_bounds("diagram-node-prompt-plan").unwrap();
-        assert!(title.size.height <= px(2. * 14. * 1.7), "at most two lines: {title:?}");
-        assert!(title.size.height > px(14. * 1.7), "and it does wrap: {title:?}");
+        assert!(
+            title.size.height <= px(2. * 14. * 1.7),
+            "at most two lines: {title:?}"
+        );
+        assert!(
+            title.size.height > px(14. * 1.7),
+            "and it does wrap: {title:?}"
+        );
         assert!(title.bottom() <= prompt.top(), "{title:?} {prompt:?}");
-        assert!(title.top() >= card.top() && prompt.bottom() <= card.bottom(), "{card:?}");
+        assert!(
+            title.top() >= card.top() && prompt.bottom() <= card.bottom(),
+            "{card:?}"
+        );
     }
 
     #[gpui::test]
@@ -1057,9 +1103,16 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         // "build" waits: its "Waiting" badge goes under the prompt, not over it.
-        let prompt = cx.debug_bounds("diagram-node-prompt-build").expect("prompt drawn");
-        let badges = cx.debug_bounds("diagram-node-status-build").expect("badges drawn");
-        assert!(prompt.bottom() <= badges.top(), "{prompt:?} over {badges:?}");
+        let prompt = cx
+            .debug_bounds("diagram-node-prompt-build")
+            .expect("prompt drawn");
+        let badges = cx
+            .debug_bounds("diagram-node-status-build")
+            .expect("badges drawn");
+        assert!(
+            prompt.bottom() <= badges.top(),
+            "{prompt:?} over {badges:?}"
+        );
     }
 
     #[gpui::test]
@@ -1110,7 +1163,9 @@ pub(crate) mod tests {
         let expected = cx.update(|_, cx| node_status_color(NodeStatus::Failed, cx));
         assert_eq!(border_of("plan", cx), (expected, NODE_STATUS_BORDER_WIDTH));
         assert!(cx.debug_bounds("diagram-node-done-plan").is_none());
-        let cross = cx.debug_bounds("diagram-node-failed-plan").expect("mark drawn");
+        let cross = cx
+            .debug_bounds("diagram-node-failed-plan")
+            .expect("mark drawn");
         let card = cx.debug_bounds("diagram-node-plan").unwrap();
         assert_in_top_right_corner(cross, card);
 
@@ -1123,7 +1178,9 @@ pub(crate) mod tests {
             .read_with(cx, |view, cx| view.node_run("plan", cx))
             .unwrap();
         assert!(done.badges.is_empty(), "{done:?}");
-        let check = cx.debug_bounds("diagram-node-done-plan").expect("check drawn");
+        let check = cx
+            .debug_bounds("diagram-node-done-plan")
+            .expect("check drawn");
         let card = cx.debug_bounds("diagram-node-plan").unwrap();
         assert_in_top_right_corner(check, card);
         assert_eq!(
@@ -1226,7 +1283,10 @@ pub(crate) mod tests {
             "mark {mark:?} is not in the top right corner of {card:?}"
         );
         let close = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= px(0.5);
-        assert!(close(mark.size.width, mark.size.height), "{mark:?} is not round");
+        assert!(
+            close(mark.size.width, mark.size.height),
+            "{mark:?} is not round"
+        );
     }
 
     pub(crate) fn double_click(position: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
@@ -1287,8 +1347,9 @@ pub(crate) mod tests {
         let starter = Rc::new(FakeStarter::default());
         let (view, _directory, cx) = open_in_workspace(runnable(), starter.clone(), cx).await;
         let open = |id: &'static str, cx: &mut VisualTestContext| {
-            let opened =
-                view.update_in(cx, |view, window, cx| view.open_node_terminal(id, window, cx));
+            let opened = view.update_in(cx, |view, window, cx| {
+                view.open_node_terminal(id, window, cx)
+            });
             cx.run_until_parked();
             opened
         };

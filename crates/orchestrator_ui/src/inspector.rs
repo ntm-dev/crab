@@ -3,17 +3,16 @@
 //! [`crate::node_chat`]), and a button that deletes it.
 //! Each edit goes through [`DiagramView::edit`], so it is saved like any other change.
 
+use crate::history::SCROLLBAR_ROOM;
 use crate::{
     appearance::{PickerTarget, node_icon},
+    geometry::{Point, REVEAL_GAP, REVEAL_MARGIN, Rect, Size, reveal_beside},
     style::{
         CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
-        INSPECTOR_PADDING, INSPECTOR_PROMPT_MAX_LINES, INSPECTOR_PROMPT_MIN_LINES,
-        Palette,
+        INSPECTOR_PADDING, INSPECTOR_PROMPT_MAX_LINES, INSPECTOR_PROMPT_MIN_LINES, Palette,
     },
-    geometry::{Point, REVEAL_GAP, REVEAL_MARGIN, Rect, Size, reveal_beside},
     view::DiagramView,
 };
-use crate::history::SCROLLBAR_ROOM;
 use editor::{Editor, EditorEvent};
 use gpui::{
     App, Bounds, Context, Entity, EntityId, Focusable as _, Pixels, Subscription, Window, canvas,
@@ -22,8 +21,7 @@ use i18n::t;
 use orchestrator::{Node, Viewport};
 use std::{cell::Cell, rc::Rc};
 use ui::{
-    ScrollAxes, ScrollableHandle, Scrollbars, Switch, SwitchLabelPosition, ToggleState,
-    WithScrollbar, prelude::*,
+    ScrollableHandle, Switch, SwitchLabelPosition, ToggleState, WithScrollbar, prelude::*,
 };
 
 /// The editors of the node the inspector shows.
@@ -231,12 +229,14 @@ fn prompt_field(
                                 .child(editor.clone()),
                         )
                         .custom_scrollbars(
-                            Scrollbars::new(ScrollAxes::Vertical)
+                            crate::chrome::scrollbar(
                                 // One per editor: a scrollbar keeps the handle it began with.
-                                .id(("diagram-inspector-prompt-scrollbar", editor.entity_id()))
-                                .tracked_scroll_handle(scroll)
-                                // A drag draws the view again, which scrolls the editor.
-                                .tracked_entity(view),
+                                ("diagram-inspector-prompt-scrollbar", editor.entity_id()),
+                                scroll,
+                                cx,
+                            )
+                            // A drag draws the view again, which scrolls the editor.
+                            .tracked_entity(view),
                             window,
                             cx,
                         ),
@@ -341,6 +341,12 @@ impl DiagramView {
         let view = Size {
             width: f32::from(view.size.width),
             height: f32::from(view.size.height),
+        };
+        // A panel taller than the diagram scrolls in the sidebar: only the part beside the
+        // diagram counts, so the node is not centered below it.
+        let panel = Bounds {
+            origin: panel.origin,
+            size: gpui::size(panel.size.width, panel.size.height.min(px(view.height))),
         };
         let panel = Rect {
             origin: Point {
@@ -448,7 +454,7 @@ impl DiagramView {
 
         let chat_buttons = self.render_node_chat_buttons(&id, cx);
         let result = self.render_node_result(&id, palette, window, cx);
-        let delete =Button::new("diagram-inspector-delete", t!("Delete node"))
+        let delete = Button::new("diagram-inspector-delete", t!("Delete node"))
             .label_size(LabelSize::Small)
             .color(Color::Error)
             .start_icon(
@@ -470,10 +476,12 @@ impl DiagramView {
         let measure = canvas(
             move |bounds, window, cx| {
                 if this
-                    .read_with(cx, |view, _| view.editing.reveal.as_deref() == Some(&revealed))
+                    .read_with(cx, |view, _| {
+                        view.editing.reveal.as_deref() == Some(&revealed)
+                    })
                     .unwrap_or(false)
                 {
-                    let (this, revealed) = (this.clone(), revealed.clone());
+                    let this = this.clone();
                     window.defer(cx, move |_, cx| {
                         this.update(cx, |view, cx| {
                             view.reveal_beside_inspector(&revealed, bounds, cx)
@@ -489,66 +497,60 @@ impl DiagramView {
         .left_0()
         .size_full();
 
-        let panel =
-            v_flex()
-                .debug_selector(|| "diagram-inspector".into())
-                .occlude()
-                .w_full()
-                .p(px(INSPECTOR_PADDING))
-                .gap(px(INSPECTOR_PADDING))
-                .bg(palette.controls_background)
-                .border(px(CONTROL_SEPARATOR_WIDTH))
-                .border_color(palette.controls_separator)
-                .child(field(t!("Name"), &inspector.name, palette))
-                .child(
-                    h_flex()
-                        .gap(px(INSPECTOR_PADDING))
-                        .child(color_button)
-                        .child(background_button)
-                        .child(icon_button),
-                )
-                .child(prompt_field(
-                    cx.entity_id(),
-                    (&inspector.prompt, &inspector.prompt_scroll),
-                    chat_buttons,
-                    task_chips,
-                    palette,
-                    window,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .debug_selector(|| "diagram-inspector-coordinator".into())
-                        .child(coordinator),
-                )
-                .child(
-                    div()
-                        .id("diagram-inspector-integrator")
-                        .debug_selector(|| "diagram-inspector-integrator".into())
-                        .tooltip(ui::Tooltip::text(t!(
-                            "Runs last, after every other node, and gathers what they left"
-                        )))
-                        .child(integrator),
-                )
-                .children(result)
-                .child(
-                    div()
-                        .debug_selector(|| "diagram-inspector-delete".into())
-                        .child(delete),
-                );
+        let panel = v_flex()
+            .debug_selector(|| "diagram-inspector".into())
+            .w_full()
+            .p(px(INSPECTOR_PADDING))
+            .gap(px(INSPECTOR_PADDING))
+            .child(field(t!("Name"), &inspector.name, palette))
+            .child(
+                h_flex()
+                    .gap(px(INSPECTOR_PADDING))
+                    .child(color_button)
+                    .child(background_button)
+                    .child(icon_button),
+            )
+            .child(prompt_field(
+                cx.entity_id(),
+                (&inspector.prompt, &inspector.prompt_scroll),
+                chat_buttons,
+                task_chips,
+                palette,
+                window,
+                cx,
+            ))
+            .child(
+                div()
+                    .id("diagram-inspector-coordinator")
+                    .debug_selector(|| "diagram-inspector-coordinator".into())
+                    .tooltip(ui::Tooltip::text(t!(
+                        "Splits the goal into tasks while the workflow runs, hands them to other agents and checks their results"
+                    )))
+                    .child(coordinator),
+            )
+            .child(
+                div()
+                    .id("diagram-inspector-integrator")
+                    .debug_selector(|| "diagram-inspector-integrator".into())
+                    .tooltip(ui::Tooltip::text(t!(
+                        "Runs last, after every other node, and gathers what they left"
+                    )))
+                    .child(integrator),
+            )
+            .children(result)
+            .child(
+                div()
+                    .debug_selector(|| "diagram-inspector-delete".into())
+                    .child(delete),
+            );
         // The wrapper has no padding or border, so the measured box is the panel's.
-        Some(
-            div()
-                .w(self.side_width())
-                .relative()
-                .child(panel)
-                .child(measure),
-        )
+        Some(div().w_full().relative().child(panel).child(measure))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::{geometry::REVEAL_GAP, style::SIDEBAR_WIDTH, toolbar::SIDEBAR_SCROLL_ROOM};
     use crate::{
         interaction::SAVE_DELAY,
         view::{
@@ -556,7 +558,6 @@ mod tests {
             tests::{at, init, saved, two_nodes},
         },
     };
-    use crate::geometry::REVEAL_GAP;
     use gpui::{
         Bounds, Entity, Focusable as _, Modifiers, MouseButton, Pixels, TestAppContext,
         VisualTestContext, px, size,
@@ -654,7 +655,12 @@ mod tests {
         cx.simulate_click(at(120., 30.), Modifiers::none());
         cx.run_until_parked();
         let prompt = view.read_with(cx, |view, _| {
-            view.editing.inspector.as_ref().expect("an inspector").prompt.clone()
+            view.editing
+                .inspector
+                .as_ref()
+                .expect("an inspector")
+                .prompt
+                .clone()
         });
 
         cx.update(|window, cx| window.focus(&prompt.focus_handle(cx), cx));
@@ -708,14 +714,21 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("color-picker").is_none());
         // The icon button opens the grid; the first cell is none, the second the first icon.
-        let button = cx.debug_bounds("diagram-inspector-icon").expect("icon button");
+        let button = cx
+            .debug_bounds("diagram-inspector-icon")
+            .expect("icon button");
         cx.simulate_click(button.center(), Modifiers::none());
         cx.run_until_parked();
         let first = crate::appearance::icon_key(crate::appearance::grid_icons()[0]);
-        let cell = cx.debug_bounds("diagram-icon-grid-1").expect("the first icon");
+        let cell = cx
+            .debug_bounds("diagram-icon-grid-1")
+            .expect("the first icon");
         cx.simulate_click(cell.center(), Modifiers::none());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("diagram-icon-grid").is_none(), "choosing closes the grid");
+        assert!(
+            cx.debug_bounds("diagram-icon-grid").is_none(),
+            "choosing closes the grid"
+        );
         assert_eq!(node(cx), (Some("#ff0072".into()), Some(first.into())));
         cx.executor().advance_clock(SAVE_DELAY);
         cx.run_until_parked();
@@ -813,7 +826,9 @@ mod tests {
         // Plan is selected: the switch makes it the coordinator, and its card says so.
         cx.simulate_click(at(120., 30.), Modifiers::none());
         cx.run_until_parked();
-        let switch = cx.debug_bounds("diagram-inspector-coordinator").expect("switch");
+        let switch = cx
+            .debug_bounds("diagram-inspector-coordinator")
+            .expect("switch");
         cx.simulate_click(switch.center(), Modifiers::none());
         cx.run_until_parked();
         assert_eq!(coordinator(cx).as_deref(), Some("plan"));
@@ -825,12 +840,15 @@ mod tests {
             view.select(Some(crate::Selection::Node("build".into())), cx)
         });
         cx.run_until_parked();
-        let switch = cx.debug_bounds("diagram-inspector-coordinator").expect("switch");
+        let switch = cx
+            .debug_bounds("diagram-inspector-coordinator")
+            .expect("switch");
         cx.simulate_click(switch.center(), Modifiers::none());
         cx.run_until_parked();
         assert_eq!(coordinator(cx).as_deref(), Some("build"));
-        let flags =
-            view.read_with(cx, |view, _| view.diagram.nodes.iter().filter(|n| n.coordinator).count());
+        let flags = view.read_with(cx, |view, _| {
+            view.diagram.nodes.iter().filter(|n| n.coordinator).count()
+        });
         assert_eq!(flags, 1);
         assert!(cx.debug_bounds("diagram-coordinator-badge-plan").is_none());
 
@@ -951,7 +969,10 @@ mod tests {
             left("diagram-inspector-background", cx),
             left("diagram-inspector-icon", cx),
         );
-        assert!(color < background && background < icon, "Color, Background, Icon");
+        assert!(
+            color < background && background < icon,
+            "Color, Background, Icon"
+        );
         let row = top("diagram-inspector-color", cx);
         assert_eq!(row, top("diagram-inspector-background", cx));
         assert_eq!(row, top("diagram-inspector-icon", cx));
@@ -962,7 +983,10 @@ mod tests {
             top("diagram-setting-node-color", cx),
             top("diagram-setting-node-background", cx),
         );
-        assert!(color < background, "Default node color, then Default node background");
+        assert!(
+            color < background,
+            "Default node color, then Default node background"
+        );
     }
 
     #[gpui::test]
@@ -999,7 +1023,10 @@ mod tests {
                 .expect("the picker's reset button");
             cx.simulate_click(reset.center(), Modifiers::none());
             cx.run_until_parked();
-            assert!(cx.debug_bounds("color-picker").is_none(), "the picker closes");
+            assert!(
+                cx.debug_bounds("color-picker").is_none(),
+                "the picker closes"
+            );
         }
 
         reset_through_picker("diagram-inspector-color", cx);
@@ -1038,13 +1065,20 @@ mod tests {
 
         // Closed: only the button, which is a single cell wide.
         assert!(cx.debug_bounds("diagram-icon-grid").is_none());
-        assert!(cx.debug_bounds("diagram-inspector-icon-1").is_none(), "no icon row any more");
-        let button = cx.debug_bounds("diagram-inspector-icon").expect("the button");
+        assert!(
+            cx.debug_bounds("diagram-inspector-icon-1").is_none(),
+            "no icon row any more"
+        );
+        let button = cx
+            .debug_bounds("diagram-inspector-icon")
+            .expect("the button");
         cx.simulate_click(button.center(), Modifiers::none());
         cx.run_until_parked();
 
         // Open: about 8 columns by 6 rows are visible, and every icon has a cell.
-        let scroll = cx.debug_bounds("diagram-icon-grid-scroll").expect("the grid");
+        let scroll = cx
+            .debug_bounds("diagram-icon-grid-scroll")
+            .expect("the grid");
         assert_eq!(scroll.size.width, px(8. * ICON_GRID_CELL + 7. * 2.));
         assert_eq!(scroll.size.height, px(6. * ICON_GRID_CELL + 5. * 2.));
         let icons = grid_icons();
@@ -1058,10 +1092,17 @@ mod tests {
             cx.debug_bounds("diagram-icon-grid-0").unwrap(),
             cx.debug_bounds("diagram-icon-grid-1").unwrap(),
         );
-        assert_eq!(first.size, gpui::size(px(ICON_GRID_CELL), px(ICON_GRID_CELL)), "square cells");
+        assert_eq!(
+            first.size,
+            gpui::size(px(ICON_GRID_CELL), px(ICON_GRID_CELL)),
+            "square cells"
+        );
         assert!(second.left() > first.left() && second.top() == first.top());
         let ninth = cx.debug_bounds("diagram-icon-grid-8").unwrap();
-        assert!(ninth.top() > first.top() && ninth.left() == first.left(), "8 columns");
+        assert!(
+            ninth.top() > first.top() && ninth.left() == first.left(),
+            "8 columns"
+        );
 
         // The wheel scrolls it: the first row moves up.
         cx.simulate_event(gpui::ScrollWheelEvent {
@@ -1086,13 +1127,22 @@ mod tests {
         assert!(cx.debug_bounds("diagram-icon-grid").is_some());
         cx.simulate_click(button.center(), Modifiers::none());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("diagram-icon-grid").is_none(), "the button closes it");
+        assert!(
+            cx.debug_bounds("diagram-icon-grid").is_none(),
+            "the button closes it"
+        );
         cx.simulate_click(button.center(), Modifiers::none());
         cx.run_until_parked();
         let inspector = cx.debug_bounds("diagram-inspector").unwrap();
-        cx.simulate_click(inspector.origin + gpui::point(px(3.), px(3.)), Modifiers::none());
+        cx.simulate_click(
+            inspector.origin + gpui::point(px(3.), px(3.)),
+            Modifiers::none(),
+        );
         cx.run_until_parked();
-        assert!(cx.debug_bounds("diagram-icon-grid").is_none(), "outside closes it");
+        assert!(
+            cx.debug_bounds("diagram-icon-grid").is_none(),
+            "outside closes it"
+        );
 
         // A color picker and the grid never show together.
         let color = cx.debug_bounds("diagram-inspector-color").unwrap();
@@ -1103,12 +1153,18 @@ mod tests {
         view.update_in(cx, |view, window, cx| view.toggle_icon_grid(window, cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("diagram-icon-grid").is_some());
-        assert!(cx.debug_bounds("color-picker").is_none(), "the grid replaced the picker");
+        assert!(
+            cx.debug_bounds("color-picker").is_none(),
+            "the grid replaced the picker"
+        );
         let color = cx.debug_bounds("diagram-inspector-color").unwrap();
         cx.simulate_click(color.center(), Modifiers::none());
         cx.run_until_parked();
         assert!(cx.debug_bounds("color-picker").is_some());
-        assert!(cx.debug_bounds("diagram-icon-grid").is_none(), "the picker replaced the grid");
+        assert!(
+            cx.debug_bounds("diagram-icon-grid").is_none(),
+            "the picker replaced the grid"
+        );
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
 
@@ -1123,7 +1179,10 @@ mod tests {
         assert!(cx.debug_bounds("diagram-icon-grid").is_none());
         cx.executor().advance_clock(SAVE_DELAY);
         cx.run_until_parked();
-        assert_eq!(disk.load(&id).unwrap().nodes[0].icon.as_deref(), Some(icon_key(icons[1])));
+        assert_eq!(
+            disk.load(&id).unwrap().nodes[0].icon.as_deref(),
+            Some(icon_key(icons[1]))
+        );
         let card = view.read_with(cx, |view, _| view.node_cards()[0].clone());
         assert_eq!(card.icon, Some(icons[1]));
         let button = cx.debug_bounds("diagram-inspector-icon").unwrap();
@@ -1147,9 +1206,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn an_old_icon_key_shows_its_icon_and_an_unknown_one_shows_none(
-        cx: &mut TestAppContext,
-    ) {
+    async fn an_old_icon_key_shows_its_icon_and_an_unknown_one_shows_none(cx: &mut TestAppContext) {
         let mut diagram = two_nodes();
         diagram.nodes[0].icon = Some("chat".into());
         diagram.nodes[1].icon = Some("no-such-icon".into());
@@ -1157,8 +1214,9 @@ mod tests {
         init(cx);
         let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
         cx.run_until_parked();
-        let icons: Vec<_> =
-            view.read_with(cx, |view, _| view.node_cards().iter().map(|card| card.icon).collect());
+        let icons: Vec<_> = view.read_with(cx, |view, _| {
+            view.node_cards().iter().map(|card| card.icon).collect()
+        });
         assert_eq!(icons, [Some(ui::IconName::Chat), None]);
         assert!(cx.debug_bounds("diagram-node-icon-plan").is_some());
         assert!(cx.debug_bounds("diagram-node-icon-build").is_none());
@@ -1187,7 +1245,9 @@ mod tests {
         let model = |id: &str, efforts: Vec<WorkflowChoice>, options| WorkflowModel {
             id: id.to_string().into(),
             label: id.to_uppercase().into(),
-            default_effort: efforts.last().map(|effort: &WorkflowChoice| effort.id.clone()),
+            default_effort: efforts
+                .last()
+                .map(|effort: &WorkflowChoice| effort.id.clone()),
             efforts,
             options,
         };
@@ -1204,7 +1264,11 @@ mod tests {
                 ],
                 default_permission: "auto".into(),
                 models: vec![
-                    model("opus", vec![choice("low", "Low"), choice("high", "High")], vec![]),
+                    model(
+                        "opus",
+                        vec![choice("low", "Low"), choice("high", "High")],
+                        vec![],
+                    ),
                     model("haiku", Vec::new(), vec![]),
                 ],
             },
@@ -1259,7 +1323,10 @@ mod tests {
                 .map(|chip| {
                     (
                         chip.label.to_string(),
-                        chip.items.iter().map(|item| item.label.to_string()).collect(),
+                        chip.items
+                            .iter()
+                            .map(|item| item.label.to_string())
+                            .collect(),
                         chip.items.iter().position(|item| item.chosen),
                     )
                 })
@@ -1276,7 +1343,9 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_click(at(120., 30.), Modifiers::none());
         cx.run_until_parked();
-        let node = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.diagram.nodes[0].clone());
+        let node = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.diagram.nodes[0].clone())
+        };
         let shown = |selector: &'static str, cx: &mut VisualTestContext| {
             cx.debug_bounds(selector).is_some()
         };
@@ -1294,12 +1363,19 @@ mod tests {
                 .unwrap_or_else(|| panic!("{chip} is drawn"));
             assert!(prompt.contains(&bounds.center()), "{chip} in {prompt:?}");
         }
-        assert!(!shown("diagram-inspector-agent-option", cx), "Claude Code has none");
+        assert!(
+            !shown("diagram-inspector-agent-option", cx),
+            "Claude Code has none"
+        );
         // Each shows what the task runs with: here, the defaults.
         let strings = |labels: &[&str]| labels.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(
             chip(&view, "harness", cx),
-            Some(("Claude Code".into(), strings(&["Claude Code", "OpenCode"]), Some(0)))
+            Some((
+                "Claude Code".into(),
+                strings(&["Claude Code", "OpenCode"]),
+                Some(0)
+            ))
         );
         assert_eq!(
             chip(&view, "permission", cx),
@@ -1393,7 +1469,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn the_panels_under_the_toolbar_are_as_wide_as_it(cx: &mut TestAppContext) {
+    async fn the_panels_sit_beside_the_diagram_at_a_fixed_width(cx: &mut TestAppContext) {
         let mut diagram = two_nodes();
         diagram.nodes[0].prompt = "Write the plan of the release. ".repeat(20);
         let edge = diagram.edges[0].clone();
@@ -1402,38 +1478,43 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(diagram, store, cx));
         view.update(cx, |view, cx| view.set_agent_catalog(catalog(), cx));
         cx.run_until_parked();
-        let toolbar = cx.debug_bounds("diagram-toolbar").expect("the toolbar");
-        assert!(f32::from(toolbar.size.width) > 300., "{toolbar:?}");
-        let same_width = |panel: &'static str, cx: &mut VisualTestContext| {
+        let beside = |panel: &'static str, cx: &mut VisualTestContext| {
             let bounds = cx
                 .debug_bounds(panel)
                 .unwrap_or_else(|| panic!("{panel} is drawn"));
+            let canvas = cx.debug_bounds("diagram-canvas").expect("the canvas");
+            // Less the sidebar's border.
             assert!(
-                (bounds.left() - toolbar.left()).abs() < px(0.5)
-                    && (bounds.right() - toolbar.right()).abs() < px(0.5),
-                "{panel} {bounds:?} under {toolbar:?}"
+                (f32::from(bounds.size.width) + SIDEBAR_SCROLL_ROOM - SIDEBAR_WIDTH).abs() <= 1.,
+                "{panel} {bounds:?}"
+            );
+            assert!(
+                bounds.left() >= canvas.right(),
+                "{panel} {bounds:?} beside {canvas:?}"
             );
         };
 
         cx.simulate_click(at(120., 30.), Modifiers::none());
         cx.run_until_parked();
-        same_width("diagram-inspector", cx);
+        beside("diagram-inspector", cx);
         // The long prompt wraps at the panel's width, into many rows.
         let prompt = view.read_with(cx, |view, _| {
             view.editing.inspector.as_ref().unwrap().prompt.clone()
         });
         let rows = cx.update(|window, cx| {
-            prompt.update(cx, |editor, cx| editor.snapshot(window, cx).max_point().row().0)
+            prompt.update(cx, |editor, cx| {
+                editor.snapshot(window, cx).max_point().row().0
+            })
         });
         assert!(rows > 5, "{rows} rows");
         view.update(cx, |view, cx| {
             view.select(Some(crate::Selection::Edge(edge)), cx)
         });
         cx.run_until_parked();
-        same_width("diagram-edge-inspector", cx);
+        beside("diagram-edge-inspector", cx);
         view.update(cx, |view, cx| view.toggle_settings(cx));
         cx.run_until_parked();
-        same_width("diagram-settings", cx);
+        beside("diagram-settings", cx);
     }
 
     #[gpui::test]
@@ -1602,7 +1683,10 @@ mod tests {
         cx.simulate_mouse_up(start + at(0., 10.), MouseButton::Left, none);
         cx.run_until_parked();
         let after = view.read_with(cx, |view, _| view.diagram.clone());
-        assert_eq!(after.viewport, before.viewport, "a drag is no selection change");
+        assert_eq!(
+            after.viewport, before.viewport,
+            "a drag is no selection change"
+        );
     }
 
     #[gpui::test]

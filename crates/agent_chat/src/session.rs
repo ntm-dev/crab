@@ -6,7 +6,10 @@ use agent_harness::{
 };
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
-use futures::{FutureExt as _, StreamExt as _, future::Shared};
+use futures::{
+    FutureExt as _, StreamExt as _,
+    future::{BoxFuture, Shared},
+};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString, Task};
 use i18n::{n, t};
 use language::LanguageRegistry;
@@ -16,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use std::{
     path::{Path, PathBuf},
+    rc::{Rc, Weak},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -23,6 +27,8 @@ use util::ResultExt as _;
 
 use crate::{AgentChatSettings, AgentKind, turn_history};
 
+/// Where the runs of workflows are saved, inside the directory of the saved chats.
+pub(crate) const WORKFLOW_RUNS_DIRECTORY: &str = "workflow_runs";
 const FIRST_MESSAGE_TITLE_CHARS: usize = 20;
 const AGENT_TITLE_CHARS: usize = 60;
 const TOOL_OUTPUT_MAX_CHARS: usize = 200_000;
@@ -245,6 +251,17 @@ pub struct SessionMetadata {
     /// The agent's id for a message taken back to edit, forgotten by the agent on the next run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_prompt: Option<String>,
+    /// Made to carry out a workflow's task: opened from its diagram, not listed among the chats.
+    #[serde(default)]
+    pub workflow: bool,
+    /// The git directory to make the chat's worktree from again: Crab removed it once its task
+    /// was over (see [`crate::workflow_worktrees`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_worktree: Option<PathBuf>,
+    /// The removed worktree held more than its task left there, which only the chat's hidden ref
+    /// has since: deleting the workflow must not delete the chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds_later_work: bool,
 }
 
 impl SessionMetadata {
@@ -272,6 +289,9 @@ impl SessionMetadata {
             branch: None,
             base_commit: None,
             dropped_prompt: None,
+            workflow: false,
+            removed_worktree: None,
+            holds_later_work: false,
         }
     }
 
@@ -1020,6 +1040,22 @@ impl AgentSession {
 
     pub fn is_working(&self) -> bool {
         self.working
+    }
+
+    /// Whether the agent does something in its folder, or is about to.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.working
+            || !self.background_tasks.is_empty()
+            || !self.queue.is_empty()
+            || self.prompt_after_stop.is_some()
+    }
+
+    /// Ends the agent's process, which waits for the next message; that one starts it again. The
+    /// task is over once the last turn's changes are recorded.
+    pub(crate) fn end_idle_agent(&mut self) -> Task<()> {
+        self.run = None;
+        self.restart_on_next_send = false;
+        std::mem::replace(&mut self.turn_history_task, Task::ready(()))
     }
 
     fn agent_activity(&self) -> Option<workspace::AgentActivity> {
@@ -2279,6 +2315,7 @@ pub struct SessionSummary {
     /// The chat's own worktree, when it runs outside its project root.
     pub worktree: Option<PathBuf>,
     pub native_session_id: Option<String>,
+    pub workflow: bool,
 }
 
 /// Where a forked chat runs when it does not share its parent's directory.
@@ -2422,6 +2459,18 @@ fn shell_env_is_loaded(cx: &App) -> bool {
         .is_none_or(|loaded| loaded.0.peek().is_some())
 }
 
+/// How long a chat counts as being opened once it is there: whoever asked for it has yet to show
+/// it or to send it something.
+pub(crate) const OPENING_GRACE: Duration = Duration::from_secs(2);
+
+fn keep_opening(opening: Rc<()>, cx: &App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(OPENING_GRACE).await;
+        drop(opening);
+    })
+    .detach();
+}
+
 struct GlobalAgentStore(Entity<AgentStore>);
 
 impl Global for GlobalAgentStore {}
@@ -2433,6 +2482,13 @@ pub struct AgentStore {
     directory: Arc<Path>,
     sessions: Vec<SessionMetadata>,
     live: HashMap<String, Entity<AgentSession>>,
+    /// The worktrees being made again, by chat, each ending in why it could not be (see
+    /// [`Self::restore_worktree`]).
+    restoring: HashMap<String, Shared<Task<Option<SharedString>>>>,
+    /// The worktrees being removed, by chat, each until it is gone.
+    removing: HashMap<String, Shared<BoxFuture<'static, ()>>>,
+    /// The chats being opened. Whoever opens one holds on to it until the chat is there.
+    opening: HashMap<String, Weak<()>>,
     languages: Arc<LanguageRegistry>,
     harnesses: HashMap<AgentKind, Arc<dyn Harness>>,
     catalogs: HashMap<AgentKind, ModelCatalog>,
@@ -2449,6 +2505,8 @@ pub struct AgentStore {
     metadata_writes: HashMap<String, Task<()>>,
     save_defaults_task: Task<()>,
     load_task: Option<Shared<Task<()>>>,
+    loading_failed: bool,
+    clean_up_turn: Arc<futures::lock::Mutex<()>>,
     agent_updates: HashMap<AgentKind, AgentUpdate>,
     idle_sleep_guard: Option<Task<()>>,
 }
@@ -2706,6 +2764,9 @@ impl AgentStore {
             directory,
             sessions: Vec::new(),
             live: HashMap::default(),
+            restoring: HashMap::default(),
+            removing: HashMap::default(),
+            opening: HashMap::default(),
             languages,
             harnesses: HashMap::default(),
             catalogs: HashMap::default(),
@@ -2722,6 +2783,8 @@ impl AgentStore {
             metadata_writes: HashMap::default(),
             save_defaults_task: Task::ready(()),
             load_task: None,
+            loading_failed: false,
+            clean_up_turn: Arc::default(),
             agent_updates: HashMap::default(),
             idle_sleep_guard: None,
         };
@@ -2787,8 +2850,10 @@ impl AgentStore {
                         )
                     })
                     .await;
-                let sessions = sessions.log_err().unwrap_or_default();
+                let sessions = sessions.log_err();
                 this.update(cx, |this, cx| {
+                    this.loading_failed = sessions.is_none();
+                    let sessions = sessions.unwrap_or_default();
                     if let Some(defaults) = defaults {
                         this.defaults = defaults;
                     }
@@ -2815,6 +2880,21 @@ impl AgentStore {
             }
         });
         self.load_task = Some(load.shared());
+    }
+
+    /// Waits until the saved chats are known, for what must not take one for gone that was not read
+    /// yet. Fails when they could not be read.
+    pub(crate) fn saved_chats_loaded(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.load_saved_chats(cx);
+        let loaded = self.load_task.clone();
+        cx.spawn(async move |this, cx| {
+            if let Some(loaded) = loaded {
+                loaded.await;
+            }
+            let failed = this.read_with(cx, |this, _| this.loading_failed)?;
+            anyhow::ensure!(!failed, "{}", t!("the saved chats couldn't be read"));
+            Ok(())
+        })
     }
 
     /// Waits for the saved chat list, which may still be loading at startup.
@@ -3358,12 +3438,20 @@ impl AgentStore {
                     worktree: (metadata.cwd != metadata.project_root())
                         .then(|| metadata.cwd.clone()),
                     native_session_id: metadata.native_session_id.clone(),
+                    workflow: metadata.workflow,
                 }
             })
             .collect();
         if self.list_prefs.sort == ChatSort::Created {
             summaries.sort_by_key(|summary| std::cmp::Reverse(summary.created_at));
         }
+        summaries
+    }
+
+    /// [`Self::sessions_in`] without the chats that carry out workflow tasks.
+    pub fn listed_sessions_in(&self, roots: &[PathBuf], cx: &App) -> Vec<SessionSummary> {
+        let mut summaries = self.sessions_in(roots, cx);
+        summaries.retain(|summary| !summary.workflow);
         summaries
     }
 
@@ -3723,7 +3811,171 @@ impl AgentStore {
         self.insert_session(metadata, SavedTranscript::EntriesOnly(entries), cx)
     }
 
+    /// Opens a saved chat, after making its worktree again if Crab removed it. One that cannot be
+    /// made again does not keep the chat from being read: the chat says so.
     pub fn open_session(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<AgentSession>>> {
+        let opening = self
+            .opening
+            .get(id)
+            .and_then(Weak::upgrade)
+            .unwrap_or_default();
+        self.opening.retain(|_, opening| opening.strong_count() > 0);
+        self.opening.insert(id.to_string(), Rc::downgrade(&opening));
+        let removing = self.removing.get(id).cloned();
+        if removing.is_none()
+            && let Some(session) = self.live.get(id).cloned()
+            && !self.restoring.contains_key(id)
+            && session.read(cx).metadata.cwd.is_dir()
+        {
+            keep_opening(opening, cx);
+            return Task::ready(Ok(session));
+        }
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            // A folder that is being removed still looks as if it were there.
+            if let Some(removing) = removing {
+                removing.await;
+            }
+            let restoring = this.update(cx, |this, cx| this.restore_worktree(&id, cx))?;
+            let failure = match restoring {
+                Some(restoring) => restoring.await,
+                None => None,
+            };
+            let session = this
+                .update(cx, |this, cx| this.load_session(&id, cx))?
+                .await?;
+            if let Some(error) = failure {
+                session.update(cx, |session, cx| {
+                    let text = t!(
+                        "The folder this chat worked in couldn't be made again: {error}",
+                        error = error
+                    );
+                    session.push_notice(text.to_string(), true, cx)
+                });
+            }
+            cx.update(|cx| keep_opening(opening, cx));
+            Ok(session)
+        })
+    }
+
+    pub(crate) fn is_opening(&self, id: &str) -> bool {
+        self.opening
+            .get(id)
+            .is_some_and(|opening| opening.strong_count() > 0)
+    }
+
+    /// Has whoever opens the chat wait for `until_over`, the end of its worktree's removal.
+    pub(crate) fn started_removing(
+        &mut self,
+        id: String,
+        until_over: Shared<BoxFuture<'static, ()>>,
+    ) {
+        self.removing.insert(id, until_over);
+    }
+
+    /// Held while a worktree is looked at and removed.
+    pub(crate) fn clean_up_turn(&self) -> Arc<futures::lock::Mutex<()>> {
+        self.clean_up_turn.clone()
+    }
+
+    /// The end of the removal of the chat's worktree, while one is going on.
+    pub(crate) fn removal(&self, id: &str) -> Option<Shared<BoxFuture<'static, ()>>> {
+        self.removing.get(id).cloned()
+    }
+
+    pub(crate) fn stopped_removing(&mut self, id: &str) {
+        self.removing.remove(id);
+    }
+
+    /// `None` when the chat's folder is there, or was not removed by Crab.
+    fn restore_worktree(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Shared<Task<Option<SharedString>>>> {
+        if let Some(restoring) = self.restoring.get(id) {
+            return Some(restoring.clone());
+        }
+        let metadata = self.sessions.iter().find(|metadata| metadata.id == id)?;
+        let repository = metadata.removed_worktree.clone()?;
+        let branch = metadata.branch.clone()?;
+        let path = metadata.cwd.clone();
+        if path.is_dir() {
+            return None;
+        }
+        let id = id.to_string();
+        let restoring = cx
+            .spawn({
+                let id = id.clone();
+                async move |this, cx| {
+                    let restored = cx
+                        .background_spawn({
+                            let (id, path) = (id.clone(), path.clone());
+                            async move {
+                                crate::workflow_worktrees::restore(&repository, &path, &branch, &id)
+                                    .await
+                            }
+                        })
+                        .await
+                        .with_context(|| format!("making {} again", path.display()));
+                    if let Ok(created_at) = restored
+                        && !crate::scratch_repo::is_scratch_path(&path)
+                    {
+                        cx.update(|cx| {
+                            git_ui_core::created_worktrees::record_created_worktree(
+                                &path, None, created_at, cx,
+                            )
+                        })
+                        .await
+                        .log_err();
+                    }
+                    this.update(cx, |this, cx| {
+                        this.restoring.remove(&id);
+                        if restored.is_ok() {
+                            this.update_session_metadata(
+                                &id,
+                                |metadata| metadata.removed_worktree = None,
+                                cx,
+                            );
+                        }
+                    })
+                    .ok();
+                    restored.err().map(|error| {
+                        log::error!("{error:#}");
+                        format!("{error:#}").into()
+                    })
+                }
+            })
+            .shared();
+        self.restoring.insert(id, restoring.clone());
+        Some(restoring)
+    }
+
+    pub(crate) fn live_session(&self, id: &str) -> Option<Entity<AgentSession>> {
+        self.live.get(id).cloned()
+    }
+
+    /// The branches of saved chats. A worktree that was removed may be made again under its old
+    /// name, so no new one may take it.
+    pub(crate) fn branches_of_chats(cx: &App) -> Vec<String> {
+        cx.try_global::<GlobalAgentStore>()
+            .map(|store| {
+                store
+                    .0
+                    .read(cx)
+                    .sessions
+                    .iter()
+                    .filter_map(|metadata| metadata.branch.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn load_session(
         &mut self,
         id: &str,
         cx: &mut Context<Self>,
@@ -3965,7 +4217,36 @@ fn load_all_metadata(directory: &Path) -> Result<Vec<SessionMetadata>> {
             sessions.push(metadata);
         }
     }
+    // Chats saved before they were marked as a workflow's are known from the runs that made them.
+    if sessions.iter().any(|metadata| !metadata.workflow) {
+        let workflow_chats = workflow_chats(&directory.join(WORKFLOW_RUNS_DIRECTORY));
+        for metadata in &mut sessions {
+            metadata.workflow |= workflow_chats.contains(&metadata.id);
+        }
+    }
     Ok(sessions)
+}
+
+/// The ids of the chats that carried out the tasks of the runs saved in `directory`.
+fn workflow_chats(directory: &Path) -> HashSet<String> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return HashSet::default();
+    };
+    entries
+        .filter_map(|entry| Some(entry.log_err()?.path()))
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .filter_map(|path| {
+            let json = std::fs::read(&path).log_err()?;
+            serde_json::from_slice::<orchestrator::Run>(&json)
+                .with_context(|| format!("failed to load {}", path.display()))
+                .log_err()
+        })
+        .flat_map(|run| run.states.into_values())
+        .flat_map(|state| {
+            let tries = state.tries.into_iter().filter_map(|attempt| attempt.chat);
+            state.chat.into_iter().chain(tries)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3993,6 +4274,11 @@ pub(crate) mod tests {
             if !cx.has_global::<settings::SettingsStore>() {
                 let settings = settings::SettingsStore::test(cx);
                 cx.set_global(settings);
+            }
+            // Tests share one database otherwise, and the worktrees of two of them can have the
+            // same path: one test then forgets the other's.
+            if !cx.has_global::<db::AppDatabase>() {
+                cx.set_global(db::AppDatabase::test_new());
             }
         });
         let languages = Arc::new(LanguageRegistry::test(cx.background_executor.clone()));
@@ -6303,22 +6589,86 @@ done
         session.read_with(cx, |session, _| session.metadata().id.clone())
     }
 
-    fn git_in(directory: &Path, arguments: &[&str]) {
-        let output = std::process::Command::new("git")
-            .args(["-c", "user.name=test", "-c", "user.email=t@example.com"])
-            .args(arguments)
-            .current_dir(directory)
-            .output()
-            .expect("git runs");
-        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    #[gpui::test]
+    async fn chats_of_workflow_tasks_are_not_listed(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let roots = [directory.path().to_path_buf()];
+        let store = new_store(directory.path(), cx);
+        let create = |cx: &mut TestAppContext| {
+            store.update(cx, |store, cx| {
+                store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+            })
+        };
+        let own = session_id(&create(cx), cx);
+        let task = create(cx);
+        task.update(cx, |session, cx| {
+            session.update_metadata(|metadata| metadata.workflow = true, cx)
+        });
+        cx.run_until_parked();
+        let listed: Vec<String> = store.read_with(cx, |store, cx| {
+            assert_eq!(store.sessions_in(&roots, cx).len(), 2);
+            store
+                .listed_sessions_in(&roots, cx)
+                .into_iter()
+                .map(|summary| summary.id)
+                .collect()
+        });
+        assert_eq!(listed, [own]);
+    }
+
+    #[test]
+    fn a_chat_saved_before_the_mark_is_known_from_its_run() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let save = || {
+            let metadata = SessionMetadata::new(
+                AgentKind::Claude,
+                directory.path().to_path_buf(),
+                RunSettings::default(),
+            );
+            let mut json = serde_json::to_value(&metadata).expect("serializes");
+            json.as_object_mut().expect("an object").remove("workflow");
+            std::fs::write(
+                metadata_path(directory.path(), &metadata.id),
+                json.to_string(),
+            )
+            .expect("written");
+            metadata.id
+        };
+        let (own, of_task) = (save(), save());
+        let workflow = orchestrator::Workflow::parse(
+            "name = \"w\"\n[[task]]\nid = \"plan\"\nprompt = \"Plan it\"\n",
+        )
+        .expect("a valid workflow");
+        let mut run = orchestrator::Run::new(workflow).expect("a valid run");
+        run.start("plan").expect("starts");
+        run.set_chat("plan", of_task.clone()).expect("runs");
+        let runs = directory.path().join(WORKFLOW_RUNS_DIRECTORY);
+        std::fs::create_dir(&runs).expect("created");
+        std::fs::write(
+            runs.join("run.json"),
+            serde_json::to_vec(&run).expect("serializes"),
+        )
+        .expect("written");
+
+        let sessions = load_all_metadata(directory.path()).expect("loads");
+        let is_workflow = |id: &str| {
+            sessions
+                .iter()
+                .find(|metadata| metadata.id == id)
+                .map(|metadata| metadata.workflow)
+        };
+        assert_eq!(is_workflow(&own), Some(false));
+        assert_eq!(is_workflow(&of_task), Some(true));
     }
 
     #[gpui::test]
     async fn a_turn_in_a_chat_worktree_records_the_files_it_changed(cx: &mut TestAppContext) {
+        use turn_history::tests::git;
+
         let history = tempfile::tempdir().expect("temporary directory");
         let repository = tempfile::tempdir().expect("temporary directory");
-        git_in(repository.path(), &["init", "-b", "main"]);
-        git_in(repository.path(), &["commit", "--allow-empty", "-m", "initial"]);
+        git(repository.path(), &["init", "-b", "main"]);
+        git(repository.path(), &["commit", "--allow-empty", "-m", "initial"]);
         let project_root = repository.path().join("project");
         std::fs::create_dir(&project_root).expect("project directory");
         let store = new_store(history.path(), cx);
@@ -6369,16 +6719,12 @@ done
         // The turn's commits must outlive `git gc`: a commit on a ref is reachable, a bare tree is not.
         let reference = turn_history::history_ref(&id);
         let git_output = |arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(arguments)
-                .current_dir(repository.path())
-                .output()
-                .expect("git runs");
+            let output = turn_history::tests::git_output(repository.path(), arguments);
             (output.status.success(), String::from_utf8_lossy(&output.stdout).trim().to_string())
         };
         assert_eq!(git_output(&["rev-parse", &reference]).1, turns[0].commit);
         assert!(git_output(&["merge-base", "--is-ancestor", &turns[0].base_commit, &turns[0].commit]).0);
-        git_in(repository.path(), &["gc", "--prune=now", "--quiet"]);
+        git(repository.path(), &["gc", "--prune=now", "--quiet"]);
         assert!(git_output(&["cat-file", "-e", &turns[0].base_commit]).0);
         assert!(git_output(&["cat-file", "-e", &turns[0].commit]).0);
         assert_eq!(

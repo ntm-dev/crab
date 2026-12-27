@@ -8322,6 +8322,7 @@ dependencies = [
  "fs",
  "gpui",
  "i18n",
+ "markdown",
  "menu",
  "orchestrator",
  "paths",

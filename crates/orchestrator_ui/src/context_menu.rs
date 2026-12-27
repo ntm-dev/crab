@@ -3,7 +3,7 @@
 //! does not scroll away from the menu to reveal a node beside the inspector.
 
 use crate::{
-    edit::Selection,
+    edit::{NodeRole, Selection},
     geometry::{NODE_SIZE, Point, handle_at, node_at, to_world},
     node_chat::NodeChat,
     view::DiagramView,
@@ -167,11 +167,17 @@ impl DiagramView {
             x: at.x - NODE_SIZE.width / 2.,
             y: at.y - NODE_SIZE.height / 2.,
         };
+        let has_coordinator = self.coordinator_id().is_some();
+        let has_integrator = self.diagram.nodes.iter().any(|node| node.integrator);
+        let animation = self.diagram.settings.animation;
+        let minimap = !self.minimap_hidden();
         let add_view = view.clone();
-        let add_here = move |_: &mut Window, cx: &mut App| {
-            add_view
-                .update(cx, |view, cx| view.add_node_at(origin, cx))
-                .ok();
+        let add_here = move |role: NodeRole| {
+            let view = add_view.clone();
+            move |_: &mut Window, cx: &mut App| {
+                view.update(cx, |view, cx| view.add_node_as(role, origin, cx))
+                    .ok();
+            }
         };
         let on = move |change: fn(&mut DiagramView, &mut Window, &mut Context<DiagramView>)| {
             let view = view.clone();
@@ -180,7 +186,19 @@ impl DiagramView {
             }
         };
         ContextMenu::build(window, cx, move |menu, _, _| {
-            menu.item(ContextMenuEntry::new(t!("Add node")).handler(add_here))
+            menu.item(ContextMenuEntry::new(t!("Add node")).handler(add_here(NodeRole::Task)))
+            // A diagram has one of each at most.
+            .item(
+                ContextMenuEntry::new(t!("Add coordinator"))
+                    .disabled(has_coordinator)
+                    .handler(add_here(NodeRole::Coordinator)),
+            )
+            .item(
+                ContextMenuEntry::new(t!("Add integrator"))
+                    .disabled(has_integrator)
+                    .handler(add_here(NodeRole::Integrator)),
+            )
+            .separator()
             .item(
                 ContextMenuEntry::new(t!("Run"))
                     .disabled(!has_nodes)
@@ -208,16 +226,38 @@ impl DiagramView {
                     .handler(on(|view, _, cx| view.fit_to_window(cx))),
             )
             .separator()
-            .item(
-                ContextMenuEntry::new(t!("Agent workflow settings")).handler(on(
-                    |view, window, cx| {
+            .submenu(t!("Settings"), move |menu, _, _| {
+                menu.toggleable_entry(
+                    t!("Animation"),
+                    animation,
+                    IconPosition::Start,
+                    None,
+                    on(|view, _, cx| {
+                        view.change_settings(
+                            |settings| settings.animation = !settings.animation,
+                            cx,
+                        )
+                    }),
+                )
+                .toggleable_entry(
+                    t!("Mini map"),
+                    minimap,
+                    IconPosition::Start,
+                    None,
+                    on(|view, _, cx| view.set_minimap_hidden(!view.minimap_hidden(), cx)),
+                )
+                .separator()
+                .entry(
+                    t!("Agent workflow settings"),
+                    None,
+                    on(|view, window, cx| {
                         window.focus(&view.focus_handle, cx);
                         if !view.editing.settings_open {
                             view.toggle_settings(cx)
                         }
-                    },
-                )),
-            )
+                    }),
+                )
+            })
         })
     }
 
@@ -377,6 +417,24 @@ mod tests {
             assert_eq!(view.diagram.nodes.len(), count + 1);
             let added = view.diagram.nodes.last().unwrap();
             assert_eq!((added.x, added.y), (700., 50.));
+        });
+    }
+
+    #[gpui::test]
+    async fn adding_a_coordinator_or_an_integrator_is_one_undo_step(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(cx);
+        view.update(cx, |view, cx| {
+            let before = view.diagram.nodes.clone();
+            for role in [NodeRole::Coordinator, NodeRole::Integrator] {
+                view.add_node_as(role, Point { x: 700., y: 50. }, cx);
+                let added = view.diagram.nodes.last().cloned().unwrap();
+                assert_eq!(added.coordinator, role == NodeRole::Coordinator);
+                assert_eq!(added.integrator, role == NodeRole::Integrator);
+                assert_eq!((added.x, added.y), (700., 50.));
+                assert_eq!(view.selected(), Some(added.id.as_str()));
+                view.undo(cx);
+                assert_eq!(view.diagram.nodes, before);
+            }
         });
     }
 

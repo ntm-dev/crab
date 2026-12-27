@@ -470,15 +470,7 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let root = tempfile::tempdir().unwrap();
-        let git = |arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(arguments)
-                .current_dir(root.path())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-        };
+        let git = |arguments: &[&str]| crate::turn_history::tests::git(root.path(), arguments);
         git(&["init", "-b", "main"]);
         let file = root.path().join("src.rs");
         std::fs::write(&file, ORIGINAL).unwrap();
