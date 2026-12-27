@@ -231,6 +231,8 @@ function BuildInstaller {
         "ShellNameShort" = $appShellNameShort
         "AppUserId"      = $appUserId
         "Version"        = "$env:RELEASE_VERSION"
+        # Windows file versions hold only numbers, so a beta's "-beta.1" is left out.
+        "NumericVersion" = "$env:RELEASE_VERSION" -replace '-.*$', ''
         "SourceDir"      = "$workspace"
         "AppxFullName"   = $appAppxFullName
     }
