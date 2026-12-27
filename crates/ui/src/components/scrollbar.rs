@@ -77,6 +77,7 @@ where
 {
     let element_id = config.id.take().unwrap_or_else(|| caller_location.into());
     let track_color = config.track_color;
+    let thumb_colors = config.thumb_colors;
     let has_border = config.border;
     let reveal_policy = config.reveal_policy;
 
@@ -88,6 +89,7 @@ where
     state.update(cx, |state, cx| {
         state.0.update(cx, |state, _cx| {
             state.update_colors(track_color, has_border);
+            state.thumb_colors = thumb_colors;
             state.reveal_policy = reveal_policy;
         })
     });
@@ -236,6 +238,7 @@ impl<T: ScrollableHandle> UniformListDecoration for ScrollbarStateWrapper<T> {
         ScrollbarElement {
             origin: -scroll_offset,
             state: self.0.clone(),
+            scrolls_with_content: false,
         }
         .into_any()
     }
@@ -388,6 +391,7 @@ pub struct Scrollbars<T: ScrollableHandle = ScrollHandle> {
     style: Option<ScrollbarStyle>,
     reveal_policy: ScrollbarRevealPolicy,
     track_color: Option<Hsla>,
+    thumb_colors: Option<(Hsla, Hsla)>,
     border: bool,
 }
 
@@ -416,6 +420,7 @@ impl Scrollbars {
             style: None,
             reveal_policy: ScrollbarRevealPolicy::default(),
             track_color: None,
+            thumb_colors: None,
             border: false,
         }
     }
@@ -456,6 +461,7 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
             visibility,
             get_visibility,
             track_color,
+            thumb_colors,
             border,
             style,
             reveal_policy,
@@ -468,6 +474,7 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
             tracked_entity: tracked_entity_id,
             visibility,
             track_color,
+            thumb_colors,
             border,
             get_visibility,
             style,
@@ -487,6 +494,13 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
 
     pub fn reveal_policy(mut self, reveal_policy: ScrollbarRevealPolicy) -> Self {
         self.reveal_policy = reveal_policy;
+        self
+    }
+
+    /// Colors for the thumb, at rest and while the pointer is on it, instead of the theme's,
+    /// which can be too faint to notice.
+    pub fn thumb_colors(mut self, resting: Hsla, hovered: Hsla) -> Self {
+        self.thumb_colors = Some((resting, hovered));
         self
     }
 
@@ -649,6 +663,7 @@ struct ScrollbarState<T: ScrollableHandle = ScrollHandle> {
     get_visibility: fn(&App) -> ShowScrollbar,
     visibility: Point<ReservedSpace>,
     track_color: Option<TrackColors>,
+    thumb_colors: Option<(Hsla, Hsla)>,
     reveal_policy: ScrollbarRevealPolicy,
     show_state: VisibilityState,
     style: ScrollbarStyle,
@@ -675,6 +690,7 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
                 background: color,
                 has_border: config.border,
             }),
+            thumb_colors: config.thumb_colors,
             show_behavior,
             get_visibility: config.get_visibility,
             style: config.style.unwrap_or_default(),
@@ -930,6 +946,9 @@ impl<T: ScrollableHandle> Render for ScrollbarState<T> {
         ScrollbarElement {
             state: cx.entity(),
             origin: Default::default(),
+            // The bar is usually a child of the container it tracks (see `render_scrollbar`), so
+            // it is laid out inside the scrolled content; `fixed_in_viewport` checks.
+            scrolls_with_content: true,
         }
     }
 }
@@ -937,6 +956,30 @@ impl<T: ScrollableHandle> Render for ScrollbarState<T> {
 struct ScrollbarElement<T: ScrollableHandle> {
     origin: Point<Pixels>,
     state: Entity<ScrollbarState<T>>,
+    /// The element may sit inside the container it scrolls, so its laid-out bounds would move
+    /// with the content, by the scroll offset.
+    scrolls_with_content: bool,
+}
+
+impl<T: ScrollableHandle> ScrollbarElement<T> {
+    /// `bounds` as laid out, put back where the viewport is when the element was laid out inside
+    /// the scrolled content: then it sits at the viewport's origin plus the scroll offset, and
+    /// the offset is taken back so the bar stays in view while the content scrolls.
+    fn fixed_in_viewport(&self, mut bounds: Bounds<Pixels>, cx: &App) -> Bounds<Pixels> {
+        if !self.scrolls_with_content {
+            return bounds;
+        }
+        let state = self.state.read(cx);
+        let offset = state.scroll_handle().offset();
+        let viewport = state.scroll_handle().viewport();
+        let moved_with_content = offset != Point::default()
+            && (bounds.origin.x - (viewport.origin.x + offset.x)).abs() < px(0.5)
+            && (bounds.origin.y - (viewport.origin.y + offset.y)).abs() < px(0.5);
+        if moved_with_content {
+            bounds.origin -= offset;
+        }
+        bounds
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1201,6 +1244,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let bounds = self.fixed_in_viewport(bounds, cx);
         let prepaint_state =
             self.state
                 .read(cx)
@@ -1382,7 +1426,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
-        Bounds { origin, size }: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         prepaint_state: &mut Self::PrepaintState,
         window: &mut Window,
@@ -1391,6 +1435,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
         let Some((prepaint_state, autohide_fade)) = prepaint_state.take() else {
             return;
         };
+        let Bounds { origin, size } = self.fixed_in_viewport(bounds, cx);
 
         let bounds = Bounds::new(self.origin + origin, size);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1441,7 +1486,11 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                         blend_color.min(blend_color.alpha(MAXIMUM_OPACITY))
                     };
 
-                    let mut thumb_color = blending_color.blend(thumb_base_color);
+                    let mut thumb_color = match state.thumb_colors {
+                        Some((_, hovered_color)) if hovered => hovered_color,
+                        Some((resting_color, _)) => resting_color,
+                        None => blending_color.blend(thumb_base_color),
+                    };
 
                     if !hovered && let Some(fade) = autohide_fade {
                         thumb_color.fade_out(fade);
@@ -1819,6 +1868,78 @@ mod tests {
                     ),
             )
         }
+    }
+
+    #[gpui::test]
+    fn the_thumb_stays_in_view_when_the_content_is_scrolled(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let handle = ScrollHandle::new();
+        let window = cx.add_window({
+            let handle = handle.clone();
+            move |_, _| ScrollTestView { handle }
+        });
+        let window = gpui::AnyWindowHandle::from(window);
+        let step = |cx: &mut gpui::TestAppContext, event: gpui::PlatformInput| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        // Halfway down 1800px of scroll: the 25px thumb of a 200px track is at 87.5..112.5.
+        handle.set_offset(point(px(0.), px(-900.)));
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let thumb = point(px(195.), px(90.));
+        step(
+            cx,
+            gpui::MouseMoveEvent {
+                position: thumb,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+        );
+        step(
+            cx,
+            gpui::MouseDownEvent {
+                position: thumb,
+                button: gpui::MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+        );
+        // Grabbing the thumb does not move the content; a click on the empty track would.
+        assert_eq!(
+            handle.offset().y,
+            px(-900.),
+            "the thumb is where the scroll position says, not carried off with the content"
+        );
+        // And it is really grabbed: dragging it down scrolls further down.
+        step(
+            cx,
+            gpui::MouseMoveEvent {
+                position: point(px(195.), px(100.)),
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+        );
+        assert!(
+            handle.offset().y < px(-900.),
+            "dragging the thumb down scrolls down, got {:?}",
+            handle.offset().y
+        );
     }
 
     #[gpui::test]

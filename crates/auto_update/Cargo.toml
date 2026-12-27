@@ -16,6 +16,7 @@ doctest = false
 anyhow.workspace = true
 client.workspace = true
 db.workspace = true
+fs.workspace = true
 futures-lite.workspace = true
 gpui.workspace = true
 http_client.workspace = true
@@ -39,7 +40,8 @@ which.workspace = true
 [dev-dependencies]
 ctor.workspace = true
 clock= { workspace = true, "features" = ["test-support"] }
+db = { workspace = true, "features" = ["test-support"] }
 futures.workspace = true
-gpui = { workspace = true, "features" = ["test-support"] }
+gpui ={ workspace = true, "features" = ["test-support"] }
 parking_lot.workspace = true
 zlog.workspace = true

@@ -45,6 +45,7 @@ mod split;
 pub mod split_editor_view;
 
 mod bookmarks;
+pub mod bookmarks_panel;
 #[cfg(test)]
 mod code_completion_tests;
 #[cfg(test)]
@@ -326,6 +327,7 @@ pub fn init(cx: &mut App) {
     cx.set_global(GlobalBlameRenderer(Arc::new(())));
     cx.set_global(breadcrumbs::RenderBreadcrumbText(render_breadcrumb_text));
 
+    bookmarks_panel::init(cx);
     workspace::register_project_item::<Editor>(cx);
     workspace::register_serializable_item::<Editor>(cx);
 

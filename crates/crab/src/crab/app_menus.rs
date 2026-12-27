@@ -260,6 +260,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     crab_actions::outline::ToggleOutline,
                 ),
                 MenuItem::action(t!("Go to Line/Column..."), editor::actions::ToggleGoToLine),
+                MenuItem::action(t!("Toggle Bookmark"), editor::actions::ToggleBookmark),
+                MenuItem::action(t!("Bookmarks"), editor::actions::ViewBookmarks),
                 MenuItem::separator(),
                 MenuItem::action(
                     t!("Go to Definition"),

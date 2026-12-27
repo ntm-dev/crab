@@ -14,6 +14,7 @@
   "Sound When Input Is Needed": "Phát âm thanh khi cần nhập liệu",
   "Space Whitespace Indicator": "Dấu hiệu khoảng trắng",
   "Spacing between worktree entries in the project panel.": "Khoảng cách giữa các mục worktree trong bảng dự án.",
+  "Stable follows stable releases only. Beta also gets pre-releases with features still being tested. Switching back to Stable installs the latest stable release, even when it is older than the beta that is running.": "Ổn định chỉ nhận các bản phát hành ổn định. Beta nhận thêm các bản phát hành thử nghiệm có tính năng đang được kiểm tra. Chuyển về Ổn định sẽ cài bản ổn định mới nhất, kể cả khi nó cũ hơn bản beta đang chạy.",
   "Start searching as you type in project search, without pressing Enter.": "Tìm kiếm ngay khi gõ trong tìm kiếm dự án, không cần nhấn Enter.",
   "Starts Open": "Mở khi khởi động",
   "Status Bar": "Thanh trạng thái",

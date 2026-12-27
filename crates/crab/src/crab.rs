@@ -700,6 +700,8 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
         let search_panel = SearchPanel::load(workspace_handle.clone(), cx.clone());
+        let bookmarks_panel =
+            editor::bookmarks_panel::BookmarksPanel::load(workspace_handle.clone(), cx.clone());
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
         let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
         let agent_panel = agent_chat::AgentPanel::load(workspace_handle.clone(), cx.clone());
@@ -727,6 +729,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(project_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(outline_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(search_panel, workspace_handle.clone(), cx.clone()),
+            add_panel_when_ready(bookmarks_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
@@ -2194,13 +2197,9 @@ fn macos_text_language_choice(cx: &App) -> Option<i18n::Language> {
 
 // macOS reads `AppleLanguages` at launch, so the menus and dialogs it adds itself change after a restart.
 #[cfg(target_os = "macos")]
-#[allow(clippy::disallowed_methods, reason = "both strings are autoreleased")]
 fn set_macos_system_text_language(choice: Option<i18n::Language>) {
-    use cocoa::{
-        base::{id, nil},
-        foundation::{NSArray, NSAutoreleasePool, NSString},
-    };
-    use objc::{class, msg_send, sel, sel_impl};
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::{NSArray, NSString, NSUserDefaults};
 
     let code = match choice {
         None => None,
@@ -2208,24 +2207,18 @@ fn set_macos_system_text_language(choice: Option<i18n::Language>) {
         Some(i18n::Language::Vietnamese) => Some("vi"),
         Some(i18n::Language::Pseudo) => return,
     };
-    unsafe {
-        let pool = NSAutoreleasePool::new(nil);
-        let defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
-        let key = NSString::alloc(nil)
-            .init_str("AppleLanguages")
-            .autorelease();
+    autoreleasepool(|_| {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let key = NSString::from_str("AppleLanguages");
         match code {
             Some(code) => {
-                let code = NSString::alloc(nil).init_str(code).autorelease();
-                let languages = NSArray::arrayWithObject(nil, code);
-                let () = msg_send![defaults, setObject: languages forKey: key];
+                let languages = NSArray::from_retained_slice(&[NSString::from_str(code)]);
+                // SAFETY: `AppleLanguages` holds an array of strings.
+                unsafe { defaults.setObject_forKey(Some(&languages), &key) };
             }
-            None => {
-                let () = msg_send![defaults, removeObjectForKey: key];
-            }
+            None => defaults.removeObjectForKey(&key),
         }
-        pool.drain();
-    }
+    });
 }
 
 pub fn load_default_keymap(cx: &mut App) {
@@ -3552,6 +3545,34 @@ mod tests {
                         assert!(editor.is_dirty(cx));
                     });
                 });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_every_panel_has_its_own_activation_priority(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(|cx| open_new(Default::default(), app_state.clone(), cx, |_, _, _| {}))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let multi_workspace = cx
+            .update(|cx| cx.windows().first().unwrap().downcast::<MultiWorkspace>())
+            .unwrap();
+        multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                // `Dock::add_panel` panics in debug builds on a duplicate priority, so reaching
+                // this point with the last panel loaded means none of them collided.
+                assert!(
+                    workspace
+                        .panel::<editor::bookmarks_panel::BookmarksPanel>(cx)
+                        .is_some(),
+                    "the bookmarks panel should be registered"
+                );
+                assert!(workspace.panel::<ProjectPanel>(cx).is_some());
+                assert!(workspace.panel::<SearchPanel>(cx).is_some());
             })
             .unwrap();
     }

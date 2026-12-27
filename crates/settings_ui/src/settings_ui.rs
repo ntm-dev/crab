@@ -528,6 +528,7 @@ fn init_renderers(cx: &mut App) {
         .add_dropdown_renderer::<settings::SnippetSortOrder>()
         .add_dropdown_renderer::<settings::ClosePosition>()
         .add_dropdown_renderer::<settings::DockSide>()
+        .add_dropdown_renderer::<settings::UpdateChannel>()
         .add_dropdown_renderer::<settings::TerminalDockPosition>()
         .add_dropdown_renderer::<settings::DockPosition>()
         .add_dropdown_renderer::<settings::GitGutterSetting>()

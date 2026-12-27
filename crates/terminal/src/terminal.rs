@@ -1061,6 +1061,7 @@ impl TerminalBuilder {
             init_command_startup_marker: None,
             init_command_startup_tx: None,
             event_loop_task: Task::ready(Ok(())),
+            #[cfg(not(any(test, feature = "test-support")))]
             title_poll_task: Task::ready(()),
             background_executor: background_executor.clone(),
             path_style,
@@ -1396,6 +1397,7 @@ impl TerminalBuilder {
                 init_command_startup_marker: None,
                 init_command_startup_tx: None,
                 event_loop_task: Task::ready(Ok(())),
+                #[cfg(not(any(test, feature = "test-support")))]
                 title_poll_task: Task::ready(()),
                 background_executor,
                 path_style,
@@ -1618,6 +1620,7 @@ pub struct Terminal {
     event_loop_task: Task<Result<(), anyhow::Error>>,
     /// Polls the foreground process so the title follows commands like
     /// `docker exec -it ...` even when they produce no PTY output right away.
+    #[cfg(not(any(test, feature = "test-support")))]
     title_poll_task: Task<()>,
     background_executor: BackgroundExecutor,
     path_style: PathStyle,

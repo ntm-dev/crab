@@ -4,6 +4,18 @@ All notable user-facing changes to Crab are listed here, newest first.
 
 ## Unreleased
 
+## 1.0.9 - 2026-12-28
+
+- Settings has an **Update Channel** option. Choose **Beta** to receive pre-releases with features that are still being tested; Crab checks for them right away. Choose **Stable** (or run the `auto update: return to stable` command) to go back: Crab installs the latest stable release even when it is older than the beta you are running.
+- Fixed the scrollbar of the Stashes and Worktrees lists in the Git panel: after you scrolled the list, the thumb jumped to the top and could not be dragged. It now stays where the scroll position puts it.
+- The terminal tooltip shows the full working directory of the terminal right above the shell integration line, and not only with Show Details. The text in the tooltip can be selected and copied. Tabs and the header still show the folder name.
+- When a beta newer than your stable version is out, Crab tells you once, with a button that switches to the Beta channel and another that shows what the beta has that stable has not.
+- Bookmarks have their own panel, opened from the activity bar: each one is listed with its file, line and label. Right-click a bookmark to rename it or give it a color. The Go menu has Toggle Bookmark and Bookmarks.
+- Right-click the empty space of the activity bar to choose which entries it shows.
+- The active tab of the editor and of the bottom panel has rounded corners that flow into the content below it, and hovering another tab rounds it the same way.
+- Drag the corner where the sidebar meets the bottom panel to resize both at once.
+- Fixed split terminals, and the panel's hidden tabs, not coming back after a restart.
+
 ## 1.0.8 - 2026-12-17
 
 - Clicking a line on the old side of a split diff, such as a deleted line, shows the commit that introduced it, like the blame of an editor. It works in the file diff, in the project, branch, staged and unstaged diffs, and in the commit, stash and file history diffs.

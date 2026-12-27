@@ -7,6 +7,10 @@
     "description": "Đóng thông báo lỗi cập nhật.",
     "name": "Đóng thông báo"
   },
+  "auto_update::ReturnToStable": {
+    "description": "Rời kênh beta và cài bản ổn định mới nhất, kể cả khi nó cũ hơn bản beta đang chạy.",
+    "name": "Quay lại bản ổn định"
+  },
   "auto_update::ViewReleaseNotes": {
     "description": "Mở ghi chú phát hành của phiên bản hiện tại trong trình duyệt.",
     "name": "Xem ghi chú phát hành"

@@ -18,7 +18,7 @@ use text::Bias;
 use theme::ActiveTheme as _;
 use ui::{Context, Window};
 use util::ResultExt as _;
-use workspace::{Workspace, searchable::Direction};
+use workspace::{Toast, Workspace, notifications::NotificationId, searchable::Direction};
 
 use crate::display_map::DisplayRow;
 use crate::{
@@ -358,6 +358,7 @@ impl Editor {
         }
 
         if bookmark_store.read(cx).is_empty() {
+            Self::show_no_bookmarks(workspace, cx);
             return;
         }
 
@@ -369,6 +370,9 @@ impl Editor {
                 return;
             };
             if locations.is_empty() {
+                workspace
+                    .update(cx, |workspace, cx| Self::show_no_bookmarks(workspace, cx))
+                    .log_err();
                 return;
             }
 
@@ -422,6 +426,17 @@ impl Editor {
                 .log_err();
         })
         .detach();
+    }
+
+    fn show_no_bookmarks(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+        struct NoBookmarks;
+        workspace.show_toast(
+            Toast::new(
+                NotificationId::unique::<NoBookmarks>(),
+                t!("There are no bookmarks to show. Add one with Toggle Bookmark.").to_string(),
+            ),
+            cx,
+        );
     }
 
     fn activate_bookmarks_tab(

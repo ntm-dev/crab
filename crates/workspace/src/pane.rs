@@ -47,8 +47,8 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, ContextMenuItem, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar,
-    Tooltip, prelude::*, right_click_menu,
+    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, Tooltip,
+    prelude::*, right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, markdown::MarkdownInlineCode, maybe, paths::PathStyle,
@@ -3030,7 +3030,15 @@ impl Pane {
 
         let capability = item.capability(cx);
         let has_indicator = indicator.is_some();
+        // Nothing is before the first tab but the navigation buttons; pinned tabs in their own
+        // row leave the first of the others at the start of the second one.
+        let starts_second_row = TabBarSettings::get_global(cx).show_pinned_tabs_in_separate_row
+            && self.pinned_tab_count > 0
+            && ix == self.pinned_tab_count;
+        let at_start =
+            starts_second_row || (ix == 0 && !self.display_nav_history_buttons.unwrap_or_default());
         let tab = Tab::new(ix)
+            .at_start(at_start)
             .close_side(match close_side {
                 ClosePosition::Left => ui::TabCloseSide::Start,
                 ClosePosition::Right => ui::TabCloseSide::End,
@@ -3553,7 +3561,9 @@ impl Pane {
                                     menu.when_some(reveal_path, |menu, reveal_path| {
                                         menu.separator().entry(
                                             ui::utils::reveal_in_file_manager_label(is_remote),
-                                            Some(Box::new(crab_actions::editor::RevealInFileManager)),
+                                            Some(Box::new(
+                                                crab_actions::editor::RevealInFileManager,
+                                            )),
                                             window.handler_for(&pane, move |pane, _, cx| {
                                                 if let Some(project) = pane.project.upgrade() {
                                                     project.update(cx, |project, cx| {
@@ -3662,7 +3672,7 @@ impl Pane {
 
                         menu = split_entry(
                             menu.separator(),
-                            t!("Split Right").into(),
+                            t!("Split Right"),
                             SplitRight::default().boxed_clone(),
                             SplitDirection::Right,
                             window,
@@ -3673,53 +3683,49 @@ impl Pane {
                             move |menu, window, _| {
                                 let menu = split_entry(
                                     menu,
-                                    t!("Split Up").into(),
+                                    t!("Split Up"),
                                     SplitUp::default().boxed_clone(),
                                     SplitDirection::Up,
                                     window,
                                 );
                                 let menu = split_entry(
                                     menu,
-                                    t!("Split Down").into(),
+                                    t!("Split Down"),
                                     SplitDown::default().boxed_clone(),
                                     SplitDirection::Down,
                                     window,
                                 );
                                 let menu = split_entry(
                                     menu,
-                                    t!("Split Left").into(),
+                                    t!("Split Left"),
                                     SplitLeft::default().boxed_clone(),
                                     SplitDirection::Left,
                                     window,
                                 );
                                 let menu = split_entry(
                                     menu,
-                                    t!("Split Right").into(),
+                                    t!("Split Right"),
                                     SplitRight::default().boxed_clone(),
                                     SplitDirection::Right,
                                     window,
                                 );
                                 let menu = move_entry(
                                     menu.separator(),
-                                    t!("Move Above").into(),
+                                    t!("Move Above"),
                                     SplitDirection::Up,
                                     window,
                                 );
                                 let menu = move_entry(
                                     menu,
-                                    t!("Move Below").into(),
+                                    t!("Move Below"),
                                     SplitDirection::Down,
                                     window,
                                 );
-                                let menu = move_entry(
-                                    menu,
-                                    t!("Move Left").into(),
-                                    SplitDirection::Left,
-                                    window,
-                                );
+                                let menu =
+                                    move_entry(menu, t!("Move Left"), SplitDirection::Left, window);
                                 move_entry(
                                     menu,
-                                    t!("Move Right").into(),
+                                    t!("Move Right"),
                                     SplitDirection::Right,
                                     window,
                                 )

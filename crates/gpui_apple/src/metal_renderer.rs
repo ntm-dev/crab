@@ -1,11 +1,7 @@
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block::ConcreteBlock;
-use cocoa::{
-    base::{NO, YES},
-    foundation::{NSSize, NSUInteger},
-    quartzcore::AutoresizingMask,
-};
+use core_graphics::geometry::CGSize;
 use gpui::{
     AtlasTextureId, BackdropBlur, Background, Bounds, ContentMask, DevicePixels, DrawOrder,
     PaintSurface, Path, Point, PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
@@ -21,15 +17,29 @@ use core_video::{
 use foreign_types::{ForeignType, ForeignTypeRef};
 use metal::{
     CAMetalLayer, CommandQueue, MTLGPUFamily, MTLPixelFormat, MTLResourceOptions, NSRange,
+    NSUInteger,
 };
-use objc::{self, class, msg_send, sel, sel_impl};
+use objc::{
+    self, class, msg_send,
+    runtime::{NO, YES},
+    sel, sel_impl,
+};
 use parking_lot::Mutex;
+
+/// `kCALayerWidthSizable | kCALayerHeightSizable`, a `CAAutoresizingMask`.
+const LAYER_FILLS_ITS_SUPERLAYER: u32 = (1 << 1) | (1 << 4);
 
 #[link(name = "MetalPerformanceShaders", kind = "framework")]
 unsafe extern "C" {}
 
 use std::{
-    cell::Cell, ffi::c_void, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc,
+    cell::Cell,
+    ffi::c_void,
+    mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr, slice,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -222,8 +232,7 @@ impl MetalRenderer {
             let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: YES];
             let _: () = msg_send![
                 &*layer,
-                setAutoresizingMask: AutoresizingMask::WIDTH_SIZABLE
-                    | AutoresizingMask::HEIGHT_SIZABLE
+                setAutoresizingMask: LAYER_FILLS_ITS_SUPERLAYER
             ];
         }
 
@@ -450,16 +459,7 @@ impl MetalRenderer {
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
         if let Some(layer) = &self.layer {
-            let ns_size = NSSize {
-                width: size.width.0 as f64,
-                height: size.height.0 as f64,
-            };
-            unsafe {
-                let _: () = msg_send![
-                    layer.as_ref(),
-                    setDrawableSize: ns_size
-                ];
-            }
+            layer.set_drawable_size(CGSize::new(size.width.0 as f64, size.height.0 as f64));
         }
         self.path_intermediate_texture = None;
         self.path_intermediate_msaa_texture = None;

@@ -13,9 +13,18 @@ pub struct RightClickMenu<M: ManagedView> {
     menu_builder: Option<Rc<dyn Fn(&mut Window, &mut App) -> Option<Entity<M>> + 'static>>,
     anchor: Option<Anchor>,
     attach: Option<Anchor>,
+    fill: bool,
 }
 
 impl<M: ManagedView> RightClickMenu<M> {
+    /// Makes the element itself grow to fill the space its parent offers, so a trigger that is
+    /// meant to take up the free room (`size_full`) has some to take. Without this the element is
+    /// as large as its child's content, which for an empty child is nothing.
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
+        self
+    }
+
     pub fn menu(mut self, f: impl Fn(&mut Window, &mut App) -> Entity<M> + 'static) -> Self {
         self.menu_builder = Some(Rc::new(move |window, cx| Some(f(window, cx))));
         self
@@ -79,6 +88,7 @@ pub fn right_click_menu<M: ManagedView>(id: impl Into<ElementId>) -> RightClickM
         menu_builder: None,
         anchor: None,
         attach: None,
+        fill: false,
     }
 }
 
@@ -165,8 +175,15 @@ impl<M: ManagedView> Element for RightClickMenu<M> {
                     .as_mut()
                     .map(|child_element| child_element.request_layout(window, cx));
 
+                let mut style = gpui::Style::default();
+                if this.fill {
+                    style.flex_grow = 1.;
+                    style.flex_shrink = 1.;
+                    style.size.width = gpui::relative(1.).into();
+                    style.min_size.height = gpui::px(0.).into();
+                }
                 let layout_id = window.request_layout(
-                    gpui::Style::default(),
+                    style,
                     menu_layout_id.into_iter().chain(child_layout_id),
                     cx,
                 );

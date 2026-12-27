@@ -1,0 +1,54 @@
+# Stable releases. Cut one from main with `script/release 1.2.3`, which bumps the version, dates
+# the changelog and pushes the tag that starts this workflow. To build a stable tag again after a
+# failed run, start the workflow by hand from the Actions tab and give it the tag.
+name: release-stable
+on:
+  push:
+    tags:
+      - v*
+      - '!v*-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The existing stable tag to release, for example v1.2.3.
+        type: string
+        required: true
+permissions:
+  contents: write
+jobs:
+  check_tag:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$TAG is not a stable tag like v1.2.3; betas are released from the beta branch."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+      - name: Check that the tag is on main
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          git fetch --quiet origin main
+          if ! git merge-base --is-ancestor "$TAG" origin/main; then
+            echo "$TAG is not on main. Stable releases are cut from main."
+            exit 1
+          fi
+
+  release:
+    needs: check_tag
+    uses: ./.github/workflows/release-build.yml
+    with:
+      tag: ${{ needs.check_tag.outputs.tag }}
+      prerelease: false
+      changelog: true
+    secrets: inherit

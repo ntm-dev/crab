@@ -19,18 +19,23 @@ use crate::{
 pub enum BookmarkStoreEvent {
     BookmarksChanged,
     LabelChanged,
+    ColorChanged,
 }
 
 #[derive(Clone, Debug)]
 pub struct Bookmark {
     pub anchor: text::Anchor,
     pub label: String,
+    /// The name of the color the bookmark's icon is drawn in, or empty for the default. The names
+    /// are interpreted by the UI; the store only keeps them.
+    pub color: String,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SerializedBookmark {
     pub row: u32,
     pub label: String,
+    pub color: String,
 }
 
 #[derive(Debug)]
@@ -253,6 +258,7 @@ impl BookmarkStore {
                 Some(Bookmark {
                     anchor,
                     label: bookmark.label.clone(),
+                    color: bookmark.color.clone(),
                 })
             })
             .collect();
@@ -318,7 +324,11 @@ impl BookmarkStore {
                 self.bookmarks.remove(&abs_path);
             }
         } else {
-            buffer_bookmarks.bookmarks.push(Bookmark { anchor, label });
+            buffer_bookmarks.bookmarks.push(Bookmark {
+                anchor,
+                label,
+                color: String::new(),
+            });
         }
 
         Self::emit_bookmarks_changed(cx);
@@ -353,29 +363,56 @@ impl BookmarkStore {
         label: String,
         cx: &mut Context<Self>,
     ) {
+        if self.update_bookmark(buffer, anchor, cx, |bookmark| bookmark.label = label) {
+            cx.emit(BookmarkStoreEvent::LabelChanged);
+            cx.notify();
+        }
+    }
+
+    /// Sets the color name of the bookmark on the anchor's row. An empty name is the default color.
+    pub fn set_bookmark_color(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        anchor: text::Anchor,
+        color: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_bookmark(buffer, anchor, cx, |bookmark| bookmark.color = color) {
+            cx.emit(BookmarkStoreEvent::ColorChanged);
+            cx.notify();
+        }
+    }
+
+    fn update_bookmark(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        anchor: text::Anchor,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut Bookmark),
+    ) -> bool {
         let Some(abs_path) = Self::abs_path_from_buffer(buffer, cx) else {
-            return;
+            return false;
         };
 
         self.resolve_anchors_if_needed(&abs_path, buffer, cx);
 
         let Some(BookmarkEntry::Loaded(buffer_bookmarks)) = self.bookmarks.get_mut(&abs_path)
         else {
-            return;
+            return false;
         };
 
         let snapshot = buffer.read(cx).text_snapshot();
         let row = anchor.summary::<Point>(&snapshot).row;
 
-        if let Some(bookmark) = buffer_bookmarks
+        let Some(bookmark) = buffer_bookmarks
             .bookmarks
             .iter_mut()
             .find(|existing| existing.anchor.summary::<Point>(&snapshot).row == row)
-        {
-            bookmark.label = label;
-            cx.emit(BookmarkStoreEvent::LabelChanged);
-            cx.notify();
-        }
+        else {
+            return false;
+        };
+        update(bookmark);
+        true
     }
 
     /// Returns the bookmarks for a given buffer within an optional range.
@@ -489,6 +526,7 @@ impl BookmarkStore {
                                 Some(SerializedBookmark {
                                     row,
                                     label: bookmark.label.clone(),
+                                    color: bookmark.color.clone(),
                                 })
                             })
                             .collect()

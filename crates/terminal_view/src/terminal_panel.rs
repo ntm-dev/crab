@@ -12,12 +12,13 @@ use collections::{HashMap, HashSet};
 use db::kvp::KeyValueStore;
 use futures::{channel::oneshot, future::join_all};
 use gpui::{
-    Action, Anchor, AnyView, App, AsyncApp, AsyncWindowContext, ClickEvent, Context, Entity, EntityId,
-    EventEmitter, FocusHandle, Focusable, IntoElement, Modifiers, ParentElement, Pixels, Render,
-    Styled, Task, TaskExt, WeakEntity, Window, actions,
+    Action, Anchor, AnyView, App, AsyncApp, AsyncWindowContext, ClickEvent, Context, Entity,
+    EntityId, EventEmitter, FocusHandle, Focusable, IntoElement, Modifiers, ParentElement, Pixels,
+    Render, Styled, Task, TaskExt, WeakEntity, Window, actions,
 };
 use i18n::{n, t, tc};
 use itertools::Itertools;
+use markdown::{Markdown, MarkdownElement};
 use project::{Fs, Project};
 
 use settings::{Settings, TerminalDockPosition, WorkingDirectory};
@@ -91,7 +92,8 @@ pub struct TerminalPanel {
     active: bool,
     selected_terminals: Vec<EntityId>,
     selection_anchor: Option<EntityId>,
-    groups: Vec<Vec<EntityId>>,
+    pub(crate) groups: Vec<Vec<EntityId>>,
+    pub(crate) restored_item_ids: HashMap<u64, EntityId>,
     displayed: Vec<EntityId>,
     pending_split_source: Option<EntityId>,
     terminal_list_width: Option<Pixels>,
@@ -116,8 +118,8 @@ fn format_problem_count(count: usize) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PanelTab {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) enum PanelTab {
     Terminal,
     Problems,
     Output,
@@ -241,6 +243,7 @@ impl TerminalPanel {
 
     fn toggle_tab_icons(&mut self, cx: &mut Context<Self>) {
         self.show_tab_icons = !self.show_tab_icons;
+        self.serialize(cx);
         cx.notify();
     }
 
@@ -248,6 +251,7 @@ impl TerminalPanel {
         if !self.hidden_tabs.remove(&tab) {
             self.hidden_tabs.insert(tab);
         }
+        self.serialize(cx);
         cx.notify();
     }
 
@@ -270,6 +274,7 @@ impl TerminalPanel {
             selected_terminals: Vec::new(),
             selection_anchor: None,
             groups: Vec::new(),
+            restored_item_ids: HashMap::default(),
             displayed: Vec::new(),
             pending_split_source: None,
             terminal_list_width: None,
@@ -465,7 +470,6 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<WeakEntity<Terminal>>>> {
         self.restoring = false;
-        self.groups.clear();
         self.displayed.clear();
         self.sync_groups(cx);
         self.displayed = self.pane_active_ids(cx);
@@ -521,6 +525,14 @@ impl TerminalPanel {
                 .log_err()
                 .flatten()
         {
+            terminal_panel.update(cx, |terminal_panel, cx| {
+                if let Some(hidden_tabs) = &serialized_panel.hidden_tabs {
+                    terminal_panel.hidden_tabs = hidden_tabs.iter().copied().collect();
+                }
+                terminal_panel.show_tab_icons = serialized_panel.show_tab_icons;
+                cx.notify();
+            })?;
+
             let started_at = std::time::Instant::now();
             let deserialized = workspace
                 .update_in(cx, |workspace, window, cx| {
@@ -669,10 +681,9 @@ impl TerminalPanel {
                 if !self.restoring {
                     let id = item.item_id();
                     let known = self.groups.iter().any(|group| group.contains(&id));
-                    let intent = (!known
-                        && self.pending_split_source.is_none()
-                        && !self.groups.is_empty())
-                    .then_some(id);
+                    let intent =
+                        (!known && self.pending_split_source.is_none() && !self.groups.is_empty())
+                            .then_some(id);
                     self.schedule_normalize(intent, window, cx);
                 }
             }
@@ -681,10 +692,8 @@ impl TerminalPanel {
                     SplitMode::ClonePane | SplitMode::EmptyPane => {
                         let clone = matches!(mode, SplitMode::ClonePane);
                         self.sync_groups(cx);
-                        self.pending_split_source = pane
-                            .read(cx)
-                            .active_item()
-                            .map(|item| item.item_id());
+                        self.pending_split_source =
+                            pane.read(cx).active_item().map(|item| item.item_id());
                         let new_pane = self.new_pane_with_active_terminal(clone, window, cx);
                         let pane = pane.clone();
                         cx.spawn_in(window, async move |panel, cx| {
@@ -1326,13 +1335,21 @@ impl TerminalPanel {
                 .timer(Duration::from_millis(50))
                 .await;
             let terminal_panel = terminal_panel.upgrade()?;
-            let items = terminal_panel.update(cx, |terminal_panel, cx| {
-                SerializedItems::WithSplits(serialize_pane_group(
-                    &terminal_panel.center,
-                    &terminal_panel.active_pane,
-                    cx,
-                ))
-            });
+            let (items, groups, hidden_tabs, show_tab_icons) =
+                terminal_panel.update(cx, |terminal_panel, cx| {
+                    let groups = terminal_panel
+                        .groups
+                        .iter()
+                        .map(|group| group.iter().map(|id| id.as_u64()).collect())
+                        .collect();
+                    let items = SerializedItems::WithSplits(serialize_pane_group(
+                        &terminal_panel.center,
+                        &terminal_panel.active_pane,
+                        cx,
+                    ));
+                    let hidden_tabs = terminal_panel.hidden_tabs.iter().copied().collect();
+                    (items, groups, hidden_tabs, terminal_panel.show_tab_icons)
+                });
             cx.background_spawn(
                 async move {
                     kvp.write_kvp(
@@ -1340,6 +1357,9 @@ impl TerminalPanel {
                         serde_json::to_string(&SerializedTerminalPanel {
                             items,
                             active_item_id: None,
+                            groups,
+                            hidden_tabs: Some(hidden_tabs),
+                            show_tab_icons,
                         })?,
                     )
                     .await?;
@@ -1669,7 +1689,10 @@ impl Render for FailedToSpawnTerminal {
             .menu(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |context_menu, _, _| {
                     context_menu
-                        .action(t!("Open Settings"), crab_actions::OpenSettings.boxed_clone())
+                        .action(
+                            t!("Open Settings"),
+                            crab_actions::OpenSettings.boxed_clone(),
+                        )
                         .action(
                             t!("Edit settings.json"),
                             crab_actions::OpenSettingsFile.boxed_clone(),
@@ -1706,7 +1729,8 @@ impl Render for FailedToSpawnTerminal {
                         ButtonLike::new("open-settings-ui")
                             .child(Label::new(t!("Edit Settings")).size(LabelSize::Small))
                             .on_click(|_, window, cx| {
-                                window.dispatch_action(crab_actions::OpenSettings.boxed_clone(), cx);
+                                window
+                                    .dispatch_action(crab_actions::OpenSettings.boxed_clone(), cx);
                             }),
                         popover_menu.into_any_element(),
                     )),
@@ -1812,7 +1836,10 @@ impl TerminalPanel {
             }
         }
         for pane in self.center.panes().into_iter().cloned().collect::<Vec<_>>() {
-            let ix = pane.read(cx).items().position(|item| item.item_id() == active);
+            let ix = pane
+                .read(cx)
+                .items()
+                .position(|item| item.item_id() == active);
             if let Some(ix) = ix {
                 pane.update(cx, |pane, cx| {
                     pane.activate_item(ix, true, true, window, cx);
@@ -2039,7 +2066,10 @@ impl TerminalPanel {
         let mut widest = Pixels::ZERO;
         for (position, id) in self.groups.iter().flat_map(|group| {
             let len = group.len();
-            group.iter().enumerate().map(move |(position, id)| ((position, len), *id))
+            group
+                .iter()
+                .enumerate()
+                .map(move |(position, id)| ((position, len), *id))
         }) {
             let (position, len) = position;
             let title = self.center.panes().into_iter().find_map(|pane| {
@@ -2213,7 +2243,7 @@ impl TerminalPanel {
                 .and_then(|view| terminal_directory_name(view, cx));
             let tooltip_info = TerminalInfoTooltip {
                 title: title.clone(),
-                directory_name: row_directory_name.clone(),
+                text: None,
                 pid: None,
                 command_line: None,
                 working_directory: None,
@@ -2304,71 +2334,65 @@ impl TerminalPanel {
                     let info = tooltip_info.clone();
                     cx.new(|_| info).into()
                 })
-                .child(
-                    Icon::new(row_icon)
-                        .size(IconSize::Medium)
-                        .color(if let Some(color) = row_icon_color {
-                            Color::Custom(color)
-                        } else if selected {
-                            Color::Custom(colors.tab_active_foreground)
-                        } else {
-                            Color::Default
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .map(|container| match (rename_editor, rename_view) {
-                            (Some(editor), Some(rename_view)) => {
-                                let cancel_view = rename_view.clone();
-                                container
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .px_1()
-                                            .bg(colors.editor_background)
-                                            .border_1()
-                                            .border_color(colors.border_focused)
-                                            .rounded_sm()
-                                            .child(editor),
-                                    )
-                                    .on_action(move |_: &menu::Confirm, window, cx| {
-                                        rename_view.update(cx, |view, cx| {
-                                            view.finish_renaming(true, window, cx)
-                                        });
-                                    })
-                                    .on_action(move |_: &menu::Cancel, window, cx| {
-                                        cancel_view.update(cx, |view, cx| {
-                                            view.finish_renaming(false, window, cx)
-                                        });
-                                    })
-                            }
-                            _ => container.child(
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_1p5()
-                                    .child(
-                                        Label::new(format!("{prefix}{title}"))
-                                            .color(if selected {
-                                                Color::Custom(colors.tab_active_foreground)
-                                            } else {
-                                                Color::Default
-                                            })
-                                            .single_line(),
-                                    )
-                                    // The folder the terminal runs in, after its title.
-                                    .children(row_directory_name.map(|name| {
-                                        Label::new(name)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted)
-                                            .single_line()
-                                            .truncate()
-                                    })),
-                            ),
-                        }),
-                )
+                .child(Icon::new(row_icon).size(IconSize::Medium).color(
+                    if let Some(color) = row_icon_color {
+                        Color::Custom(color)
+                    } else if selected {
+                        Color::Custom(colors.tab_active_foreground)
+                    } else {
+                        Color::Default
+                    },
+                ))
+                .child(div().flex_1().min_w_0().overflow_hidden().map(|container| {
+                    match (rename_editor, rename_view) {
+                        (Some(editor), Some(rename_view)) => {
+                            let cancel_view = rename_view.clone();
+                            container
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px_1()
+                                        .bg(colors.editor_background)
+                                        .border_1()
+                                        .border_color(colors.border_focused)
+                                        .rounded_sm()
+                                        .child(editor),
+                                )
+                                .on_action(move |_: &menu::Confirm, window, cx| {
+                                    rename_view.update(cx, |view, cx| {
+                                        view.finish_renaming(true, window, cx)
+                                    });
+                                })
+                                .on_action(move |_: &menu::Cancel, window, cx| {
+                                    cancel_view.update(cx, |view, cx| {
+                                        view.finish_renaming(false, window, cx)
+                                    });
+                                })
+                        }
+                        _ => container.child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_1p5()
+                                .child(
+                                    Label::new(format!("{prefix}{title}"))
+                                        .color(if selected {
+                                            Color::Custom(colors.tab_active_foreground)
+                                        } else {
+                                            Color::Default
+                                        })
+                                        .single_line(),
+                                )
+                                // The folder the terminal runs in, after its title.
+                                .children(row_directory_name.map(|name| {
+                                    Label::new(name)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .single_line()
+                                        .truncate()
+                                })),
+                        ),
+                    }
+                }))
                 .child(
                     h_flex()
                         .absolute()
@@ -2428,13 +2452,7 @@ impl TerminalPanel {
                         ),
                 )
                 .on_click(cx.listener(move |panel, event: &ClickEvent, window, cx| {
-                    panel.click_terminal_row(
-                        item_id,
-                        &click_ids,
-                        &event.modifiers(),
-                        window,
-                        cx,
-                    );
+                    panel.click_terminal_row(item_id, &click_ids, &event.modifiers(), window, cx);
                 }));
             rows.push(
                 right_click_menu(("terminal-list-menu", row_ix))
@@ -2673,11 +2691,7 @@ impl TerminalPanel {
             .problems_view
             .clone()
             .filter(|_| showing_problems)
-            .map(|view| {
-                view.update(cx, |view, cx| {
-                    view.toolbar(window, cx).into_any_element()
-                })
-            });
+            .map(|view| view.update(cx, |view, cx| view.toolbar(window, cx).into_any_element()));
         let problem_count = self
             .workspace
             .upgrade()
@@ -2716,36 +2730,69 @@ impl TerminalPanel {
                 })
             })
             .flatten();
+        // The selected tab runs into what is shown below it.
+        let selected_fill = if showing_problems || showing_debug || showing_output {
+            colors.panel_background
+        } else {
+            colors.terminal_background
+        };
+        let line = colors.border;
+        let flare = px(6.);
+        let (hover_fill, hover_text) = (colors.element_hover, colors.text);
+        let hovered =
+            move |style: gpui::StyleRefinement| style.bg(hover_fill).text_color(hover_text);
+        // Its top line goes a pixel past the header, so the border above is that line.
+        let first_tab = PanelTab::all()
+            .into_iter()
+            .find(|tab| !self.hidden_tabs.contains(tab));
+        // The dock around the panel is rounded, and clips nothing to its corners: the header
+        // and its first tab have to follow them. Half of the dock's border covers this arc.
+        let corner = px(7.5);
+        let tab_shape = move |tab: PanelTab| {
+            let start_corner = (first_tab == Some(tab)).then_some(corner);
+            ui::round_out_tab(selected_fill, line, flare, start_corner).top(px(-1.))
+        };
         h_flex()
+            .relative()
             .w_full()
             .h(ui::scaled_px(32.))
             .flex_none()
-            .pl(px(4.))
             .pr(px(4.))
             .justify_between()
             .bg(colors.panel_background)
-            .border_b_1()
-            .border_color(colors.border)
+            .rounded_t(corner)
+            // A child rather than a border: a border is painted over the children, and the
+            // selected tab has to cover this line.
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(1.))
+                    .bg(line),
+            )
             .child(
                 h_flex()
                     .h_full()
                     .child(
                         div()
                             .id("panel-tab-terminal")
+                            .relative()
                             .h_full()
                             .flex()
                             .items_center()
-                            .px(ui::scaled_px(10.))
+                            .px(ui::scaled_px(12.))
                             .cursor_pointer()
                             .text_size(ui::scaled_px(13.))
                             .when(hidden_tabs.contains(&PanelTab::Terminal), |tab| tab.hidden())
                             .map(|tab| {
                                 if showing_problems || showing_debug || showing_output {
                                     tab.text_color(colors.text_muted)
-                                        .hover(|style| style.text_color(colors.text))
+                                        .rounded_t(flare)
+                                        .hover(hovered)
                                 } else {
-                                    tab.rounded_t(px(4.))
-                                        .bg(colors.panel_background)
+                                    tab.child(tab_shape(PanelTab::Terminal))
                                         .text_color(colors.tab_active_foreground)
                                 }
                             })
@@ -2760,21 +2807,22 @@ impl TerminalPanel {
                     .child(
                         div()
                             .id("panel-tab-problems")
+                            .relative()
                             .h_full()
                             .flex()
                             .items_center()
-                            .px(ui::scaled_px(10.))
+                            .px(ui::scaled_px(12.))
                             .cursor_pointer()
                             .text_size(ui::scaled_px(13.))
                             .when(hidden_tabs.contains(&PanelTab::Problems), |tab| tab.hidden())
                             .map(|tab| {
                                 if showing_problems {
-                                    tab.rounded_t(px(4.))
-                                        .bg(colors.panel_background)
+                                    tab.child(tab_shape(PanelTab::Problems))
                                         .text_color(colors.tab_active_foreground)
                                 } else {
                                     tab.text_color(colors.text_muted)
-                                        .hover(|style| style.text_color(colors.text))
+                                        .rounded_t(flare)
+                                        .hover(hovered)
                                 }
                             })
                             .on_click(cx.listener(|panel, _, window, cx| {
@@ -2801,21 +2849,22 @@ impl TerminalPanel {
                     .child(
                         div()
                             .id("panel-tab-output")
+                            .relative()
                             .h_full()
                             .flex()
                             .when(hidden_tabs.contains(&PanelTab::Output), |tab| tab.hidden())
                             .items_center()
-                            .px(ui::scaled_px(10.))
+                            .px(ui::scaled_px(12.))
                             .cursor_pointer()
                             .text_size(ui::scaled_px(13.))
                             .map(|tab| {
                                 if showing_output {
-                                    tab.rounded_t(px(4.))
-                                        .bg(colors.panel_background)
+                                    tab.child(tab_shape(PanelTab::Output))
                                         .text_color(colors.tab_active_foreground)
                                 } else {
                                     tab.text_color(colors.text_muted)
-                                        .hover(|style| style.text_color(colors.text))
+                                        .rounded_t(flare)
+                                        .hover(hovered)
                                 }
                             })
                             .on_click(cx.listener(|panel, _, window, cx| {
@@ -2837,11 +2886,12 @@ impl TerminalPanel {
                             .flex()
                             .when(hidden_tabs.contains(&PanelTab::Ports), |tab| tab.hidden())
                             .items_center()
-                            .px(ui::scaled_px(10.))
+                            .px(ui::scaled_px(12.))
                             .cursor_pointer()
                             .text_size(ui::scaled_px(13.))
                             .text_color(colors.text_muted)
-                            .hover(|style| style.text_color(colors.text))
+                            .rounded_t(flare)
+                            .hover(hovered)
                             .tooltip(Tooltip::text(t!("Incoming")))
                             .on_click({
                                 let workspace = self.workspace.clone();
@@ -2864,21 +2914,22 @@ impl TerminalPanel {
                     .child(
                         div()
                             .id("panel-tab-debug-console")
+                            .relative()
                             .h_full()
                             .flex()
                             .when(hidden_tabs.contains(&PanelTab::DebugConsole), |tab| tab.hidden())
                             .items_center()
-                            .px(ui::scaled_px(10.))
+                            .px(ui::scaled_px(12.))
                             .cursor_pointer()
                             .text_size(ui::scaled_px(13.))
                             .map(|tab| {
                                 if showing_debug {
-                                    tab.rounded_t(px(4.))
-                                        .bg(colors.panel_background)
+                                    tab.child(tab_shape(PanelTab::DebugConsole))
                                         .text_color(colors.tab_active_foreground)
                                 } else {
                                     tab.text_color(colors.text_muted)
-                                        .hover(|style| style.text_color(colors.text))
+                                        .rounded_t(flare)
+                                        .hover(hovered)
                                 }
                             })
                             .on_click(cx.listener(|panel, _, window, cx| {
@@ -3083,11 +3134,12 @@ impl TerminalPanel {
 }
 
 /// Name of the folder a terminal runs in, to show next to its title.
-fn terminal_directory_name(
-    terminal_view: &Entity<TerminalView>,
-    cx: &App,
-) -> Option<SharedString> {
-    let path = terminal_view.read(cx).terminal().read(cx).working_directory()?;
+fn terminal_directory_name(terminal_view: &Entity<TerminalView>, cx: &App) -> Option<SharedString> {
+    let path = terminal_view
+        .read(cx)
+        .terminal()
+        .read(cx)
+        .working_directory()?;
     let name = match path.file_name() {
         Some(name) => name.to_string_lossy().into_owned(),
         None => path.to_string_lossy().into_owned(),
@@ -3138,14 +3190,17 @@ fn open_environment_changes(
                 buffer.set_text(text, cx);
                 buffer.set_capability(language::Capability::ReadOnly, cx);
             });
-            let multi_buffer = cx.new(|cx| {
-                editor::MultiBuffer::singleton(buffer, cx).with_title(title.clone())
-            });
+            let multi_buffer =
+                cx.new(|cx| editor::MultiBuffer::singleton(buffer, cx).with_title(title.clone()));
             workspace.update_in(cx, |workspace, window, cx| {
                 workspace.add_item_to_active_pane(
                     Box::new(cx.new(|cx| {
-                        let mut editor =
-                            editor::Editor::for_multibuffer(multi_buffer, Some(project), window, cx);
+                        let mut editor = editor::Editor::for_multibuffer(
+                            multi_buffer,
+                            Some(project),
+                            window,
+                            cx,
+                        );
                         editor.set_read_only(true);
                         editor.set_should_serialize(false, cx);
                         editor
@@ -3164,8 +3219,6 @@ fn open_environment_changes(
 #[derive(Clone)]
 struct TerminalInfoTooltip {
     title: SharedString,
-    /// Name of the folder the terminal runs in, shown after the title.
-    directory_name: Option<SharedString>,
     pid: Option<u32>,
     command_line: Option<String>,
     working_directory: Option<String>,
@@ -3174,13 +3227,68 @@ struct TerminalInfoTooltip {
     seen_sequences: Vec<&'static str>,
     show_details: bool,
     on_show_environment: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    /// The popup's text, drawn as Markdown so it can be selected and copied. Made on first render.
+    text: Option<Entity<Markdown>>,
+}
+
+impl TerminalInfoTooltip {
+    /// The popup's text, one paragraph per fact. The full working directory comes right above
+    /// the shell integration line and does not wait for "Show Details".
+    fn source(&self) -> String {
+        let mode = if self.shell_integration {
+            "Rich"
+        } else {
+            "None"
+        };
+        let mut lines: Vec<String> = vec![self.title.to_string()];
+        if let Some(pid) = self.pid {
+            lines.push(t!("Process ID (PID): {pid}", pid = pid).to_string());
+        }
+        if let Some(command) = &self.command_line {
+            lines.push(t!("Command line: {command}", command = command).to_string());
+        }
+        if let Some(cwd) = &self.working_directory {
+            lines.push(t!("Current working directory: {path}", path = cwd).to_string());
+        }
+        lines.push(t!("Shell integration: {mode}", mode = mode).to_string());
+        if self.show_details {
+            if let Some(shell) = &self.shell_type {
+                lines.push(t!("Shell type: {shell}", shell = shell).to_string());
+            }
+            if !self.seen_sequences.is_empty() {
+                lines.push(
+                    t!(
+                        "Seen sequences: {sequences}",
+                        sequences = self.seen_sequences.join(", ")
+                    )
+                    .to_string(),
+                );
+            }
+        }
+        lines.join("\n\n")
+    }
 }
 
 impl Render for TerminalInfoTooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors().clone();
-        let ui_font = theme_settings::ThemeSettings::get_global(cx).ui_font.clone();
-        let mode = if self.shell_integration { "Rich" } else { "None" };
+        let source: SharedString = self.source().into();
+        let text = match self.text.clone() {
+            Some(text) => {
+                text.update(cx, |text, cx| text.reset(source, cx));
+                text
+            }
+            None => {
+                let text = cx.new(|cx| Markdown::new_text(source, cx));
+                self.text = Some(text.clone());
+                text
+            }
+        };
+        let mut text_style = editor::hover_popover::hover_markdown_style(window, cx);
+        text_style.base_text_style.color = colors.text;
+        let ui_font = theme_settings::ThemeSettings::get_global(cx)
+            .ui_font
+            .clone();
         let link = |id: &'static str, label: SharedString, color: gpui::Hsla| {
             div()
                 .id(id)
@@ -3219,94 +3327,62 @@ impl Render for TerminalInfoTooltip {
         .w(px(0.))
         .h(px(8.));
 
-        h_flex().items_center().child(
-            v_flex()
-                .elevation_2(cx)
-                .bg(popup_bg)
-                .border_color(popup_border)
-                .font(ui_font)
-                .text_ui(cx)
-                .text_color(colors.text)
-                .max_w(px(520.))
-                .overflow_hidden()
-                .child(
-                    v_flex()
-                        .gap_3()
-                        .px_3()
-                        .py_2p5()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().child(self.title.clone()))
-                                .when_some(self.directory_name.clone(), |this, name| {
-                                    this.child(div().text_color(colors.text_muted).child(name))
-                                }),
-                        )
-                        .when_some(self.pid, |this, pid| {
-                            this.child(div().child(t!("Process ID (PID): {pid}", pid = pid)))
-                        })
-                        .when_some(self.command_line.clone(), |this, command| {
-                            this.child(div().child(t!("Command line: {command}", command = command)))
-                        })
-                        .child(div().child(t!("Shell integration: {mode}", mode = mode)))
-                        .when(self.show_details, |this| {
-                            this.child(
-                                v_flex()
-                                    .when_some(self.shell_type.clone(), |this, shell| {
-                                        this.child(div().child(t!(
-                                            "Shell type: {shell}",
-                                            shell = shell
-                                        )))
-                                    })
-                                    .when_some(self.working_directory.clone(), |this, cwd| {
-                                        this.child(div().child(t!(
-                                            "Current working directory: {path}",
-                                            path = cwd
-                                        )))
-                                    })
-                                    .when(!self.seen_sequences.is_empty(), |this| {
-                                        this.child(div().child(t!(
-                                            "Seen sequences: {sequences}",
-                                            sequences = self.seen_sequences.join(", ")
-                                        )))
-                                    }),
+        h_flex()
+            .items_center()
+            .child(
+                v_flex()
+                    .elevation_2(cx)
+                    .bg(popup_bg)
+                    .border_color(popup_border)
+                    .font(ui_font)
+                    .text_ui(cx)
+                    .text_color(colors.text)
+                    .max_w(px(520.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2p5()
+                            .child(MarkdownElement::new(text, text_style)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .px_3()
+                            .py_1()
+                            .bg(popup_footer_bg)
+                            .child(
+                                link(
+                                    "terminal-tooltip-environment",
+                                    t!("Show Environment Contributions"),
+                                    link_color,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        (this.on_show_environment)(window, cx);
+                                    },
+                                )),
                             )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .gap_4()
-                        .px_3()
-                        .py_1()
-                        .bg(popup_footer_bg)
-                        .child(
-                            link(
-                                "terminal-tooltip-environment",
-                                t!("Show Environment Contributions").into(),
-                                link_color,
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                (this.on_show_environment)(window, cx);
-                            })),
-                        )
-                        .child(
-                            link(
-                                "terminal-tooltip-details",
-                                if self.show_details {
-                                    t!("Hide Details").into()
-                                } else {
-                                    t!("Show Details").into()
-                                },
-                                link_color,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_details = !this.show_details;
-                                cx.notify();
-                            })),
-                        ),
-                ),
-        )
-        .child(arrow)
+                            .child(
+                                link(
+                                    "terminal-tooltip-details",
+                                    if self.show_details {
+                                        t!("Hide Details")
+                                    } else {
+                                        t!("Show Details")
+                                    },
+                                    link_color,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.show_details = !this.show_details;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(arrow)
     }
 }
 
@@ -3410,18 +3486,14 @@ impl Render for TerminalPanel {
                                 } else {
                                     t!("Show Icons")
                                 })
-                                .handler({
-                                    let panel = panel.clone();
-                                    move |_, cx| {
-                                        panel
-                                            .update(cx, |panel, cx| panel.toggle_tab_icons(cx))
-                                            .ok();
-                                    }
+                                .handler(move |_, cx| {
+                                    panel
+                                        .update(cx, |panel, cx| panel.toggle_tab_icons(cx))
+                                        .ok();
                                 }),
                             )
                             .action(t!("Hide Panel"), workspace::ToggleBottomDock.boxed_clone())
                     })
-                    .into()
                 })
         };
         let problems_overlay = self
@@ -4338,6 +4410,9 @@ mod tests {
                     SerializedTerminalPanel {
                         items: SerializedItems::NoSplits(vec![12345]),
                         active_item_id: Some(12345),
+                        groups: Vec::new(),
+                        hidden_tabs: None,
+                        show_tab_icons: false,
                     },
                     terminal_panel.downgrade(),
                     window,
@@ -4423,6 +4498,9 @@ mod tests {
                             },
                         )),
                         active_item_id: None,
+                        groups: Vec::new(),
+                        hidden_tabs: None,
+                        show_tab_icons: false,
                     },
                     terminal_panel.downgrade(),
                     window,
@@ -5456,7 +5534,12 @@ mod tests {
         cx.run_until_parked();
 
         let ids: Vec<EntityId> = terminal_panel.read_with(cx, |panel, cx| {
-            panel.active_pane.read(cx).items().map(|i| i.item_id()).collect()
+            panel
+                .active_pane
+                .read(cx)
+                .items()
+                .map(|i| i.item_id())
+                .collect()
         });
         assert_eq!(ids.len(), 4);
 
@@ -5477,7 +5560,10 @@ mod tests {
             let mut expected = vec![ids[0], ids[2]];
             expected.sort();
             assert_eq!(state.len(), 2, "{state:?}");
-            assert_eq!(active, expected, "joined terminals must be the visible group");
+            assert_eq!(
+                active, expected,
+                "joined terminals must be the visible group"
+            );
             let total: usize = state.iter().map(|(items, _)| items.len()).sum();
             assert_eq!(total, 4);
         });
@@ -5532,7 +5618,12 @@ mod tests {
         }
         cx.run_until_parked();
         let ids: Vec<EntityId> = terminal_panel.read_with(cx, |panel, cx| {
-            panel.active_pane.read(cx).items().map(|i| i.item_id()).collect()
+            panel
+                .active_pane
+                .read(cx)
+                .items()
+                .map(|i| i.item_id())
+                .collect()
         });
 
         let sequences: Vec<Vec<usize>> = vec![
@@ -5557,8 +5648,8 @@ mod tests {
             cx.run_until_parked();
             terminal_panel.read_with(cx, |panel, cx| {
                 let state = group_state(panel, cx);
-                let actives: Vec<EntityId> = state.iter().map(|(_, active)| *active).collect();
-                let mut sorted_actives = actives.clone();
+                let mut sorted_actives: Vec<EntityId> =
+                    state.iter().map(|(_, active)| *active).collect();
                 sorted_actives.sort();
                 let mut sorted_selection = selection.clone();
                 sorted_selection.sort();
@@ -5601,7 +5692,12 @@ mod tests {
         }
         cx.run_until_parked();
         let ids: Vec<EntityId> = terminal_panel.read_with(cx, |panel, cx| {
-            panel.active_pane.read(cx).items().map(|i| i.item_id()).collect()
+            panel
+                .active_pane
+                .read(cx)
+                .items()
+                .map(|i| i.item_id())
+                .collect()
         });
         terminal_panel.update(cx, |panel, _| {
             panel.selected_terminals = vec![ids[0], ids[1], ids[2], ids[3]];
@@ -5763,6 +5859,40 @@ mod tests {
         terminal_panel.read_with(cx, |panel, cx| {
             assert_eq!(panel.present_terminal_ids(cx).len(), 2);
         });
+    }
+
+    fn info(show_details: bool) -> TerminalInfoTooltip {
+        TerminalInfoTooltip {
+            title: "zsh".into(),
+            text: None,
+            pid: Some(42),
+            command_line: Some("zsh -l".into()),
+            working_directory: Some("/Users/me/Work/some_project/sub_dir".into()),
+            shell_integration: true,
+            shell_type: Some("zsh".into()),
+            seen_sequences: vec!["OSC 133"],
+            show_details,
+            on_show_environment: std::rc::Rc::new(|_, _| {}),
+        }
+    }
+
+    #[test]
+    fn the_popup_shows_the_full_directory_right_above_the_shell_integration_line() {
+        let source = info(false).source();
+        let paragraphs: Vec<&str> = source.split("\n\n").collect();
+        let cwd = paragraphs
+            .iter()
+            .position(|line| line.contains("/Users/me/Work/some_project/sub_dir"))
+            .expect("the full working directory is in the popup without Show Details");
+        assert!(paragraphs[cwd + 1].contains("Shell integration"));
+        assert!(!source.contains("Shell type"), "details stay hidden");
+    }
+
+    #[test]
+    fn the_popup_details_add_the_shell_type_and_sequences() {
+        let source = info(true).source();
+        assert!(source.contains("Shell type"));
+        assert!(source.contains("OSC 133"));
     }
 
     fn set_max_tabs(cx: &mut TestAppContext, value: Option<usize>) {

@@ -186,5 +186,6 @@
   "crab:// links will now open in {app_name}.": "Các liên kết crab:// bây giờ sẽ mở trong {app_name}.",
   "Maximum zoom level reached ({size}px).": "Đã đạt mức thu phóng tối đa ({size}px).",
   "Minimum zoom level reached ({size}px).": "Đã đạt mức thu phóng tối thiểu ({size}px).",
+  "Toggle Bookmark": "Bật/tắt dấu trang",
   "{keystroke} to open in a split": "{keystroke} để mở trong ngăn chia"
 }

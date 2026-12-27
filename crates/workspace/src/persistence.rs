@@ -397,12 +397,13 @@ pub async fn write_default_dock_state(
 pub struct Bookmark {
     pub row: u32,
     pub label: String,
+    pub color: String,
 }
 
 impl sqlez::bindable::StaticColumnCount for Bookmark {
     fn column_count() -> usize {
-        // row, label
-        2
+        // row, label, color
+        3
     }
 }
 
@@ -413,7 +414,8 @@ impl sqlez::bindable::Bind for Bookmark {
         start_index: i32,
     ) -> anyhow::Result<i32> {
         let next_index = statement.bind(&self.row, start_index)?;
-        statement.bind(&self.label, next_index)
+        let next_index = statement.bind(&self.label, next_index)?;
+        statement.bind(&self.color, next_index)
     }
 }
 
@@ -425,8 +427,9 @@ impl Column for Bookmark {
             as u32;
 
         let (label, next_index) = String::column(statement, start_index + 1)?;
+        let (color, next_index) = String::column(statement, next_index)?;
 
-        Ok((Bookmark { row, label }, next_index))
+        Ok((Bookmark { row, label, color }, next_index))
     }
 }
 
@@ -1079,6 +1082,9 @@ impl Domain for WorkspaceDb {
                 ON UPDATE CASCADE
             ) STRICT;
         ),
+        sql!(
+            ALTER TABLE bookmarks ADD COLUMN color TEXT NOT NULL DEFAULT "";
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -1355,7 +1361,7 @@ impl WorkspaceDb {
     fn bookmarks(&self, workspace_id: WorkspaceId) -> BTreeMap<Arc<Path>, Vec<SerializedBookmark>> {
         let bookmarks: Result<Vec<(PathBuf, Bookmark)>> = self
             .select_bound(sql! {
-                SELECT path, row, label
+                SELECT path, row, label, color
                 FROM bookmarks
                 WHERE workspace_id = ?
                 ORDER BY path, row
@@ -1377,6 +1383,7 @@ impl WorkspaceDb {
                         .push(SerializedBookmark {
                             row: bookmark.row,
                             label: bookmark.label,
+                            color: bookmark.color,
                         })
                 }
 
@@ -1539,9 +1546,9 @@ impl WorkspaceDb {
                 for (path, bookmarks) in workspace.bookmarks {
                     for bookmark in bookmarks {
                         conn.exec_bound(sql!(
-                            INSERT INTO bookmarks (workspace_id, path, row, label)
-                            VALUES (?1, ?2, ?3, ?4);
-                        ))?((workspace.id, path.as_ref(), bookmark.row, bookmark.label)).context("Inserting bookmark")?;
+                            INSERT INTO bookmarks (workspace_id, path, row, label, color)
+                            VALUES (?1, ?2, ?3, ?4, ?5);
+                        ))?((workspace.id, path.as_ref(), bookmark.row, bookmark.label, bookmark.color)).context("Inserting bookmark")?;
                     }
                 }
 
@@ -2939,6 +2946,51 @@ mod tests {
             "After removing a workspace, the serialized active_workspace_id should match \
              the remaining active workspace's database id"
         );
+    }
+
+    #[gpui::test]
+    async fn test_bookmark_labels_and_colors_round_trip() {
+        zlog::init_test();
+
+        let db = WorkspaceDb::open_test_db("test_bookmark_labels_and_colors_round_trip").await;
+        let id = db.next_id().await.unwrap();
+        let path: Arc<Path> = Arc::from(Path::new("/tmp/test.rs"));
+
+        let workspace = SerializedWorkspace {
+            id,
+            paths: PathList::new(&["/tmp"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Local,
+            center_group: Default::default(),
+            window_bounds: Default::default(),
+            display: Default::default(),
+            docks: Default::default(),
+            centered_layout: false,
+            bookmarks: BTreeMap::from([(
+                path.clone(),
+                vec![
+                    SerializedBookmark {
+                        row: 2,
+                        label: "entry point".into(),
+                        color: "red".into(),
+                    },
+                    SerializedBookmark {
+                        row: 9,
+                        label: String::new(),
+                        color: String::new(),
+                    },
+                ],
+            )]),
+            breakpoints: Default::default(),
+            session_id: None,
+            window_id: None,
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+        };
+        db.save_workspace(workspace.clone()).await;
+
+        let loaded = db.workspace_for_roots(&["/tmp"]).unwrap();
+        assert_eq!(loaded.bookmarks, workspace.bookmarks);
     }
 
     #[gpui::test]

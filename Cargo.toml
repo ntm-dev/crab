@@ -10,6 +10,7 @@ members = [
     "crates/auto_update_helper",
     "crates/auto_update_ui",
     "crates/benchmarks",
+    "crates/block",
     "crates/breadcrumbs",
     "crates/buffer_diff",
     "crates/call_hierarchy",
@@ -433,7 +434,6 @@ circular-buffer = "1.0"
 clap = { version = "4.4", features = ["derive", "wrap_help"] }
 clap_complete = { version = "4.4" }
 clap_complete_nushell = { version = "4.4" }
-cocoa = "=0.26.0"
 console = "0.16"
 console_error_panic_hook = "0.1.7"
 const_format = "0.2"
@@ -542,16 +542,47 @@ objc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAlert",
+    "NSAppearance",
     "NSApplication",
     "NSButton",
+    "NSCell",
+    "NSColor",
     "NSControl",
+    "NSCursor",
+    "NSDocumentController",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSEvent",
+    "NSFontDescriptor",
     "NSGraphics",
+    "NSImage",
+    "NSImageCell",
+    "NSImageView",
+    "NSLayoutAnchor",
+    "NSLayoutConstraint",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSPasteboard",
+    "NSPasteboardItem",
     "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScreen",
+    "NSScroller",
+    "NSTextInputContext",
     "NSTrackingArea",
     "NSView",
+    "NSViewController",
+    "NSVisualEffectView",
     "NSWindow",
+    "NSWindowTabGroup",
+    "NSWorkspace",
     "block2",
     "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
 ] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSArray",
@@ -564,6 +595,7 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSEnumerator",
     "NSError",
     "NSGeometry",
+    "NSKeyedArchiver",
     "NSNotification",
     "NSNull",
     "NSObjCRuntime",
@@ -575,9 +607,15 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSString",
     "NSURL",
     "NSUndoManager",
+    "NSUserDefaults",
     "NSValue",
     "objc2-core-foundation",
     "std",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "CALayer",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
 ] }
 objc2-user-notifications = "0.3"
 open = "5.0.0"
@@ -825,6 +863,7 @@ features = [
 tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "43623ec9bf0eaaf7113285c46e8a09018f181b18" }
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
 async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
+block = { path = "crates/block" }
 calloop = { git = "https://github.com/zed-industries/calloop" }
 notify = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
 notify-types = { git = "https://github.com/zed-industries/notify", rev = "d842f16b2716bd60f09caf3ae3a894237ab38f54" }
