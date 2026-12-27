@@ -6,28 +6,27 @@ use gpui::{
 };
 
 use crate::{
-    LMGetKbdType, NSStringExt, TISCopyCurrentKeyboardLayoutInputSource, TISGetInputSourceProperty,
-    UCKeyTranslate, kTISPropertyUnicodeKeyLayoutData,
+    LMGetKbdType, TISCopyCurrentKeyboardLayoutInputSource, TISGetInputSourceProperty,
+    UCKeyTranslate, convert_mouse_position, kTISPropertyUnicodeKeyLayoutData,
 };
-use cocoa::{
-    appkit::{NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType},
-    base::{YES, id},
+use core_foundation::{
+    base::{CFRelease, CFTypeRef},
+    data::{CFDataGetBytePtr, CFDataRef},
 };
-use core_foundation::data::{CFDataGetBytePtr, CFDataRef};
 use core_graphics::event::CGKeyCode;
-use objc::{msg_send, sel, sel_impl};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType};
 use std::{borrow::Cow, ffi::c_void};
 
-const BACKSPACE_KEY: u16 = 0x7f;
-const SPACE_KEY: u16 = b' ' as u16;
-const ENTER_KEY: u16 = 0x0d;
-const NUMPAD_ENTER_KEY: u16 = 0x03;
-pub(crate) const ESCAPE_KEY: u16 = 0x1b;
-const TAB_KEY: u16 = 0x09;
-const SHIFT_TAB_KEY: u16 = 0x19;
+const BACKSPACE_KEY: u32 = 0x7f;
+const SPACE_KEY: u32 = b' ' as u32;
+const ENTER_KEY: u32 = 0x0d;
+const NUMPAD_ENTER_KEY: u32 = 0x03;
+pub(crate) const ESCAPE_KEY: u32 = 0x1b;
+const TAB_KEY: u32 = 0x09;
+const SHIFT_TAB_KEY: u32 = 0x19;
 
 pub fn key_to_native(key: &str) -> Cow<'_, str> {
-    use cocoa::appkit::*;
+    use objc2_app_kit::*;
     let code = match key {
         "space" => SPACE_KEY,
         "backspace" => BACKSPACE_KEY,
@@ -79,279 +78,210 @@ pub fn key_to_native(key: &str) -> Cow<'_, str> {
         "f35" => NSF35FunctionKey,
         _ => return Cow::Borrowed(key),
     };
-    Cow::Owned(String::from_utf16(&[code]).unwrap())
-}
-
-unsafe fn read_modifiers(native_event: id) -> Modifiers {
-    unsafe {
-        let modifiers = native_event.modifierFlags();
-        let control = modifiers.contains(NSEventModifierFlags::NSControlKeyMask);
-        let alt = modifiers.contains(NSEventModifierFlags::NSAlternateKeyMask);
-        let shift = modifiers.contains(NSEventModifierFlags::NSShiftKeyMask);
-        let command = modifiers.contains(NSEventModifierFlags::NSCommandKeyMask);
-        let function = modifiers.contains(NSEventModifierFlags::NSFunctionKeyMask);
-
-        Modifiers {
-            control,
-            alt,
-            shift,
-            platform: command,
-            function,
-        }
+    match char::from_u32(code) {
+        Some(code) => Cow::Owned(code.to_string()),
+        None => Cow::Borrowed(key),
     }
 }
 
-pub(crate) unsafe fn platform_input_from_native(
-    native_event: id,
+pub(crate) fn modifiers_from_native(flags: NSEventModifierFlags) -> Modifiers {
+    Modifiers {
+        control: flags.contains(NSEventModifierFlags::Control),
+        alt: flags.contains(NSEventModifierFlags::Option),
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        platform: flags.contains(NSEventModifierFlags::Command),
+        function: flags.contains(NSEventModifierFlags::Function),
+    }
+}
+
+/// The mask that a menu item takes for the modifiers of its shortcut.
+pub(crate) fn modifiers_to_native(modifiers: &Modifiers) -> NSEventModifierFlags {
+    let mut mask = NSEventModifierFlags::empty();
+    mask.set(NSEventModifierFlags::Command, modifiers.platform);
+    mask.set(NSEventModifierFlags::Control, modifiers.control);
+    mask.set(NSEventModifierFlags::Option, modifiers.alt);
+    mask.set(NSEventModifierFlags::Shift, modifiers.shift);
+    mask
+}
+
+fn read_modifiers(native_event: &NSEvent) -> Modifiers {
+    modifiers_from_native(native_event.modifierFlags())
+}
+
+fn read_mouse_button(native_event: &NSEvent) -> Option<MouseButton> {
+    match native_event.buttonNumber() {
+        0 => Some(MouseButton::Left),
+        1 => Some(MouseButton::Right),
+        2 => Some(MouseButton::Middle),
+        3 => Some(MouseButton::Navigate(NavigationDirection::Back)),
+        4 => Some(MouseButton::Navigate(NavigationDirection::Forward)),
+        // Other mouse buttons aren't tracked currently
+        _ => None,
+    }
+}
+
+fn read_touch_phase(native_event: &NSEvent) -> TouchPhase {
+    match native_event.phase() {
+        NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
+        NSEventPhase::Ended => TouchPhase::Ended,
+        _ => TouchPhase::Moved,
+    }
+}
+
+pub(crate) fn platform_input_from_native(
+    native_event: &NSEvent,
     window_height: Option<Pixels>,
 ) -> Option<PlatformInput> {
-    unsafe {
-        let event_type = native_event.eventType();
+    let position =
+        |window_height| convert_mouse_position(native_event.locationInWindow(), window_height);
 
-        // Filter out event types that aren't in the NSEventType enum.
-        // See https://github.com/servo/cocoa-rs/issues/155#issuecomment-323482792 for details.
-        match event_type as u64 {
-            0 | 21 | 32 | 33 | 35 | 36 | 37 => {
+    match native_event.r#type() {
+        NSEventType::FlagsChanged => Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+            modifiers: read_modifiers(native_event),
+            capslock: Capslock {
+                on: native_event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::CapsLock),
+            },
+        })),
+        NSEventType::KeyDown => Some(PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: parse_keystroke(native_event),
+            is_held: native_event.isARepeat(),
+            prefer_character_input: false,
+        })),
+        NSEventType::KeyUp => Some(PlatformInput::KeyUp(KeyUpEvent {
+            keystroke: parse_keystroke(native_event),
+        })),
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
+            let button = read_mouse_button(native_event)?;
+            window_height.map(|window_height| {
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button,
+                    position: position(window_height),
+                    modifiers: read_modifiers(native_event),
+                    click_count: native_event.clickCount() as usize,
+                    first_mouse: false,
+                })
+            })
+        }
+        NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
+            let button = read_mouse_button(native_event)?;
+            window_height.map(|window_height| {
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position: position(window_height),
+                    modifiers: read_modifiers(native_event),
+                    click_count: native_event.clickCount() as usize,
+                })
+            })
+        }
+        NSEventType::Pressure => window_height.map(|window_height| {
+            PlatformInput::MousePressure(MousePressureEvent {
+                stage: match native_event.stage() {
+                    1 => PressureStage::Normal,
+                    2 => PressureStage::Force,
+                    _ => PressureStage::Zero,
+                },
+                pressure: native_event.pressure(),
+                modifiers: read_modifiers(native_event),
+                position: position(window_height),
+            })
+        }),
+        // Some mice (like Logitech MX Master) send navigation buttons as swipe events
+        NSEventType::Swipe => {
+            if native_event.phase() != NSEventPhase::Ended {
                 return None;
             }
-            _ => {}
+            let direction = match native_event.deltaX() {
+                x if x > 0.0 => NavigationDirection::Back,
+                x if x < 0.0 => NavigationDirection::Forward,
+                _ => return None,
+            };
+            window_height.map(|window_height| {
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Navigate(direction),
+                    position: position(window_height),
+                    modifiers: read_modifiers(native_event),
+                    click_count: 1,
+                    first_mouse: false,
+                })
+            })
         }
+        NSEventType::Magnify => window_height.map(|window_height| {
+            PlatformInput::Pinch(PinchEvent {
+                position: position(window_height),
+                delta: native_event.magnification() as f32,
+                modifiers: read_modifiers(native_event),
+                phase: read_touch_phase(native_event),
+            })
+        }),
+        NSEventType::ScrollWheel => window_height.map(|window_height| {
+            let raw_data = point(
+                native_event.scrollingDeltaX() as f32,
+                native_event.scrollingDeltaY() as f32,
+            );
 
-        match event_type {
-            NSEventType::NSFlagsChanged => {
-                Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: read_modifiers(native_event),
-                    capslock: Capslock {
-                        on: native_event
-                            .modifierFlags()
-                            .contains(NSEventModifierFlags::NSAlphaShiftKeyMask),
-                    },
-                }))
-            }
-            NSEventType::NSKeyDown => Some(PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: parse_keystroke(native_event),
-                is_held: native_event.isARepeat() == YES,
-                prefer_character_input: false,
-            })),
-            NSEventType::NSKeyUp => Some(PlatformInput::KeyUp(KeyUpEvent {
-                keystroke: parse_keystroke(native_event),
-            })),
-            NSEventType::NSLeftMouseDown
-            | NSEventType::NSRightMouseDown
-            | NSEventType::NSOtherMouseDown => {
-                let button = match native_event.buttonNumber() {
-                    0 => MouseButton::Left,
-                    1 => MouseButton::Right,
-                    2 => MouseButton::Middle,
-                    3 => MouseButton::Navigate(NavigationDirection::Back),
-                    4 => MouseButton::Navigate(NavigationDirection::Forward),
-                    // Other mouse buttons aren't tracked currently
-                    _ => return None,
-                };
-                window_height.map(|window_height| {
-                    PlatformInput::MouseDown(MouseDownEvent {
-                        button,
-                        position: point(
-                            px(native_event.locationInWindow().x as f32),
-                            // MacOS screen coordinates are relative to bottom left
-                            window_height - px(native_event.locationInWindow().y as f32),
-                        ),
-                        modifiers: read_modifiers(native_event),
-                        click_count: native_event.clickCount() as usize,
-                        first_mouse: false,
-                    })
-                })
-            }
-            NSEventType::NSLeftMouseUp
-            | NSEventType::NSRightMouseUp
-            | NSEventType::NSOtherMouseUp => {
-                let button = match native_event.buttonNumber() {
-                    0 => MouseButton::Left,
-                    1 => MouseButton::Right,
-                    2 => MouseButton::Middle,
-                    3 => MouseButton::Navigate(NavigationDirection::Back),
-                    4 => MouseButton::Navigate(NavigationDirection::Forward),
-                    // Other mouse buttons aren't tracked currently
-                    _ => return None,
-                };
+            let delta = if native_event.hasPreciseScrollingDeltas() {
+                ScrollDelta::Pixels(raw_data.map(px))
+            } else {
+                ScrollDelta::Lines(raw_data)
+            };
 
-                window_height.map(|window_height| {
-                    PlatformInput::MouseUp(MouseUpEvent {
-                        button,
-                        position: point(
-                            px(native_event.locationInWindow().x as f32),
-                            window_height - px(native_event.locationInWindow().y as f32),
-                        ),
-                        modifiers: read_modifiers(native_event),
-                        click_count: native_event.clickCount() as usize,
-                    })
-                })
-            }
-            NSEventType::NSEventTypePressure => {
-                let stage = native_event.stage();
-                let pressure = native_event.pressure();
-
-                window_height.map(|window_height| {
-                    PlatformInput::MousePressure(MousePressureEvent {
-                        stage: match stage {
-                            1 => PressureStage::Normal,
-                            2 => PressureStage::Force,
-                            _ => PressureStage::Zero,
-                        },
-                        pressure,
-                        modifiers: read_modifiers(native_event),
-                        position: point(
-                            px(native_event.locationInWindow().x as f32),
-                            window_height - px(native_event.locationInWindow().y as f32),
-                        ),
-                    })
-                })
-            }
-            // Some mice (like Logitech MX Master) send navigation buttons as swipe events
-            NSEventType::NSEventTypeSwipe => {
-                let navigation_direction = match native_event.phase() {
-                    NSEventPhase::NSEventPhaseEnded => match native_event.deltaX() {
-                        x if x > 0.0 => Some(NavigationDirection::Back),
-                        x if x < 0.0 => Some(NavigationDirection::Forward),
-                        _ => return None,
-                    },
-                    _ => return None,
-                };
-
-                match navigation_direction {
-                    Some(direction) => window_height.map(|window_height| {
-                        PlatformInput::MouseDown(MouseDownEvent {
-                            button: MouseButton::Navigate(direction),
-                            position: point(
-                                px(native_event.locationInWindow().x as f32),
-                                window_height - px(native_event.locationInWindow().y as f32),
-                            ),
-                            modifiers: read_modifiers(native_event),
-                            click_count: 1,
-                            first_mouse: false,
-                        })
-                    }),
-                    _ => None,
-                }
-            }
-            NSEventType::NSEventTypeMagnify => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::NSEventPhaseMayBegin | NSEventPhase::NSEventPhaseBegan => {
-                        TouchPhase::Started
-                    }
-                    NSEventPhase::NSEventPhaseEnded => TouchPhase::Ended,
-                    _ => TouchPhase::Moved,
-                };
-
-                let magnification = native_event.magnification() as f32;
-
-                PlatformInput::Pinch(PinchEvent {
-                    position: point(
-                        px(native_event.locationInWindow().x as f32),
-                        window_height - px(native_event.locationInWindow().y as f32),
-                    ),
-                    delta: magnification,
-                    modifiers: read_modifiers(native_event),
-                    phase,
-                })
-            }),
-            NSEventType::NSScrollWheel => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::NSEventPhaseMayBegin | NSEventPhase::NSEventPhaseBegan => {
-                        TouchPhase::Started
-                    }
-                    NSEventPhase::NSEventPhaseEnded => TouchPhase::Ended,
-                    _ => TouchPhase::Moved,
-                };
-
-                let raw_data = point(
-                    native_event.scrollingDeltaX() as f32,
-                    native_event.scrollingDeltaY() as f32,
-                );
-
-                let delta = if native_event.hasPreciseScrollingDeltas() == YES {
-                    ScrollDelta::Pixels(raw_data.map(px))
-                } else {
-                    ScrollDelta::Lines(raw_data)
-                };
-
-                PlatformInput::ScrollWheel(ScrollWheelEvent {
-                    position: point(
-                        px(native_event.locationInWindow().x as f32),
-                        window_height - px(native_event.locationInWindow().y as f32),
-                    ),
-                    delta,
-                    touch_phase: phase,
-                    modifiers: read_modifiers(native_event),
-                })
-            }),
-            NSEventType::NSLeftMouseDragged
-            | NSEventType::NSRightMouseDragged
-            | NSEventType::NSOtherMouseDragged => {
-                let pressed_button = match native_event.buttonNumber() {
-                    0 => MouseButton::Left,
-                    1 => MouseButton::Right,
-                    2 => MouseButton::Middle,
-                    3 => MouseButton::Navigate(NavigationDirection::Back),
-                    4 => MouseButton::Navigate(NavigationDirection::Forward),
-                    // Other mouse buttons aren't tracked currently
-                    _ => return None,
-                };
-
-                window_height.map(|window_height| {
-                    PlatformInput::MouseMove(MouseMoveEvent {
-                        pressed_button: Some(pressed_button),
-                        position: point(
-                            px(native_event.locationInWindow().x as f32),
-                            window_height - px(native_event.locationInWindow().y as f32),
-                        ),
-                        modifiers: read_modifiers(native_event),
-                    })
-                })
-            }
-            NSEventType::NSMouseMoved => window_height.map(|window_height| {
+            PlatformInput::ScrollWheel(ScrollWheelEvent {
+                position: position(window_height),
+                delta,
+                touch_phase: read_touch_phase(native_event),
+                modifiers: read_modifiers(native_event),
+            })
+        }),
+        NSEventType::LeftMouseDragged
+        | NSEventType::RightMouseDragged
+        | NSEventType::OtherMouseDragged => {
+            let pressed_button = read_mouse_button(native_event)?;
+            window_height.map(|window_height| {
                 PlatformInput::MouseMove(MouseMoveEvent {
-                    position: point(
-                        px(native_event.locationInWindow().x as f32),
-                        window_height - px(native_event.locationInWindow().y as f32),
-                    ),
-                    pressed_button: None,
+                    pressed_button: Some(pressed_button),
+                    position: position(window_height),
                     modifiers: read_modifiers(native_event),
                 })
-            }),
-            NSEventType::NSMouseExited => window_height.map(|window_height| {
-                PlatformInput::MouseExited(MouseExitEvent {
-                    position: point(
-                        px(native_event.locationInWindow().x as f32),
-                        window_height - px(native_event.locationInWindow().y as f32),
-                    ),
-
-                    pressed_button: None,
-                    modifiers: read_modifiers(native_event),
-                })
-            }),
-            _ => None,
+            })
         }
+        NSEventType::MouseMoved => window_height.map(|window_height| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: position(window_height),
+                pressed_button: None,
+                modifiers: read_modifiers(native_event),
+            })
+        }),
+        NSEventType::MouseExited => window_height.map(|window_height| {
+            PlatformInput::MouseExited(MouseExitEvent {
+                position: position(window_height),
+                pressed_button: None,
+                modifiers: read_modifiers(native_event),
+            })
+        }),
+        _ => None,
     }
 }
 
-unsafe fn parse_keystroke(native_event: id) -> Keystroke {
-    unsafe {
-        use cocoa::appkit::*;
+fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
+    {
+        use objc2_app_kit::*;
 
-        let characters = native_event
+        let first_char = native_event
             .charactersIgnoringModifiers()
-            .to_str()
-            .to_string();
+            .and_then(|characters| characters.to_string().chars().next())
+            .map(u32::from);
         let mut key_char = None;
-        let first_char = characters.chars().next().map(|ch| ch as u16);
-        let modifiers = native_event.modifierFlags();
 
-        let control = modifiers.contains(NSEventModifierFlags::NSControlKeyMask);
-        let alt = modifiers.contains(NSEventModifierFlags::NSAlternateKeyMask);
-        let mut shift = modifiers.contains(NSEventModifierFlags::NSShiftKeyMask);
-        let command = modifiers.contains(NSEventModifierFlags::NSCommandKeyMask);
-        let function = modifiers.contains(NSEventModifierFlags::NSFunctionKeyMask)
+        let Modifiers {
+            control,
+            alt,
+            mut shift,
+            platform: command,
+            function,
+        } = read_modifiers(native_event);
+        let function = function
             && first_char
                 .is_none_or(|ch| !(NSUpArrowFunctionKey..=NSModeSwitchFunctionKey).contains(&ch));
 
@@ -534,9 +464,7 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
             as CFDataRef
     };
     if layout_data.is_null() {
-        unsafe {
-            let _: () = msg_send![keyboard, release];
-        }
+        unsafe { CFRelease(keyboard as CFTypeRef) };
         return "".to_string();
     }
     let keyboard_layout = unsafe { CFDataGetBytePtr(layout_data) };
@@ -568,7 +496,7 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
                 &mut buffer as *mut u16,
             );
         }
-        let _: () = msg_send![keyboard, release];
+        CFRelease(keyboard as CFTypeRef);
     }
     String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
 }

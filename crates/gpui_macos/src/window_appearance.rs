@@ -1,35 +1,35 @@
-use cocoa::{
-    appkit::{NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight},
-    base::id,
-    foundation::NSString,
-};
 use gpui::WindowAppearance;
-use objc::{msg_send, sel, sel_impl};
-use std::ffi::CStr;
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceName, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight,
+};
 
-pub(crate) unsafe fn window_appearance_from_native(appearance: id) -> WindowAppearance {
-    let name: id = msg_send![appearance, name];
+const APPEARANCES: [WindowAppearance; 4] = [
+    WindowAppearance::Light,
+    WindowAppearance::Dark,
+    WindowAppearance::VibrantLight,
+    WindowAppearance::VibrantDark,
+];
+
+pub(crate) fn native_appearance_name(appearance: WindowAppearance) -> &'static NSAppearanceName {
+    // SAFETY: These are constants that AppKit sets before any of our code runs.
     unsafe {
-        if name == NSAppearanceNameVibrantLight {
-            WindowAppearance::VibrantLight
-        } else if name == NSAppearanceNameVibrantDark {
-            WindowAppearance::VibrantDark
-        } else if name == NSAppearanceNameAqua {
-            WindowAppearance::Light
-        } else if name == NSAppearanceNameDarkAqua {
-            WindowAppearance::Dark
-        } else {
-            println!(
-                "unknown appearance: {:?}",
-                CStr::from_ptr(name.UTF8String())
-            );
-            WindowAppearance::Light
+        match appearance {
+            WindowAppearance::Light => NSAppearanceNameAqua,
+            WindowAppearance::Dark => NSAppearanceNameDarkAqua,
+            WindowAppearance::VibrantLight => NSAppearanceNameVibrantLight,
+            WindowAppearance::VibrantDark => NSAppearanceNameVibrantDark,
         }
     }
 }
 
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {
-    pub static NSAppearanceNameAqua: id;
-    pub static NSAppearanceNameDarkAqua: id;
+pub(crate) fn window_appearance_from_native(appearance: &NSAppearance) -> WindowAppearance {
+    let name = appearance.name();
+    APPEARANCES
+        .into_iter()
+        .find(|appearance| *name == *native_appearance_name(*appearance))
+        .unwrap_or_else(|| {
+            log::warn!("unknown appearance: {name}");
+            WindowAppearance::Light
+        })
 }

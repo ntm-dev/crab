@@ -2467,7 +2467,6 @@ impl ProjectPanel {
                     let new_file_panel = panel.clone();
                     let new_folder_panel = panel.clone();
                     let refresh_panel = panel.clone();
-                    let collapse_panel = panel.clone();
                     menu.entry(t!("New File"), None, move |window, cx| {
                         new_file_panel
                             .update(cx, |panel, cx| panel.new_file(&NewFile, window, cx))
@@ -2487,7 +2486,7 @@ impl ProjectPanel {
                             .ok();
                     })
                     .entry(t!("Collapse All"), None, move |window, cx| {
-                        collapse_panel
+                        panel
                             .update(cx, |panel, cx| {
                                 panel.collapse_all_entries(&CollapseAllEntries, window, cx)
                             })

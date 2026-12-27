@@ -2038,7 +2038,7 @@ impl RunningState {
             stack_frame_list.clone().into(),
             DebuggerPaneItem::Frames,
             running_state.clone(),
-            leftmost_pane_handle.clone(),
+            leftmost_pane_handle,
             cx,
         );
         leftmost_pane.update(cx, |this, cx| {

@@ -1,25 +1,15 @@
 use crate::{
-    BoolExt, MacActivity, MacDispatcher, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
-    MacWindow, events::key_to_native, ns_string, pasteboard::Pasteboard, renderer,
-    set_active_window_cursor_style,
+    MacActivity, MacDispatcher, MacDisplay, MacKeyboardLayout, MacKeyboardMapper, MacWindow,
+    events::{key_to_native, modifiers_to_native},
+    instance_variable,
+    pasteboard::Pasteboard,
+    renderer, set_active_window_cursor_style,
+    window_appearance::{native_appearance_name, window_appearance_from_native},
 };
 use anyhow::{Context as _, anyhow};
-use block::ConcreteBlock;
-use cocoa::{
-    appkit::{
-        NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight, NSApplication,
-        NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular,
-        NSApplicationTerminateReply, NSControl as _, NSEventModifierFlags, NSMenu, NSMenuItem,
-        NSModalResponse, NSOpenPanel, NSSavePanel, NSVisualEffectState, NSVisualEffectView,
-        NSWindow,
-    },
-    base::{BOOL, NO, YES, id, nil, selector},
-    foundation::{
-        NSArray, NSAutoreleasePool, NSBundle, NSInteger, NSProcessInfo, NSString, NSUInteger, NSURL,
-    },
-};
+use block2::RcBlock;
 use core_foundation::{
-    base::{CFRelease, CFType, CFTypeRef, OSStatus, TCFType},
+    base::{CFType, CFTypeRef, OSStatus, TCFType},
     boolean::CFBoolean,
     data::CFData,
     dictionary::{CFDictionary, CFDictionaryRef, CFMutableDictionary},
@@ -38,142 +28,148 @@ use gpui::{
 };
 use gpui_util::{ResultExt, new_std_command};
 use itertools::Itertools;
-use objc::{
-    class,
-    declare::ClassDecl,
-    msg_send,
-    runtime::{Class, Object, Sel},
-    sel, sel_impl,
+use objc2::{
+    ClassType, MainThreadMarker, class, msg_send,
+    rc::{Retained, autoreleasepool},
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
+    sel,
 };
-use objc2::MainThreadMarker;
-use objc2_foundation::NSActivityOptions;
+use objc2_app_kit::{
+    NSAppearance, NSApplication, NSApplicationActivationPolicy, NSApplicationTerminateReply,
+    NSControlStateValueOn, NSCursor, NSDocumentController, NSMenu, NSMenuItem, NSModalResponse,
+    NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle,
+    NSTextInputContextKeyboardSelectionDidChangeNotification, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceSessionDidBecomeActiveNotification,
+};
+use objc2_foundation::{
+    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSNotificationCenter, NSProcessInfo,
+    NSProcessInfoThermalState, NSProcessInfoThermalStateDidChangeNotification, NSString, NSURL,
+    NSUserDefaults,
+};
 use parking_lot::Mutex;
-use ptr::null_mut;
 use semver::Version;
 use std::{
     cell::Cell,
     ffi::{CStr, OsStr, c_void},
-    os::{raw::c_char, unix::ffi::OsStrExt},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr,
     rc::Rc,
-    slice, str,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-#[allow(non_upper_case_globals)]
-const NSUTF8StringEncoding: NSUInteger = 4;
 // Dock menu item tags live above this offset so they can be told apart from menu bar tags.
 const DOCK_MENU_TAG_OFFSET: NSInteger = 1 << 32;
 
-const MAC_PLATFORM_IVAR: &str = "platform";
-static mut APP_CLASS: *const Class = ptr::null();
-static mut APP_DELEGATE_CLASS: *const Class = ptr::null();
+const MAC_PLATFORM_IVAR: &CStr = c"platform";
+static mut APP_CLASS: *const AnyClass = ptr::null();
+static mut APP_DELEGATE_CLASS: *const AnyClass = ptr::null();
 
 #[ctor(unsafe)]
 unsafe fn build_classes() {
     unsafe {
         APP_CLASS = {
-            let mut decl = ClassDecl::new("GPUIApplication", class!(NSApplication)).unwrap();
+            let mut decl = ClassBuilder::new(c"GPUIApplication", NSApplication::class()).unwrap();
             decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);
             decl.register()
         }
     };
     unsafe {
         APP_DELEGATE_CLASS = {
-            let mut decl = ClassDecl::new("GPUIApplicationDelegate", class!(NSResponder)).unwrap();
+            let mut decl =
+                ClassBuilder::new(c"GPUIApplicationDelegate", class!(NSResponder)).unwrap();
             decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);
             decl.add_method(
                 sel!(applicationWillFinishLaunching:),
-                will_finish_launching as extern "C" fn(&mut Object, Sel, id),
+                will_finish_launching as extern "C" fn(_, _, _),
             );
             decl.add_method(
                 sel!(applicationDidFinishLaunching:),
-                did_finish_launching as extern "C" fn(&mut Object, Sel, id),
+                did_finish_launching as extern "C" fn(_, _, _),
             );
             decl.add_method(
                 sel!(applicationShouldHandleReopen:hasVisibleWindows:),
-                should_handle_reopen as extern "C" fn(&mut Object, Sel, id, bool),
+                should_handle_reopen as extern "C" fn(_, _, _, _) -> _,
             );
             decl.add_method(
                 sel!(applicationShouldTerminate:),
-                should_terminate as extern "C" fn(&mut Object, Sel, id) -> NSUInteger,
+                should_terminate as extern "C" fn(_, _, _) -> _,
             );
             decl.add_method(
                 sel!(applicationWillTerminate:),
-                will_terminate as extern "C" fn(&mut Object, Sel, id),
+                will_terminate as extern "C" fn(_, _, _),
             );
-            decl.add_method(
+            // Cut, copy, paste, select all, undo and redo are here so that OS save panels have the
+            // correct key commands.
+            for action in [
                 sel!(handleGPUIMenuItem:),
-                handle_menu_item as extern "C" fn(&mut Object, Sel, id),
-            );
-            // Add menu item handlers so that OS save panels have the correct key commands
-            decl.add_method(
                 sel!(cut:),
-                handle_menu_item as extern "C" fn(&mut Object, Sel, id),
-            );
-            decl.add_method(
                 sel!(copy:),
-                handle_menu_item as extern "C" fn(&mut Object, Sel, id),
-            );
-            decl.add_method(
                 sel!(paste:),
-                handle_menu_item as extern "C" fn(&mut Object, Sel, id),
-            );
-            decl.add_method(
                 sel!(selectAll:),
-                handle_menu_item as extern "C" fn(&mut Object, Sel, id),
-            );
-            decl.add_method(
                 sel!(undo:),
-                handle_menu_item as extern "C" fn(&mut Object, Sel, id),
-            );
-            decl.add_method(
                 sel!(redo:),
-                handle_menu_item as extern "C" fn(&mut Object, Sel, id),
-            );
+            ] {
+                decl.add_method(action, handle_menu_item as extern "C" fn(_, _, _));
+            }
             decl.add_method(
                 sel!(validateMenuItem:),
-                validate_menu_item as extern "C" fn(&mut Object, Sel, id) -> bool,
+                validate_menu_item as extern "C" fn(_, _, _) -> _,
             );
             decl.add_method(
                 sel!(menuWillOpen:),
-                menu_will_open as extern "C" fn(&mut Object, Sel, id),
+                menu_will_open as extern "C" fn(_, _, _),
             );
             decl.add_method(
                 sel!(applicationDockMenu:),
-                handle_dock_menu as extern "C" fn(&mut Object, Sel, id) -> id,
+                handle_dock_menu as extern "C" fn(_, _, _) -> _,
             );
             decl.add_method(
                 sel!(application:openURLs:),
-                open_urls as extern "C" fn(&mut Object, Sel, id, id),
+                open_urls as extern "C" fn(_, _, _, _),
             );
 
             decl.add_method(
                 sel!(onKeyboardLayoutChange:),
-                on_keyboard_layout_change as extern "C" fn(&mut Object, Sel, id),
+                on_keyboard_layout_change as extern "C" fn(_, _, _),
             );
 
             decl.add_method(
                 sel!(onThermalStateChange:),
-                on_thermal_state_change as extern "C" fn(&mut Object, Sel, id),
+                on_thermal_state_change as extern "C" fn(_, _, _),
             );
 
             decl.add_method(
                 sel!(onSystemWake:),
-                on_system_wake as extern "C" fn(&mut Object, Sel, id),
+                on_system_wake as extern "C" fn(_, _, _),
             );
             decl.add_method(
                 sel!(onFrameSourceWake:),
-                on_frame_source_wake as extern "C" fn(&mut Object, Sel, id),
+                on_frame_source_wake as extern "C" fn(_, _, _),
             );
 
             decl.register()
         }
     }
+}
+
+/// The application object, which this makes a `GPUIApplication` if it is the first to ask for it.
+fn shared_application(_: MainThreadMarker) -> Retained<NSApplication> {
+    // SAFETY: APP_CLASS is a subclass of NSApplication that is registered before `main`, and we
+    // are on the main thread.
+    unsafe {
+        let class: &AnyClass = &*APP_CLASS;
+        msg_send![class, sharedApplication]
+    }
+}
+
+fn application_delegate(application: &NSApplication) -> Option<Retained<AnyObject>> {
+    // SAFETY: The property holds an object or nil.
+    unsafe { msg_send![application, delegate] }
 }
 
 pub struct MacPlatform(Mutex<MacPlatformState>, MainThreadMarker);
@@ -199,7 +195,7 @@ pub(crate) struct MacPlatformState {
     dock_menu_actions: Vec<Box<dyn Action>>,
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     finish_launching: Option<Box<dyn FnOnce()>>,
-    dock_menu: Option<id>,
+    dock_menu: Option<Retained<NSMenu>>,
     menus: Option<Vec<OwnedMenu>>,
     keyboard_mapper: Rc<MacKeyboardMapper>,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
@@ -258,242 +254,196 @@ impl MacPlatform {
         Self(state, marker)
     }
 
-    unsafe fn create_menu_bar(
+    fn create_menu_bar(
         &self,
-        menus: &Vec<Menu>,
-        delegate: id,
+        menus: &[Menu],
+        delegate: Option<&AnyObject>,
         actions: &mut Vec<Box<dyn Action>>,
         keymap: &Keymap,
-    ) -> id {
-        unsafe {
-            let application_menu = NSMenu::new(nil).autorelease();
-            application_menu.setDelegate_(delegate);
+    ) -> Retained<NSMenu> {
+        let application_menu = self.create_menu(delegate);
 
-            for menu_config in menus {
-                let menu = NSMenu::new(nil).autorelease();
-                let menu_title = ns_string(&menu_config.name);
-                menu.setTitle_(menu_title);
-                menu.setDelegate_(delegate);
+        for menu_config in menus {
+            let menu = self.create_menu(delegate);
+            let menu_title = NSString::from_str(&menu_config.name);
+            menu.setTitle(&menu_title);
 
-                for item_config in &menu_config.items {
-                    menu.addItem_(Self::create_menu_item(
-                        item_config,
-                        delegate,
-                        actions,
-                        0,
-                        keymap,
-                    ));
-                }
-
-                let menu_item = NSMenuItem::new(nil).autorelease();
-                menu_item.setTitle_(menu_title);
-                menu_item.setSubmenu_(menu);
-                application_menu.addItem_(menu_item);
-
-                if menu_config.window_menu {
-                    let app: id = msg_send![APP_CLASS, sharedApplication];
-                    app.setWindowsMenu_(menu);
-                }
+            for item_config in &menu_config.items {
+                menu.addItem(&self.create_menu_item(item_config, delegate, actions, 0, keymap));
             }
 
-            application_menu
+            let menu_item = NSMenuItem::new(self.1);
+            menu_item.setTitle(&menu_title);
+            menu_item.setSubmenu(Some(&menu));
+            application_menu.addItem(&menu_item);
+
+            if menu_config.window_menu {
+                shared_application(self.1).setWindowsMenu(Some(&menu));
+            }
         }
+
+        application_menu
     }
 
-    unsafe fn create_dock_menu(
+    fn create_dock_menu(
         &self,
         menu_items: Vec<MenuItem>,
-        delegate: id,
+        delegate: Option<&AnyObject>,
         actions: &mut Vec<Box<dyn Action>>,
         keymap: &Keymap,
-    ) -> id {
-        unsafe {
-            let dock_menu = NSMenu::new(nil);
-            dock_menu.setDelegate_(delegate);
-            for item_config in menu_items {
-                dock_menu.addItem_(Self::create_menu_item(
-                    &item_config,
-                    delegate,
-                    actions,
-                    DOCK_MENU_TAG_OFFSET,
-                    keymap,
-                ));
-            }
-
-            dock_menu
+    ) -> Retained<NSMenu> {
+        let dock_menu = self.create_menu(delegate);
+        for item_config in menu_items {
+            dock_menu.addItem(&self.create_menu_item(
+                &item_config,
+                delegate,
+                actions,
+                DOCK_MENU_TAG_OFFSET,
+                keymap,
+            ));
         }
+
+        dock_menu
     }
 
-    unsafe fn create_menu_item(
+    fn create_menu(&self, delegate: Option<&AnyObject>) -> Retained<NSMenu> {
+        let menu = NSMenu::new(self.1);
+        // SAFETY: The delegate is the app delegate, whose class implements the methods of
+        // NSMenuDelegate that it cares about. It lives as long as the application.
+        unsafe {
+            let _: () = msg_send![&menu, setDelegate: delegate];
+        }
+        menu
+    }
+
+    fn create_menu_item(
+        &self,
         item: &MenuItem,
-        delegate: id,
+        delegate: Option<&AnyObject>,
         actions: &mut Vec<Box<dyn Action>>,
         tag_offset: NSInteger,
         keymap: &Keymap,
-    ) -> id {
+    ) -> Retained<NSMenuItem> {
         static DEFAULT_CONTEXT: OnceLock<Vec<KeyContext>> = OnceLock::new();
 
-        unsafe {
-            match item {
-                MenuItem::Separator => NSMenuItem::separatorItem(nil),
-                MenuItem::Action {
-                    name,
-                    action,
-                    os_action,
-                    checked,
-                    disabled,
-                } => {
-                    // Note that this is intentionally using earlier bindings, whereas typically
-                    // later ones take display precedence. See the discussion on
-                    // https://github.com/zed-industries/zed/issues/23621
-                    let keystrokes = keymap
-                        .bindings_for_action(action.as_ref())
-                        .find_or_first(|binding| {
-                            binding.predicate().is_none_or(|predicate| {
-                                predicate.eval(DEFAULT_CONTEXT.get_or_init(|| {
-                                    let mut workspace_context = KeyContext::new_with_defaults();
-                                    workspace_context.add("Workspace");
-                                    let mut pane_context = KeyContext::new_with_defaults();
-                                    pane_context.add("Pane");
-                                    let mut editor_context = KeyContext::new_with_defaults();
-                                    editor_context.add("Editor");
+        match item {
+            MenuItem::Separator => NSMenuItem::separatorItem(self.1),
+            MenuItem::Action {
+                name,
+                action,
+                os_action,
+                checked,
+                disabled,
+            } => {
+                // Note that this is intentionally using earlier bindings, whereas typically
+                // later ones take display precedence. See the discussion on
+                // https://github.com/zed-industries/zed/issues/23621
+                let keystrokes = keymap
+                    .bindings_for_action(action.as_ref())
+                    .find_or_first(|binding| {
+                        binding.predicate().is_none_or(|predicate| {
+                            predicate.eval(DEFAULT_CONTEXT.get_or_init(|| {
+                                let mut workspace_context = KeyContext::new_with_defaults();
+                                workspace_context.add("Workspace");
+                                let mut pane_context = KeyContext::new_with_defaults();
+                                pane_context.add("Pane");
+                                let mut editor_context = KeyContext::new_with_defaults();
+                                editor_context.add("Editor");
 
-                                    pane_context.extend(&editor_context);
-                                    workspace_context.extend(&pane_context);
-                                    vec![workspace_context]
-                                }))
-                            })
+                                pane_context.extend(&editor_context);
+                                workspace_context.extend(&pane_context);
+                                vec![workspace_context]
+                            }))
                         })
-                        .map(|binding| binding.keystrokes());
+                    })
+                    .map(|binding| binding.keystrokes());
 
-                    let selector = match os_action {
-                        Some(gpui::OsAction::Cut) => selector("cut:"),
-                        Some(gpui::OsAction::Copy) => selector("copy:"),
-                        Some(gpui::OsAction::Paste) => selector("paste:"),
-                        Some(gpui::OsAction::SelectAll) => selector("selectAll:"),
-                        // "undo:" and "redo:" are always disabled in our case, as
-                        // we don't have a NSTextView/NSTextField to enable them on.
-                        Some(gpui::OsAction::Undo) => selector("handleGPUIMenuItem:"),
-                        Some(gpui::OsAction::Redo) => selector("handleGPUIMenuItem:"),
-                        None => selector("handleGPUIMenuItem:"),
-                    };
+                let selector = match os_action {
+                    Some(gpui::OsAction::Cut) => sel!(cut:),
+                    Some(gpui::OsAction::Copy) => sel!(copy:),
+                    Some(gpui::OsAction::Paste) => sel!(paste:),
+                    Some(gpui::OsAction::SelectAll) => sel!(selectAll:),
+                    // "undo:" and "redo:" are always disabled in our case, as
+                    // we don't have a NSTextView/NSTextField to enable them on.
+                    Some(gpui::OsAction::Undo) => sel!(handleGPUIMenuItem:),
+                    Some(gpui::OsAction::Redo) => sel!(handleGPUIMenuItem:),
+                    None => sel!(handleGPUIMenuItem:),
+                };
 
-                    let item;
-                    if let Some(keystrokes) = keystrokes {
-                        if keystrokes.len() == 1 {
-                            let keystroke = &keystrokes[0];
-                            let mut mask = NSEventModifierFlags::empty();
-                            for (modifier, flag) in &[
-                                (
-                                    keystroke.modifiers().platform,
-                                    NSEventModifierFlags::NSCommandKeyMask,
-                                ),
-                                (
-                                    keystroke.modifiers().control,
-                                    NSEventModifierFlags::NSControlKeyMask,
-                                ),
-                                (
-                                    keystroke.modifiers().alt,
-                                    NSEventModifierFlags::NSAlternateKeyMask,
-                                ),
-                                (
-                                    keystroke.modifiers().shift,
-                                    NSEventModifierFlags::NSShiftKeyMask,
-                                ),
-                            ] {
-                                if *modifier {
-                                    mask |= *flag;
-                                }
-                            }
-
-                            item = NSMenuItem::alloc(nil)
-                                .initWithTitle_action_keyEquivalent_(
-                                    ns_string(name),
-                                    selector,
-                                    ns_string(key_to_native(keystroke.key()).as_ref()),
-                                )
-                                .autorelease();
-                            if Self::os_version() >= Version::new(12, 0, 0) {
-                                let _: () = msg_send![item, setAllowsAutomaticKeyEquivalentLocalization: NO];
-                            }
-                            item.setKeyEquivalentModifierMask_(mask);
-                        } else {
-                            item = NSMenuItem::alloc(nil)
-                                .initWithTitle_action_keyEquivalent_(
-                                    ns_string(name),
-                                    selector,
-                                    ns_string(""),
-                                )
-                                .autorelease();
-                        }
-                    } else {
-                        item = NSMenuItem::alloc(nil)
-                            .initWithTitle_action_keyEquivalent_(
-                                ns_string(name),
-                                selector,
-                                ns_string(""),
-                            )
-                            .autorelease();
+                let keystroke = match keystrokes {
+                    Some([keystroke]) => Some(keystroke),
+                    _ => None,
+                };
+                let key_equivalent = keystroke.map_or(Default::default(), |keystroke| {
+                    key_to_native(keystroke.key())
+                });
+                // SAFETY: The app delegate has a method for each of the selectors, and all of them
+                // take the menu item.
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        self.1.alloc(),
+                        &NSString::from_str(name),
+                        Some(selector),
+                        &NSString::from_str(&key_equivalent),
+                    )
+                };
+                if let Some(keystroke) = keystroke {
+                    if Self::os_version() >= Version::new(12, 0, 0) {
+                        item.setAllowsAutomaticKeyEquivalentLocalization(false);
                     }
-
-                    if *checked {
-                        item.setState_(NSVisualEffectState::Active);
-                    }
-                    item.setEnabled_(if *disabled { NO } else { YES });
-
-                    let tag = tag_offset + actions.len() as NSInteger;
-                    let _: () = msg_send![item, setTag: tag];
-                    actions.push(action.boxed_clone());
-                    item
+                    item.setKeyEquivalentModifierMask(modifiers_to_native(keystroke.modifiers()));
                 }
-                MenuItem::Submenu(Menu {
-                    name,
-                    items,
-                    disabled,
-                    ..
-                }) => {
-                    let item = NSMenuItem::new(nil).autorelease();
-                    let submenu = NSMenu::new(nil).autorelease();
-                    submenu.setDelegate_(delegate);
-                    for item in items {
-                        submenu.addItem_(Self::create_menu_item(
-                            item, delegate, actions, tag_offset, keymap,
-                        ));
-                    }
-                    item.setSubmenu_(submenu);
-                    item.setEnabled_(if *disabled { NO } else { YES });
-                    item.setTitle_(ns_string(name));
-                    item
-                }
-                MenuItem::SystemMenu(OsMenu { name, menu_type }) => {
-                    let item = NSMenuItem::new(nil).autorelease();
-                    let submenu = NSMenu::new(nil).autorelease();
-                    submenu.setDelegate_(delegate);
-                    item.setSubmenu_(submenu);
-                    item.setTitle_(ns_string(name));
 
-                    match menu_type {
-                        SystemMenuType::Services => {
-                            let app: id = msg_send![APP_CLASS, sharedApplication];
-                            app.setServicesMenu_(item);
-                        }
-                    }
-
-                    item
+                if *checked {
+                    item.setState(NSControlStateValueOn);
                 }
+                item.setEnabled(!*disabled);
+
+                item.setTag(tag_offset + actions.len() as NSInteger);
+                actions.push(action.boxed_clone());
+                item
+            }
+            MenuItem::Submenu(Menu {
+                name,
+                items,
+                disabled,
+                ..
+            }) => {
+                let menu_item = NSMenuItem::new(self.1);
+                let submenu = self.create_menu(delegate);
+                for item in items {
+                    submenu.addItem(
+                        &self.create_menu_item(item, delegate, actions, tag_offset, keymap),
+                    );
+                }
+                menu_item.setSubmenu(Some(&submenu));
+                menu_item.setEnabled(!*disabled);
+                menu_item.setTitle(&NSString::from_str(name));
+                menu_item
+            }
+            MenuItem::SystemMenu(OsMenu { name, menu_type }) => {
+                let menu_item = NSMenuItem::new(self.1);
+                let submenu = self.create_menu(delegate);
+                menu_item.setSubmenu(Some(&submenu));
+                menu_item.setTitle(&NSString::from_str(name));
+
+                match menu_type {
+                    SystemMenuType::Services => {
+                        shared_application(self.1).setServicesMenu(Some(&submenu));
+                    }
+                }
+
+                menu_item
             }
         }
     }
 
     fn os_version() -> Version {
-        let version = unsafe {
-            let process_info = NSProcessInfo::processInfo(nil);
-            process_info.operatingSystemVersion()
-        };
+        let version = NSProcessInfo::processInfo().operatingSystemVersion();
         Version::new(
-            version.majorVersion,
-            version.minorVersion,
-            version.patchVersion,
+            version.majorVersion as u64,
+            version.minorVersion as u64,
+            version.patchVersion as u64,
         )
     }
 }
@@ -522,21 +472,26 @@ impl Platform for MacPlatform {
             drop(state);
         }
 
+        let app = shared_application(self.1);
+        // SAFETY: Both classes have the instance variable, and it is only read while the
+        // application runs, during which `self` is borrowed. The application does not retain its
+        // delegate, which the variable here keeps alive for as long.
         unsafe {
-            let app: id = msg_send![APP_CLASS, sharedApplication];
-            let app_delegate: id = msg_send![APP_DELEGATE_CLASS, new];
-            app.setDelegate_(app_delegate);
+            let delegate_class: &AnyClass = &*APP_DELEGATE_CLASS;
+            let app_delegate: Retained<AnyObject> = msg_send![delegate_class, new];
+            let _: () = msg_send![&app, setDelegate: &*app_delegate];
 
-            let self_ptr = self as *const Self as *const c_void;
-            (*app).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
-            (*app_delegate).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
+            let platform_of_app = instance_variable::<*mut c_void>(&app, MAC_PLATFORM_IVAR);
+            let platform_of_delegate =
+                instance_variable::<*mut c_void>(&app_delegate, MAC_PLATFORM_IVAR);
+            let self_ptr = self as *const Self as *mut c_void;
+            *platform_of_app = self_ptr;
+            *platform_of_delegate = self_ptr;
 
-            let pool = NSAutoreleasePool::new(nil);
-            app.run();
-            pool.drain();
+            autoreleasepool(|_| app.run());
 
-            (*app).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
-            (*NSWindow::delegate(app)).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
+            *platform_of_app = ptr::null_mut();
+            *platform_of_delegate = ptr::null_mut();
         }
     }
 
@@ -553,9 +508,8 @@ impl Platform for MacPlatform {
         }
 
         extern "C" fn quit(_: *mut c_void) {
-            unsafe {
-                let app = NSApplication::sharedApplication(nil);
-                let _: () = msg_send![app, terminate: nil];
+            if let Some(marker) = MainThreadMarker::new() {
+                shared_application(marker).terminate(None);
             }
         }
     }
@@ -611,31 +565,28 @@ impl Platform for MacPlatform {
     }
 
     fn activate(&self, ignoring_other_apps: bool) {
+        // This is deprecated, but its replacement `activate` leaves the application behind the
+        // active one when it is started from a terminal, on macOS 15 too.
+        //
+        // SAFETY: The method takes a boolean.
         unsafe {
-            let app = NSApplication::sharedApplication(nil);
-            app.activateIgnoringOtherApps_(ignoring_other_apps.to_objc());
+            let _: () = msg_send![
+                &shared_application(self.1),
+                activateIgnoringOtherApps: ignoring_other_apps
+            ];
         }
     }
 
     fn hide(&self) {
-        unsafe {
-            let app = NSApplication::sharedApplication(nil);
-            let _: () = msg_send![app, hide: nil];
-        }
+        shared_application(self.1).hide(None);
     }
 
     fn hide_other_apps(&self) {
-        unsafe {
-            let app = NSApplication::sharedApplication(nil);
-            let _: () = msg_send![app, hideOtherApplications: nil];
-        }
+        shared_application(self.1).hideOtherApplications(None);
     }
 
     fn unhide_other_apps(&self) {
-        unsafe {
-            let app = NSApplication::sharedApplication(nil);
-            let _: () = msg_send![app, unhideAllApplications: nil];
-        }
+        shared_application(self.1).unhideAllApplications(None);
     }
 
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
@@ -649,13 +600,13 @@ impl Platform for MacPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        MacWindow::active_window()
+        MacWindow::active_window(self.1)
     }
 
     // Returns the windows ordered front-to-back, meaning that the active
     // window is the first one in the returned vec.
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
-        Some(MacWindow::ordered_windows())
+        Some(MacWindow::ordered_windows(self.1))
     }
 
     fn open_window(
@@ -691,46 +642,25 @@ impl Platform for MacPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        unsafe {
-            let app = NSApplication::sharedApplication(nil);
-            let appearance: id = msg_send![app, effectiveAppearance];
-            crate::window_appearance::window_appearance_from_native(appearance)
-        }
+        window_appearance_from_native(&shared_application(self.1).effectiveAppearance())
     }
 
     fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
-        unsafe {
-            let app: id = msg_send![APP_CLASS, sharedApplication];
-            // `None` clears the override by setting a nil appearance, so the app
-            // falls back to tracking the system-wide light/dark setting.
-            let ns_appearance: id = match appearance {
-                None => nil,
-                Some(appearance) => {
-                    let name: id = match appearance {
-                        WindowAppearance::Light => crate::window_appearance::NSAppearanceNameAqua,
-                        WindowAppearance::Dark => {
-                            crate::window_appearance::NSAppearanceNameDarkAqua
-                        }
-                        WindowAppearance::VibrantLight => NSAppearanceNameVibrantLight,
-                        WindowAppearance::VibrantDark => NSAppearanceNameVibrantDark,
-                    };
-                    msg_send![class!(NSAppearance), appearanceNamed: name]
-                }
-            };
-            let _: () = msg_send![app, setAppearance: ns_appearance];
-        }
+        // `None` clears the override by setting a nil appearance, so the app
+        // falls back to tracking the system-wide light/dark setting.
+        let appearance = appearance.and_then(|appearance| {
+            NSAppearance::appearanceNamed(native_appearance_name(appearance))
+        });
+        shared_application(self.1).setAppearance(appearance.as_deref());
     }
 
     fn open_url(&self, url: &str) {
-        unsafe {
-            let ns_url = NSURL::alloc(nil).initWithString_(ns_string(url));
-            if ns_url.is_null() {
-                log::error!("Failed to create NSURL from string: {}", url);
-                return;
-            }
-            let url = ns_url.autorelease();
-            let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
-            msg_send![workspace, openURL: url]
+        let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+            log::error!("Failed to create NSURL from string: {}", url);
+            return;
+        };
+        if !NSWorkspace::sharedWorkspace().openURL(&ns_url) {
+            log::error!("No application opened the URL: {}", url);
         }
     }
 
@@ -744,40 +674,36 @@ impl Platform for MacPlatform {
             )));
         }
 
-        let bundle_id = unsafe {
-            let bundle: id = msg_send![class!(NSBundle), mainBundle];
-            let bundle_id: id = msg_send![bundle, bundleIdentifier];
-            if bundle_id == nil {
-                return Task::ready(Err(anyhow!("Can only register URL scheme in bundled apps")));
-            }
-            bundle_id
+        let Some(bundle_id) = NSBundle::mainBundle().bundleIdentifier() else {
+            return Task::ready(Err(anyhow!("Can only register URL scheme in bundled apps")));
         };
 
-        unsafe {
-            let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
-            let scheme: id = ns_string(scheme);
-            let app: id = msg_send![workspace, URLForApplicationWithBundleIdentifier: bundle_id];
-            if app == nil {
-                return Task::ready(Err(anyhow!(
-                    "Cannot register URL scheme until app is installed"
-                )));
-            }
-            let done_tx = Cell::new(Some(done_tx));
-            let block = ConcreteBlock::new(move |error: id| {
-                let result = if error == nil {
-                    Ok(())
-                } else {
-                    let msg: id = msg_send![error, localizedDescription];
-                    Err(anyhow!("Failed to register: {msg:?}"))
-                };
+        let workspace = NSWorkspace::sharedWorkspace();
+        let Some(app) = workspace.URLForApplicationWithBundleIdentifier(&bundle_id) else {
+            return Task::ready(Err(anyhow!(
+                "Cannot register URL scheme until app is installed"
+            )));
+        };
+        let done_tx = Cell::new(Some(done_tx));
+        let block = RcBlock::new(move |error: *mut NSError| {
+            // SAFETY: The error is nil or an object that lives for the duration of the call.
+            let result = match unsafe { error.as_ref() } {
+                None => Ok(()),
+                Some(error) => Err(anyhow!(
+                    "Failed to register: {}",
+                    error.localizedDescription()
+                )),
+            };
 
-                if let Some(done_tx) = done_tx.take() {
-                    let _ = done_tx.send(result);
-                }
-            });
-            let block = block.copy();
-            let _: () = msg_send![workspace, setDefaultApplicationAtURL: app toOpenURLsWithScheme: scheme completionHandler: block];
-        }
+            if let Some(done_tx) = done_tx.take() {
+                let _ = done_tx.send(result);
+            }
+        });
+        workspace.setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(
+            &app,
+            &NSString::from_str(scheme),
+            Some(&block),
+        );
 
         self.background_executor()
             .spawn(async { done_rx.await.map_err(|e| anyhow!(e))? })
@@ -792,46 +718,39 @@ impl Platform for MacPlatform {
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
         let (done_tx, done_rx) = oneshot::channel();
+        let marker = self.1;
         self.foreground_executor()
             .spawn(async move {
-                unsafe {
-                    let panel = NSOpenPanel::openPanel(nil);
-                    panel.setCanChooseDirectories_(options.directories.to_objc());
-                    panel.setCanChooseFiles_(options.files.to_objc());
-                    panel.setAllowsMultipleSelection_(options.multiple.to_objc());
+                let panel = NSOpenPanel::openPanel(marker);
+                panel.setCanChooseDirectories(options.directories);
+                panel.setCanChooseFiles(options.files);
+                panel.setAllowsMultipleSelection(options.multiple);
 
-                    panel.setCanCreateDirectories(true.to_objc());
-                    panel.setResolvesAliases_(false.to_objc());
-                    let done_tx = Cell::new(Some(done_tx));
-                    let block = ConcreteBlock::new(move |response: NSModalResponse| {
-                        let result = if response == NSModalResponse::NSModalResponseOk {
-                            let mut result = Vec::new();
-                            let urls = panel.URLs();
-                            for i in 0..urls.count() {
-                                let url = urls.objectAtIndex(i);
-                                if url.isFileURL() == YES
-                                    && let Ok(path) = ns_url_to_path(url)
-                                {
-                                    result.push(path)
-                                }
-                            }
-                            Some(result)
-                        } else {
-                            None
-                        };
+                panel.setCanCreateDirectories(true);
+                panel.setResolvesAliases(false);
+                if let Some(prompt) = options.prompt {
+                    panel.setPrompt(Some(&NSString::from_str(&prompt)));
+                }
+
+                let done_tx = Cell::new(Some(done_tx));
+                let block = RcBlock::new({
+                    let panel = panel.clone();
+                    move |response: NSModalResponse| {
+                        let result = (response == NSModalResponseOK).then(|| {
+                            panel
+                                .URLs()
+                                .iter()
+                                .filter(|url| url.isFileURL())
+                                .filter_map(|url| ns_url_to_path(&url).log_err())
+                                .collect()
+                        });
 
                         if let Some(done_tx) = done_tx.take() {
                             let _ = done_tx.send(Ok(result));
                         }
-                    });
-                    let block = block.copy();
-
-                    if let Some(prompt) = options.prompt {
-                        let _: () = msg_send![panel, setPrompt: ns_string(&prompt)];
                     }
-
-                    let _: () = msg_send![panel, beginWithCompletionHandler: block];
-                }
+                });
+                panel.beginWithCompletionHandler(&block);
             })
             .detach();
         done_rx
@@ -845,64 +764,61 @@ impl Platform for MacPlatform {
         let directory = directory.to_owned();
         let suggested_name = suggested_name.map(|s| s.to_owned());
         let (done_tx, done_rx) = oneshot::channel();
+        let marker = self.1;
         self.foreground_executor()
             .spawn(async move {
-                unsafe {
-                    let panel = NSSavePanel::savePanel(nil);
-                    let path = ns_string(directory.to_string_lossy().as_ref());
-                    let url = NSURL::fileURLWithPath_isDirectory_(nil, path, true.to_objc());
-                    panel.setDirectoryURL(url);
+                let panel = NSSavePanel::savePanel(marker);
+                let path = NSString::from_str(&directory.to_string_lossy());
+                panel.setDirectoryURL(Some(&NSURL::fileURLWithPath_isDirectory(&path, true)));
 
-                    if let Some(suggested_name) = suggested_name {
-                        let name_string = ns_string(&suggested_name);
-                        let _: () = msg_send![panel, setNameFieldStringValue: name_string];
-                    }
+                if let Some(suggested_name) = suggested_name {
+                    panel.setNameFieldStringValue(&NSString::from_str(&suggested_name));
+                }
 
-                    let done_tx = Cell::new(Some(done_tx));
-                    let block = ConcreteBlock::new(move |response: NSModalResponse| {
-                        let mut result = None;
-                        if response == NSModalResponse::NSModalResponseOk {
-                            let url = panel.URL();
-                            if url.isFileURL() == YES {
-                                result = ns_url_to_path(panel.URL()).ok().map(|mut result| {
-                                    let Some(filename) = result.file_name() else {
-                                        return result;
-                                    };
-                                    let chunks = filename
-                                        .as_bytes()
-                                        .split(|&b| b == b'.')
-                                        .collect::<Vec<_>>();
+                let done_tx = Cell::new(Some(done_tx));
+                let block = RcBlock::new({
+                    let panel = panel.clone();
+                    move |response: NSModalResponse| {
+                        let url = (response == NSModalResponseOK)
+                            .then(|| panel.URL())
+                            .flatten()
+                            .filter(|url| url.isFileURL());
+                        let result = url.and_then(|url| {
+                            let mut result = ns_url_to_path(&url).log_err()?;
+                            let Some(filename) = result.file_name() else {
+                                return Some(result);
+                            };
+                            let chunks = filename
+                                .as_bytes()
+                                .split(|&b| b == b'.')
+                                .collect::<Vec<_>>();
 
-                                    // https://github.com/zed-industries/zed/issues/16969
-                                    // Workaround a bug in macOS Sequoia that adds an extra file-extension
-                                    // sometimes. e.g. `a.sql` becomes `a.sql.s` or `a.txtx` becomes `a.txtx.txt`
-                                    //
-                                    // This is conditional on OS version because I'd like to get rid of it, so that
-                                    // you can manually create a file called `a.sql.s`. That said it seems better
-                                    // to break that use-case than breaking `a.sql`.
-                                    if chunks.len() == 3
-                                        && chunks[1].starts_with(chunks[2])
-                                        && Self::os_version() >= Version::new(15, 0, 0)
-                                    {
-                                        let new_filename = OsStr::from_bytes(
-                                            &filename.as_bytes()
-                                                [..chunks[0].len() + 1 + chunks[1].len()],
-                                        )
-                                        .to_owned();
-                                        result.set_file_name(&new_filename);
-                                    }
-                                    result
-                                })
+                            // https://github.com/zed-industries/zed/issues/16969
+                            // Workaround a bug in macOS Sequoia that adds an extra file-extension
+                            // sometimes. e.g. `a.sql` becomes `a.sql.s` or `a.txtx` becomes `a.txtx.txt`
+                            //
+                            // This is conditional on OS version because I'd like to get rid of it, so that
+                            // you can manually create a file called `a.sql.s`. That said it seems better
+                            // to break that use-case than breaking `a.sql`.
+                            if chunks.len() == 3
+                                && chunks[1].starts_with(chunks[2])
+                                && Self::os_version() >= Version::new(15, 0, 0)
+                            {
+                                let new_filename = OsStr::from_bytes(
+                                    &filename.as_bytes()[..chunks[0].len() + 1 + chunks[1].len()],
+                                )
+                                .to_owned();
+                                result.set_file_name(&new_filename);
                             }
-                        }
+                            Some(result)
+                        });
 
                         if let Some(done_tx) = done_tx.take() {
                             let _ = done_tx.send(Ok(result));
                         }
-                    });
-                    let block = block.copy();
-                    let _: () = msg_send![panel, beginWithCompletionHandler: block];
-                }
+                    }
+                });
+                panel.beginWithCompletionHandler(&block);
             })
             .detach();
 
@@ -914,23 +830,19 @@ impl Platform for MacPlatform {
     }
 
     fn reveal_path(&self, path: &Path) {
-        unsafe {
-            let path = path.to_path_buf();
-            self.0
-                .lock()
-                .background_executor
-                .spawn(async move {
-                    let full_path = ns_string(path.to_str().unwrap_or(""));
-                    let root_full_path = ns_string("");
-                    let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
-                    let _: BOOL = msg_send![
-                        workspace,
-                        selectFile: full_path
-                        inFileViewerRootedAtPath: root_full_path
-                    ];
-                })
-                .detach();
-        }
+        let path = path.to_path_buf();
+        self.0
+            .lock()
+            .background_executor
+            .spawn(async move {
+                let full_path = NSString::from_str(path.to_str().unwrap_or(""));
+                if !NSWorkspace::sharedWorkspace()
+                    .selectFile_inFileViewerRootedAtPath(Some(&full_path), &NSString::new())
+                {
+                    log::error!("Finder did not reveal the path: {}", path.display());
+                }
+            })
+            .detach();
     }
 
     fn open_with_system(&self, path: &Path) {
@@ -989,28 +901,19 @@ impl Platform for MacPlatform {
         }
         drop(state);
 
-        // SAFETY: APP_CLASS is registered during startup and returns the shared NSApplication.
-        unsafe {
-            let app: id = msg_send![APP_CLASS, sharedApplication];
-            let delegate: id = msg_send![app, delegate];
-            if delegate != nil {
-                register_system_wake_observer(delegate);
-                self.0.lock().system_wake_observer_registered = true;
-            }
+        if let Some(delegate) = application_delegate(&shared_application(self.1)) {
+            // SAFETY: The delegate is the one that `run` sets, which has the methods.
+            unsafe { register_system_wake_observer(&delegate) };
+            self.0.lock().system_wake_observer_registered = true;
         }
     }
 
     fn thermal_state(&self) -> ThermalState {
-        unsafe {
-            let process_info: id = msg_send![class!(NSProcessInfo), processInfo];
-            let state: NSInteger = msg_send![process_info, thermalState];
-            match state {
-                0 => ThermalState::Nominal,
-                1 => ThermalState::Fair,
-                2 => ThermalState::Serious,
-                3 => ThermalState::Critical,
-                _ => ThermalState::Nominal,
-            }
+        match NSProcessInfo::processInfo().thermalState() {
+            NSProcessInfoThermalState::Fair => ThermalState::Fair,
+            NSProcessInfoThermalState::Serious => ThermalState::Serious,
+            NSProcessInfoThermalState::Critical => ThermalState::Critical,
+            _ => ThermalState::Nominal,
         }
     }
 
@@ -1057,34 +960,27 @@ impl Platform for MacPlatform {
     }
 
     fn app_path(&self) -> Result<PathBuf> {
-        unsafe {
-            let bundle: id = NSBundle::mainBundle();
-            anyhow::ensure!(!bundle.is_null(), "app is not running inside a bundle");
-            Ok(path_from_objc(msg_send![bundle, bundlePath]))
-        }
+        Ok(PathBuf::from(
+            NSBundle::mainBundle().bundlePath().to_string(),
+        ))
     }
 
     fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
-        unsafe {
-            let app: id = msg_send![APP_CLASS, sharedApplication];
-            let mut state = self.0.lock();
-            let actions = &mut state.menu_actions;
-            actions.clear();
-            let menu = self.create_menu_bar(&menus, NSWindow::delegate(app), actions, keymap);
-            drop(state);
-            app.setMainMenu_(menu);
-            // When running outside an app bundle, AppKit replaces the application
-            // menu's title with the process name. Setting it again after the
-            // menu is installed makes the configured name stick.
-            if let Some(application_menu) = menus.first() {
-                let application_menu_item: id = msg_send![menu, itemAtIndex: 0];
-                if application_menu_item != nil {
-                    let submenu: id = msg_send![application_menu_item, submenu];
-                    if submenu != nil {
-                        let _: () = msg_send![submenu, setTitle: ns_string(&application_menu.name)];
-                    }
-                }
-            }
+        let app = shared_application(self.1);
+        let delegate = application_delegate(&app);
+        let mut state = self.0.lock();
+        let actions = &mut state.menu_actions;
+        actions.clear();
+        let menu = self.create_menu_bar(&menus, delegate.as_deref(), actions, keymap);
+        drop(state);
+        app.setMainMenu(Some(&menu));
+        // When running outside an app bundle, AppKit replaces the application
+        // menu's title with the process name. Setting it again after the
+        // menu is installed makes the configured name stick.
+        if let Some(application_menu) = menus.first()
+            && let Some(submenu) = menu.itemAtIndex(0).and_then(|item| item.submenu())
+        {
+            submenu.setTitle(&NSString::from_str(&application_menu.name));
         }
         self.0.lock().menus = Some(menus.into_iter().map(|menu| menu.owned()).collect());
     }
@@ -1094,38 +990,26 @@ impl Platform for MacPlatform {
     }
 
     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap) {
-        unsafe {
-            let app: id = msg_send![APP_CLASS, sharedApplication];
-            let mut state = self.0.lock();
-            let actions = &mut state.dock_menu_actions;
-            actions.clear();
-            let new = self.create_dock_menu(menu, NSWindow::delegate(app), actions, keymap);
-            if let Some(old) = state.dock_menu.replace(new) {
-                CFRelease(old as _)
-            }
-        }
+        let delegate = application_delegate(&shared_application(self.1));
+        let mut state = self.0.lock();
+        let actions = &mut state.dock_menu_actions;
+        actions.clear();
+        let dock_menu = self.create_dock_menu(menu, delegate.as_deref(), actions, keymap);
+        state.dock_menu = Some(dock_menu);
     }
 
     fn add_recent_document(&self, path: &Path) {
         if let Some(path_str) = path.to_str() {
-            unsafe {
-                let document_controller: id =
-                    msg_send![class!(NSDocumentController), sharedDocumentController];
-                let url: id = NSURL::fileURLWithPath_(nil, ns_string(path_str));
-                let _: () = msg_send![document_controller, noteNewRecentDocumentURL:url];
-            }
+            NSDocumentController::sharedDocumentController(self.1)
+                .noteNewRecentDocumentURL(&NSURL::fileURLWithPath(&NSString::from_str(path_str)));
         }
     }
 
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
-        unsafe {
-            let bundle: id = NSBundle::mainBundle();
-            anyhow::ensure!(!bundle.is_null(), "app is not running inside a bundle");
-            let name = ns_string(name);
-            let url: id = msg_send![bundle, URLForAuxiliaryExecutable: name];
-            anyhow::ensure!(!url.is_null(), "resource not found");
-            ns_url_to_path(url)
-        }
+        let url = NSBundle::mainBundle()
+            .URLForAuxiliaryExecutable(&NSString::from_str(name))
+            .context("resource not found")?;
+        ns_url_to_path(&url)
     }
 
     /// Match cursor style to one of the styles available
@@ -1141,9 +1025,7 @@ impl Platform for MacPlatform {
         if !cursor_visible.swap(false, Ordering::Relaxed) {
             return;
         }
-        unsafe {
-            let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: YES];
-        }
+        NSCursor::setHiddenUntilMouseMoves(true);
     }
 
     fn is_cursor_visible(&self) -> bool {
@@ -1151,13 +1033,7 @@ impl Platform for MacPlatform {
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {
-        #[allow(non_upper_case_globals)]
-        const NSScrollerStyleOverlay: NSInteger = 1;
-
-        unsafe {
-            let style: NSInteger = msg_send![class!(NSScroller), preferredScrollerStyle];
-            style == NSScrollerStyleOverlay
-        }
+        NSScroller::preferredScrollerStyle(self.1) == NSScrollerStyle::Overlay
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
@@ -1286,105 +1162,98 @@ impl Platform for MacPlatform {
     }
 }
 
-unsafe fn path_from_objc(path: id) -> PathBuf {
-    let len = msg_send![path, lengthOfBytesUsingEncoding: NSUTF8StringEncoding];
-    let bytes = unsafe { path.UTF8String() as *const u8 };
-    let path = str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).unwrap();
-    PathBuf::from(path)
-}
-
-unsafe fn get_mac_platform(object: &mut Object) -> &MacPlatform {
+unsafe fn get_mac_platform(object: &AnyObject) -> &MacPlatform {
     unsafe {
-        let platform_ptr: *mut c_void = *object.get_ivar(MAC_PLATFORM_IVAR);
+        let platform_ptr = *instance_variable::<*mut c_void>(object, MAC_PLATFORM_IVAR);
         assert!(!platform_ptr.is_null());
         &*(platform_ptr as *const MacPlatform)
     }
 }
 
-extern "C" fn will_finish_launching(_this: &mut Object, _: Sel, _: id) {
-    unsafe {
-        let user_defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
+extern "C" fn will_finish_launching(_this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let user_defaults = NSUserDefaults::standardUserDefaults();
 
-        // The autofill heuristic controller causes slowdown and high CPU usage.
-        // We don't know exactly why. This disables the full heuristic controller.
-        //
-        // Adapted from: https://github.com/ghostty-org/ghostty/pull/8625
-        let name = ns_string("NSAutoFillHeuristicControllerEnabled");
-        let existing_value: id = msg_send![user_defaults, objectForKey: name];
-        if existing_value == nil {
-            let false_value: id = msg_send![class!(NSNumber), numberWithBool:false];
-            let _: () = msg_send![user_defaults, setObject: false_value forKey: name];
-        }
+    // The autofill heuristic controller causes slowdown and high CPU usage.
+    // We don't know exactly why. This disables the full heuristic controller.
+    //
+    // Adapted from: https://github.com/ghostty-org/ghostty/pull/8625
+    let name = NSString::from_str("NSAutoFillHeuristicControllerEnabled");
+    if user_defaults.objectForKey(&name).is_none() {
+        user_defaults.setBool_forKey(false, &name);
     }
 }
 
-extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
+extern "C" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let platform = unsafe { get_mac_platform(this) };
+    shared_application(platform.1).setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    // SAFETY: The class of `this` has a method for each of the selectors, and the object lives as
+    // long as the application.
     unsafe {
-        let app: id = msg_send![APP_CLASS, sharedApplication];
-        app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        let notification_center = NSNotificationCenter::defaultCenter();
+        notification_center.addObserver_selector_name_object(
+            this,
+            sel!(onKeyboardLayoutChange:),
+            Some(NSTextInputContextKeyboardSelectionDidChangeNotification),
+            None,
+        );
+        notification_center.addObserver_selector_name_object(
+            this,
+            sel!(onThermalStateChange:),
+            Some(NSProcessInfoThermalStateDidChangeNotification),
+            Some(&NSProcessInfo::processInfo()),
+        );
+    }
 
-        let notification_center: *mut Object =
-            msg_send![class!(NSNotificationCenter), defaultCenter];
-        let name = ns_string("NSTextInputContextKeyboardSelectionDidChangeNotification");
-        let _: () = msg_send![notification_center, addObserver: this as id
-            selector: sel!(onKeyboardLayoutChange:)
-            name: name
-            object: nil
-        ];
-
-        let thermal_name = ns_string("NSProcessInfoThermalStateDidChangeNotification");
-        let process_info: id = msg_send![class!(NSProcessInfo), processInfo];
-        let _: () = msg_send![notification_center, addObserver: this as id
-            selector: sel!(onThermalStateChange:)
-            name: thermal_name
-            object: process_info
-        ];
-
-        let observer = this as *mut Object as id;
-        let platform = get_mac_platform(this);
-        let callback = {
-            let mut state = platform.0.lock();
-            if !state.system_wake_observer_registered {
-                register_system_wake_observer(observer);
-                state.system_wake_observer_registered = true;
-            }
-            state.finish_launching.take()
-        };
-        if let Some(callback) = callback {
-            callback();
+    let callback = {
+        let mut state = platform.0.lock();
+        if !state.system_wake_observer_registered {
+            unsafe { register_system_wake_observer(this) };
+            state.system_wake_observer_registered = true;
         }
+        state.finish_launching.take()
+    };
+    if let Some(callback) = callback {
+        callback();
     }
 }
 
-unsafe fn register_system_wake_observer(observer: id) {
-    // SAFETY: observer is an Objective-C object implementing onSystemWake:.
+/// # Safety
+///
+/// `observer` must implement `onSystemWake:` and `onFrameSourceWake:`, and live as long as the
+/// application.
+unsafe fn register_system_wake_observer(observer: &AnyObject) {
     unsafe {
-        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
-        let workspace_center: *mut Object = msg_send![workspace, notificationCenter];
-        let wake_name = ns_string("NSWorkspaceDidWakeNotification");
-        let _: () = msg_send![workspace_center, addObserver: observer
-            selector: sel!(onSystemWake:)
-            name: wake_name
-            object: nil
-        ];
+        let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        workspace_center.addObserver_selector_name_object(
+            observer,
+            sel!(onSystemWake:),
+            Some(NSWorkspaceDidWakeNotification),
+            None,
+        );
         // Display sleep and user switching can stop CVDisplayLink without a window event.
         for name in [
-            "NSWorkspaceDidWakeNotification",
-            "NSWorkspaceScreensDidWakeNotification",
-            "NSWorkspaceSessionDidBecomeActiveNotification",
+            NSWorkspaceDidWakeNotification,
+            NSWorkspaceScreensDidWakeNotification,
+            NSWorkspaceSessionDidBecomeActiveNotification,
         ] {
-            let name = ns_string(name);
-            let _: () = msg_send![workspace_center, addObserver: observer
-                selector: sel!(onFrameSourceWake:)
-                name: name
-                object: nil
-            ];
+            workspace_center.addObserver_selector_name_object(
+                observer,
+                sel!(onFrameSourceWake:),
+                Some(name),
+                None,
+            );
         }
     }
 }
 
-extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_windows: bool) {
-    if !has_open_windows {
+extern "C" fn should_handle_reopen(
+    this: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+    has_open_windows: Bool,
+) -> Bool {
+    if !has_open_windows.as_bool() {
         let platform = unsafe { get_mac_platform(this) };
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.reopen.take() {
@@ -1393,9 +1262,16 @@ extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_wi
             platform.0.lock().reopen.get_or_insert(callback);
         }
     }
+    // The method used to be declared without a result, which AppKit read from whatever was left in
+    // the register. This is what an application without the method gets.
+    Bool::YES
 }
 
-extern "C" fn should_terminate(this: &mut Object, _: Sel, _: id) -> NSUInteger {
+extern "C" fn should_terminate(
+    this: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+) -> NSApplicationTerminateReply {
     let platform = unsafe { get_mac_platform(this) };
     let mut lock = platform.0.lock();
     if let Some(mut callback) = lock.quit.take() {
@@ -1407,10 +1283,10 @@ extern "C" fn should_terminate(this: &mut Object, _: Sel, _: id) -> NSUInteger {
         }
         platform.0.lock().quit.get_or_insert(callback);
     }
-    NSApplicationTerminateReply::NSTerminateNow as NSUInteger
+    NSApplicationTerminateReply::TerminateNow
 }
 
-extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {
+extern "C" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let platform = unsafe { get_mac_platform(this) };
     let mut lock = platform.0.lock();
     if let Some(mut callback) = lock.quit.take() {
@@ -1420,7 +1296,7 @@ extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {
     }
 }
 
-extern "C" fn on_keyboard_layout_change(this: &mut Object, _: Sel, _: id) {
+extern "C" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let platform = unsafe { get_mac_platform(this) };
     let mut lock = platform.0.lock();
     let keyboard_layout = MacKeyboardLayout::new();
@@ -1436,7 +1312,7 @@ extern "C" fn on_keyboard_layout_change(this: &mut Object, _: Sel, _: id) {
     }
 }
 
-extern "C" fn on_thermal_state_change(this: &mut Object, _: Sel, _: id) {
+extern "C" fn on_thermal_state_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     // Defer to the next run loop iteration to avoid re-entrant borrows of the App RefCell,
     // as NSNotificationCenter delivers this notification synchronously and it may fire while
     // the App is already borrowed (same pattern as quit() above).
@@ -1461,17 +1337,19 @@ extern "C" fn on_thermal_state_change(this: &mut Object, _: Sel, _: id) {
     }
 }
 
-extern "C" fn on_frame_source_wake(_: &mut Object, _: Sel, _: id) {
+extern "C" fn on_frame_source_wake(_: &AnyObject, _: Sel, _: *mut AnyObject) {
     // Do not restart links inside an AppKit callback holding a window lock.
     unsafe {
         DispatchQueue::main().exec_async_f(std::ptr::null_mut(), restart);
     }
     extern "C" fn restart(_: *mut c_void) {
-        MacWindow::restart_frame_sources();
+        if let Some(marker) = MainThreadMarker::new() {
+            MacWindow::restart_frame_sources(marker);
+        }
     }
 }
 
-extern "C" fn on_system_wake(this: &mut Object, _: Sel, _: id) {
+extern "C" fn on_system_wake(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
     let platform = unsafe { get_mac_platform(this) };
     let platform_ptr = platform as *const MacPlatform as *mut c_void;
@@ -1492,21 +1370,17 @@ extern "C" fn on_system_wake(this: &mut Object, _: Sel, _: id) {
     }
 }
 
-extern "C" fn open_urls(this: &mut Object, _: Sel, _: id, urls: id) {
-    let urls = unsafe {
-        (0..urls.count())
-            .filter_map(|i| {
-                let url = urls.objectAtIndex(i);
-                match CStr::from_ptr(url.absoluteString().UTF8String() as *mut c_char).to_str() {
-                    Ok(string) => Some(string.to_string()),
-                    Err(err) => {
-                        log::error!("error converting path to string: {}", err);
-                        None
-                    }
-                }
-            })
-            .collect::<Vec<_>>()
-    };
+extern "C" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls: &NSArray<NSURL>) {
+    let urls = urls
+        .iter()
+        .filter_map(|url| {
+            let string = url.absoluteString();
+            if string.is_none() {
+                log::error!("asked to open a URL that has no absolute form: {url:?}");
+            }
+            Some(string?.to_string())
+        })
+        .collect::<Vec<_>>();
     let platform = unsafe { get_mac_platform(this) };
     let mut lock = platform.0.lock();
     if let Some(mut callback) = lock.open_urls.take() {
@@ -1526,86 +1400,76 @@ fn menu_action_for_tag(state: &MacPlatformState, tag: NSInteger) -> Option<Box<d
     actions.get(index).map(|action| action.boxed_clone())
 }
 
-extern "C" fn handle_menu_item(this: &mut Object, _: Sel, item: id) {
-    unsafe {
-        let platform = get_mac_platform(this);
-        let tag: NSInteger = msg_send![item, tag];
-        let mut lock = platform.0.lock();
-        let Some(action) = menu_action_for_tag(&lock, tag) else {
-            return;
-        };
-        if let Some(mut callback) = lock.menu_command.take() {
-            drop(lock);
-            callback(&*action);
-            platform.0.lock().menu_command.get_or_insert(callback);
-        }
+/// The tag of what a menu action is sent by, which need not be one of our menu items: anything can
+/// send `copy:` along the responder chain.
+fn sender_tag(sender: Option<&AnyObject>) -> Option<NSInteger> {
+    Some(sender?.downcast_ref::<NSMenuItem>()?.tag())
+}
+
+extern "C" fn handle_menu_item(this: &AnyObject, _: Sel, item: Option<&AnyObject>) {
+    let platform = unsafe { get_mac_platform(this) };
+    let mut lock = platform.0.lock();
+    let Some(action) = sender_tag(item).and_then(|tag| menu_action_for_tag(&lock, tag)) else {
+        return;
+    };
+    if let Some(mut callback) = lock.menu_command.take() {
+        drop(lock);
+        callback(&*action);
+        platform.0.lock().menu_command.get_or_insert(callback);
     }
 }
 
-extern "C" fn validate_menu_item(this: &mut Object, _: Sel, item: id) -> bool {
-    unsafe {
-        let mut result = false;
-        let platform = get_mac_platform(this);
-        let tag: NSInteger = msg_send![item, tag];
-        let mut lock = platform.0.lock();
-        let Some(action) = menu_action_for_tag(&lock, tag) else {
-            return result;
-        };
-        if let Some(mut callback) = lock.validate_menu_command.take() {
-            drop(lock);
-            result = callback(action.as_ref());
-            platform
-                .0
-                .lock()
-                .validate_menu_command
-                .get_or_insert(callback);
-        }
-        result
+extern "C" fn validate_menu_item(this: &AnyObject, _: Sel, item: Option<&AnyObject>) -> Bool {
+    let mut result = false;
+    let platform = unsafe { get_mac_platform(this) };
+    let mut lock = platform.0.lock();
+    let Some(action) = sender_tag(item).and_then(|tag| menu_action_for_tag(&lock, tag)) else {
+        return Bool::NO;
+    };
+    if let Some(mut callback) = lock.validate_menu_command.take() {
+        drop(lock);
+        result = callback(action.as_ref());
+        platform
+            .0
+            .lock()
+            .validate_menu_command
+            .get_or_insert(callback);
+    }
+    Bool::new(result)
+}
+
+extern "C" fn menu_will_open(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let platform = unsafe { get_mac_platform(this) };
+    let mut lock = platform.0.lock();
+    if let Some(mut callback) = lock.will_open_menu.take() {
+        drop(lock);
+        callback();
+        platform.0.lock().will_open_menu.get_or_insert(callback);
     }
 }
 
-extern "C" fn menu_will_open(this: &mut Object, _: Sel, _: id) {
-    unsafe {
-        let platform = get_mac_platform(this);
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.will_open_menu.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().will_open_menu.get_or_insert(callback);
-        }
-    }
+extern "C" fn handle_dock_menu(this: &AnyObject, _: Sel, _: *mut AnyObject) -> *const NSMenu {
+    let platform = unsafe { get_mac_platform(this) };
+    let state = platform.0.lock();
+    state
+        .dock_menu
+        .as_ref()
+        .map_or(ptr::null(), Retained::as_ptr)
 }
 
-extern "C" fn handle_dock_menu(this: &mut Object, _: Sel, _: id) -> id {
-    unsafe {
-        let platform = get_mac_platform(this);
-        let state = platform.0.lock();
-        if let Some(id) = state.dock_menu {
-            id
-        } else {
-            nil
-        }
-    }
-}
-
-unsafe fn ns_url_to_path(url: id) -> Result<PathBuf> {
-    let path: *mut c_char = msg_send![url, fileSystemRepresentation];
-    anyhow::ensure!(!path.is_null(), "url is not a file path: {}", unsafe {
-        CStr::from_ptr(url.absoluteString().UTF8String()).to_string_lossy()
-    });
-    Ok(PathBuf::from(OsStr::from_bytes(unsafe {
-        CStr::from_ptr(path).to_bytes()
-    })))
+pub(crate) fn ns_url_to_path(url: &NSURL) -> Result<PathBuf> {
+    url.to_file_path()
+        .with_context(|| format!("url is not a file path: {url:?}"))
 }
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
-    pub(super) fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut Object;
-    pub(super) fn TISCopyCurrentKeyboardInputSource() -> *mut Object;
+    pub(super) fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut c_void;
+    pub(super) fn TISCopyCurrentKeyboardInputSource() -> *mut c_void;
     pub(super) fn TISGetInputSourceProperty(
-        inputSource: *mut Object,
+        inputSource: *mut c_void,
         propertyKey: *const c_void,
-    ) -> *mut Object;
+    ) -> *mut c_void;
 
     pub(super) fn UCKeyTranslate(
         keyLayoutPtr: *const ::std::os::raw::c_void,
