@@ -4,7 +4,7 @@ use rand::prelude::*;
 use rsa::pkcs1::{DecodeRsaPublicKey, EncodeRsaPublicKey};
 use rsa::traits::PaddingScheme;
 use rsa::sha2::Sha256;
-use rsa::{Oaep, Pkcs1v15Encrypt, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+use rsa::{Oaep, Pkcs1v15Encrypt};
 use std::convert::TryFrom;
 
 fn oaep_sha256_padding() -> impl PaddingScheme {
@@ -25,16 +25,16 @@ pub enum EncryptionFormat {
     V1,
 }
 
-pub struct PublicKey(RsaPublicKey);
+pub struct PublicKey(rsa::PublicKey);
 
-pub struct PrivateKey(RsaPrivateKey);
+pub struct PrivateKey(rsa::PrivateKey);
 
 /// Generate a public and private key for asymmetric encryption.
 pub fn keypair() -> Result<(PublicKey, PrivateKey)> {
     let mut rng = RsaRngCompat::new();
     let bits = 2048;
-    let private_key = RsaPrivateKey::new(&mut rng, bits)?;
-    let public_key = RsaPublicKey::from(&private_key);
+    let private_key = rsa::PrivateKey::new(&mut rng, bits)?;
+    let public_key = rsa::PublicKey::from(&private_key);
     Ok((PublicKey(public_key), PrivateKey(private_key)))
 }
 
@@ -102,7 +102,7 @@ impl TryFrom<String> for PublicKey {
         let bytes = BASE64_URL_SAFE
             .decode(&value)
             .context("failed to base64-decode public key string")?;
-        let key = Self(RsaPublicKey::from_pkcs1_der(&bytes).context("failed to parse public key")?);
+        let key = Self(rsa::PublicKey::from_pkcs1_der(&bytes).context("failed to parse public key")?);
         Ok(key)
     }
 }
