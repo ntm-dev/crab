@@ -54,7 +54,7 @@ impl DiagramView {
         let target = match node_at(&self.diagram, &viewport, local) {
             Some(id) => MenuTarget::Node(id),
             None if handle_at(&self.diagram, &viewport, local).is_none()
-                && self.added_at(local).is_some() =>
+                && (self.added_at(local).is_some() || self.subagent_at(local).is_some()) =>
             {
                 return;
             }

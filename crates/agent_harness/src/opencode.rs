@@ -585,6 +585,18 @@ impl Harness for OpencodeHarness {
             })
     }
 
+    fn deletes_saved_sessions(&self) -> bool {
+        true
+    }
+
+    async fn delete_saved_session(&self, cwd: &Path, session_id: &str) -> Result<(), HarnessError> {
+        let directory = utf8_directory(cwd)?;
+        let mut server = self.boot(directory)?.await?;
+        let result = server.delete_session(session_id, directory).await;
+        server.shutdown(self.kill_grace).await;
+        result
+    }
+
     async fn run(
         &self,
         request: RunRequest,
@@ -937,7 +949,9 @@ async fn run_session(session: Session) {
                 id
             }
         };
-        let providers = match server.provider_catalog(dir).await {
+        let (providers, ()) =
+            tokio::join!(server.provider_catalog(dir), server.load_mcp_servers(dir));
+        let providers = match providers {
             Ok(providers) => providers,
             Err(error) => {
                 tracing::debug!(target: "agent_harness::opencode", "provider catalog unavailable: {error}");
@@ -2185,7 +2199,7 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
                     }
                 }
                 let events = replay_pending(main_feed, message, true, turn);
-                return forward(event_tx, events).await;
+                return forward(event_tx, server, events).await;
             }
             if let Some(child) = children.get_mut(session) {
                 child
@@ -2200,7 +2214,7 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
                 let events = replay_pending(&mut child.feed, message, false, turn);
                 let parent = child.parent_tool_use_id.clone();
                 let tagged = events.into_iter().map(|ev| tag(&parent, ev)).collect();
-                return forward(event_tx, tagged).await;
+                return forward(event_tx, server, tagged).await;
             }
             BusOutcome::Continue
         }
@@ -2245,7 +2259,7 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
                         ));
                     }
                 }
-                return forward(event_tx, events).await;
+                return forward(event_tx, server, events).await;
             }
             if let Some(child) = children.get_mut(session) {
                 if child.done {
@@ -2254,7 +2268,7 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
                 let events = part_snapshot_events(&mut child.feed, part, false, None);
                 let parent = child.parent_tool_use_id.clone();
                 let tagged = events.into_iter().map(|ev| tag(&parent, ev)).collect();
-                return forward(event_tx, tagged).await;
+                return forward(event_tx, server, tagged).await;
             }
             BusOutcome::Continue
         }
@@ -2272,7 +2286,7 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
             if session == session_id {
                 let events = part_delta_events(main_feed, properties, part_id, delta);
                 mark_content(turn, &events);
-                return forward(event_tx, events).await;
+                return forward(event_tx, server, events).await;
             }
             if let Some(child) = children.get_mut(session) {
                 if child.done {
@@ -2281,7 +2295,7 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
                 let events = part_delta_events(&mut child.feed, properties, part_id, delta);
                 let parent = child.parent_tool_use_id.clone();
                 let tagged = events.into_iter().map(|ev| tag(&parent, ev)).collect();
-                return forward(event_tx, tagged).await;
+                return forward(event_tx, server, tagged).await;
             }
             BusOutcome::Continue
         }
@@ -2461,8 +2475,10 @@ async fn answer_permission(
     }
 }
 
-async fn forward(event_tx: &EventSender, events: Vec<AgentEvent>) -> BusOutcome {
-    for event in events {
+async fn forward(event_tx: &EventSender, server: &Server, events: Vec<AgentEvent>) -> BusOutcome {
+    let mcp_servers = server.mcp_servers.get().map_or(&[][..], Vec::as_slice);
+    for mut event in events {
+        feed::name_mcp_call(&mut event, mcp_servers);
         if event_tx.send(Ok(event)).await.is_err() {
             return BusOutcome::ConsumerGone;
         }

@@ -54,6 +54,8 @@ fn run(arguments: Vec<String>) -> Result<()> {
                 coordinator: false,
                 integrator: false,
                 settings: Default::default(),
+                start: None,
+                waits: Default::default(),
             };
             let title = options.get("title");
             send(&run_file, &Request::AddTask { task, title })

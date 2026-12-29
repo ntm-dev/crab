@@ -454,6 +454,7 @@ mod tests {
                 from_side: None,
                 to_side: None,
                 kind: crate::EdgeKind::AfterSuccess,
+                wait_minutes: None,
             });
         }
         let brief = brief_for_node(&diagram, "web").unwrap();

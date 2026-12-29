@@ -11,7 +11,7 @@ use crate::{
     style::{NODE_BORDER_WIDTH, NODE_PADDING, NODE_SELECTED_BORDER_WIDTH, NodeText, node_border},
     view::{DiagramView, NodeBadge, NodeStatus, node_status_color},
 };
-use agent_chat::{PastRun, RunHandle};
+use agent_chat::{ActivityFeed, PastRun, RunHandle};
 use gpui::{App, Context, Hsla, ScrollHandle, SharedString, Subscription, Task, Window};
 use i18n::t;
 use orchestrator::{Diagram, Run, Spent, Status, Workflow};
@@ -68,6 +68,14 @@ pub trait RunStarter {
 
     /// Every run of diagram `diagram_id`, newest first.
     fn history(&self, diagram_id: &str, cx: &App) -> gpui::Task<Vec<PastRun>>;
+
+    /// Follows what chat `chat` does; `None` when agent chat is off.
+    fn activity(
+        &self,
+        languages: std::sync::Arc<language::LanguageRegistry>,
+        chat: &str,
+        cx: &mut App,
+    ) -> Option<gpui::Entity<ActivityFeed>>;
 }
 
 /// Runs diagrams with agent chat.
@@ -110,6 +118,32 @@ impl RunStarter for AgentChatRuns {
     fn history(&self, diagram_id: &str, cx: &App) -> gpui::Task<Vec<PastRun>> {
         agent_chat::runs_of_diagram(diagram_id, cx)
     }
+
+    fn activity(
+        &self,
+        languages: std::sync::Arc<language::LanguageRegistry>,
+        chat: &str,
+        cx: &mut App,
+    ) -> Option<gpui::Entity<ActivityFeed>> {
+        agent_chat::chat_activity(languages, chat, cx)
+    }
+}
+
+impl Running {
+    pub(crate) fn activity_feed(
+        &self,
+        workspace: &gpui::WeakEntity<Workspace>,
+        chat: &str,
+        cx: &mut App,
+    ) -> Option<gpui::Entity<ActivityFeed>> {
+        let languages = workspace
+            .upgrade()?
+            .read(cx)
+            .app_state()
+            .languages
+            .clone();
+        self.starter.activity(languages, chat, cx)
+    }
 }
 
 /// The run a [`DiagramView`] shows, and how it starts new ones.
@@ -129,6 +163,8 @@ pub(crate) struct Running {
     _settings: Option<Subscription>,
     /// Follows agent chat's models, for the inspector's choices.
     _models: Option<Subscription>,
+    /// Hears of runs started elsewhere (see [`DiagramView::pick_up_live_run`]).
+    _live_runs: Option<Subscription>,
     /// Whether the view follows the run, keeping its running tasks in the middle (see
     /// [`crate::follow`]).
     pub(crate) follow: bool,
@@ -149,6 +185,8 @@ pub(crate) struct Running {
     pub(crate) viewed_prompt_scroll: ScrollHandle,
     /// Which tab the inspector shows of what the selected node's task did in the run.
     pub(crate) task_tab: crate::history::TaskTab,
+    /// What the chat of the selected node's task did, by the chat, while its tab is shown.
+    pub(crate) activity: Option<(String, gpui::Entity<crate::activity::ActivityPanel>)>,
     /// Where the prompt a task was sent is scrolled to, for its scrollbar.
     pub(crate) sent_prompt_scroll: ScrollHandle,
     /// The messages over the run's status bar (see [`crate::run_feed`]).
@@ -159,6 +197,8 @@ pub(crate) struct Running {
     pub(crate) drawer: crate::results::Drawer,
     /// The nodes the coordinator of the run shown added (see [`crate::added_nodes`]).
     pub(crate) added: crate::added_nodes::AddedNodes,
+    /// The subagents of the run shown (see [`crate::subagent_nodes`]).
+    pub(crate) subagents: crate::subagent_nodes::Subagents,
     /// The added tasks kept in the diagram, by run (see [`crate::added_nodes::KeptIds`]).
     pub(crate) kept: crate::added_nodes::KeptIds,
     /// The nodes picked to get a message (see [`crate::broadcast`]).
@@ -177,6 +217,7 @@ impl Default for Running {
             _observation: None,
             _settings: None,
             _models: None,
+            _live_runs: None,
             follow: false,
             followed: Vec::new(),
             changed_files: Default::default(),
@@ -186,11 +227,13 @@ impl Default for Running {
             result_scroll: ScrollHandle::new(),
             viewed_prompt_scroll: ScrollHandle::new(),
             task_tab: Default::default(),
+            activity: None,
             sent_prompt_scroll: ScrollHandle::new(),
             feed: Default::default(),
             clock: None,
             drawer: Default::default(),
             added: Default::default(),
+            subagents: Default::default(),
             kept: Default::default(),
             picked: Default::default(),
         }
@@ -235,20 +278,28 @@ fn status_badge_color(status: NodeStatus) -> Color {
     }
 }
 
-/// What an agent used, such as `12.3k tokens · $0.04`; `None` when nothing is known.
-pub(crate) fn spent_label(spent: &Spent) -> Option<SharedString> {
-    if spent.is_empty() {
-        return None;
-    }
-    let tokens = spent.tokens();
-    let amount = if tokens < 1_000 {
+fn token_amount(tokens: u64) -> String {
+    if tokens < 1_000 {
         tokens.to_string()
     } else if tokens < 1_000_000 {
         format!("{:.1}k", tokens as f64 / 1_000.0)
     } else {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
-    };
-    let mut label = t!("{amount} tokens", amount = amount).to_string();
+    }
+}
+
+/// How much a subagent's conversation holds. Not worded like [`spent_label`], which leaves out
+/// what was read from the cache: the two are no amounts to compare.
+pub(crate) fn context_label(tokens: u64) -> SharedString {
+    t!("{amount} context", amount = token_amount(tokens))
+}
+
+/// What an agent used, such as `12.3k tokens · $0.04`; `None` when nothing is known.
+pub(crate) fn spent_label(spent: &Spent) -> Option<SharedString> {
+    if spent.is_empty() {
+        return None;
+    }
+    let mut label = t!("{amount} tokens", amount = token_amount(spent.tokens())).to_string();
     if spent.micro_usd > 0 {
         let dollars = spent.usd();
         label.push_str(" · ");
@@ -434,6 +485,20 @@ impl DiagramView {
     pub(crate) fn node_run(&self, id: &str, cx: &App) -> Option<NodeRun> {
         let handle = self.running.handle.as_ref()?;
         let mut run = node_run(handle.run(cx), id)?;
+        let now = orchestrator::now_ms();
+        // A run nobody carries out starts nothing, whatever time it had set.
+        if handle.is_live()
+            && let Some(at) = handle.run(cx).starts_later(id, now)
+        {
+            for badge in &mut run.badges {
+                if badge.label == status_label(NodeStatus::Ready) {
+                    badge.label = t!(
+                        "Starts at {time}",
+                        time = orchestrator::schedule::clock_label(at, now)
+                    );
+                }
+            }
+        }
         // Crab closed while the task ran: it does not run any more, and never ended.
         if run.status == NodeStatus::Running && crate::follow::interrupted(handle, cx) {
             run.status = NodeStatus::Failed;
@@ -480,6 +545,8 @@ impl DiagramView {
         // The models arrive once each agent has answered.
         self.running._models =
             agent_chat::observe_workflow_agents(cx, |view, cx| view.update_agents(cx));
+        self.running._live_runs = Some(agent_chat::observe_live_runs(cx, Self::pick_up_live_run));
+        self.load_schedule(cx);
         if self.running.handle.is_none()
             && let Some(handle) = agent_chat::run_for_diagram(&self.diagram.id, cx)
         {
@@ -511,7 +578,7 @@ impl DiagramView {
             .handle
             .as_ref()
             .is_some_and(|handle| handle.is_live() && !handle.run(cx).is_finished());
-        if still_running {
+        if still_running || agent_chat::diagram_is_running(&self.diagram.id, cx) {
             self.show_message(t!("This agent workflow is already running."), cx);
             return;
         }
@@ -643,6 +710,14 @@ pub(crate) mod tests {
         pub(crate) history: RefCell<Vec<PastRun>>,
     }
 
+    impl FakeStarter {
+        /// The ids of the diagrams it was asked to run, in order.
+        pub(crate) fn started_ids(&self) -> Vec<String> {
+            let started = self.started.borrow();
+            started.iter().map(|(id, _)| id.clone()).collect()
+        }
+    }
+
     impl RunStarter for FakeStarter {
         fn start(
             &self,
@@ -693,6 +768,15 @@ pub(crate) mod tests {
         fn history(&self, _: &str, _: &App) -> gpui::Task<Vec<PastRun>> {
             gpui::Task::ready(self.history.borrow().clone())
         }
+
+        fn activity(
+            &self,
+            _: std::sync::Arc<language::LanguageRegistry>,
+            _: &str,
+            cx: &mut App,
+        ) -> Option<gpui::Entity<ActivityFeed>> {
+            Some(cx.new(|_| ActivityFeed::of_agents(crate::activity::tests::nested())))
+        }
     }
 
     /// "plan" then "build", both with a prompt.
@@ -739,6 +823,7 @@ pub(crate) mod tests {
             ..Spent::default()
         };
         assert_eq!(spent_label(&no_cost).as_deref(), Some("2.5M tokens"));
+        assert_eq!(context_label(20_886), "20.9k context");
     }
 
     pub(crate) fn runnable() -> Diagram {
@@ -753,7 +838,7 @@ pub(crate) mod tests {
     }
 
     /// `diagram` open in a tab of a real workspace, running through `starter`.
-    async fn open_in_workspace(
+    pub(crate) async fn open_in_workspace(
         diagram: Diagram,
         starter: Rc<FakeStarter>,
         cx: &mut TestAppContext,
@@ -828,6 +913,7 @@ pub(crate) mod tests {
             from_side: None,
             to_side: None,
             kind: orchestrator::EdgeKind::AfterSuccess,
+            wait_minutes: None,
         });
         let starter = Rc::new(FakeStarter::default());
         let (view, _directory, cx) = open_in_workspace(diagram, starter.clone(), cx).await;

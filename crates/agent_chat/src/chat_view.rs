@@ -14,6 +14,7 @@ mod search;
 mod side_pane;
 mod todo_panel;
 mod turn_changes;
+mod workflow_note;
 
 use crate::{
     AgentChatSettings, MoveChatToPanel, MoveChatToTab, RenameChat, Send, Stop, SubmitAnswer,
@@ -192,6 +193,7 @@ pub struct ChatView {
     expanded_work: HashSet<usize>,
     turn_changes: turn_changes::TurnChangesState,
     todo_panel: todo_panel::TodoPanelState,
+    workflow_note: workflow_note::WorkflowNote,
     known_paths: HashMap<std::path::PathBuf, links::PathState>,
     scanned_sources: HashMap<gpui::EntityId, usize>,
     link_menu: Option<links::LinkMenu>,
@@ -370,6 +372,7 @@ impl ChatView {
             expanded_work: HashSet::default(),
             turn_changes: Default::default(),
             todo_panel: Default::default(),
+            workflow_note: Default::default(),
             known_paths: HashMap::default(),
             scanned_sources: HashMap::default(),
             link_menu: None,
@@ -396,6 +399,7 @@ impl ChatView {
         view.pin_default_settings(cx);
         view.sync_answer_editors(window, cx);
         view.sync_turns(cx);
+        view.follow_workflow_node(cx);
         view
     }
 
@@ -3250,7 +3254,7 @@ fn subagent_spinner(id: SharedString, accent: Hsla, is_light: bool) -> impl Into
         }))
 }
 
-fn tool_icon(call: &ToolCall) -> IconName {
+pub(crate) fn tool_icon(call: &ToolCall) -> IconName {
     match call {
         ToolCall::Exec { .. } => IconName::AgentTerminal,
         ToolCall::ReadFile { .. } | ToolCall::ApplyPatch { .. } => IconName::AgentDocument,
@@ -3467,6 +3471,7 @@ impl Render for ChatView {
                         .px(px(16.))
                         .pb(px(8.))
                         .child(self.render_status_strip(cx))
+                        .children(self.render_workflow_note(cx))
                         .children(self.render_todo_panel(cx))
                         .children(self.render_queue_panel(cx))
                         .child(composer_area)

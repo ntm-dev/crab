@@ -7,6 +7,7 @@ use crate::history::SCROLLBAR_ROOM;
 use crate::{
     appearance::{PickerTarget, node_icon},
     geometry::{Point, REVEAL_GAP, REVEAL_MARGIN, Rect, Size, reveal_beside},
+    start_time::StartField,
     style::{
         CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
         INSPECTOR_PADDING, INSPECTOR_PROMPT_MAX_LINES, INSPECTOR_PROMPT_MIN_LINES, Palette,
@@ -31,6 +32,8 @@ pub(crate) struct Inspector {
     pub(crate) prompt: Entity<Editor>,
     /// The prompt's scroll, for a scrollbar like the inspector's others.
     pub(crate) prompt_scroll: PromptScroll,
+    /// The minutes or the time its task starts, unless that is right away.
+    pub(crate) start: Option<StartField>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -163,6 +166,7 @@ impl Inspector {
             name,
             prompt,
             prompt_scroll: PromptScroll::default(),
+            start: StartField::new(node, window, cx),
             _subscriptions: [renamed, prompted],
         }
     }
@@ -295,7 +299,17 @@ impl DiagramView {
                     .editing
                     .inspector
                     .as_ref()
-                    .is_some_and(|inspector| inspector.node == node.id) => {}
+                    .is_some_and(|inspector| inspector.node == node.id) =>
+            {
+                let shown = self.editing.inspector.as_ref();
+                let field = shown.and_then(|inspector| inspector.start.as_ref());
+                if !StartField::suits(field, &node) {
+                    let field = StartField::new(&node, window, cx);
+                    if let Some(inspector) = self.editing.inspector.as_mut() {
+                        inspector.start = field;
+                    }
+                }
+            }
             Some(node) => {
                 // A new inspector may cover its node: scroll once its panel is laid out.
                 self.editing.reveal = Some(node.id.clone());
@@ -390,6 +404,7 @@ impl DiagramView {
             .find(|node| node.id == inspector.node)?;
         let id = node.id.clone();
         let task_chips = self.render_task_chips(node, cx);
+        let start = self.render_start(node, inspector.start.as_ref(), palette, cx);
         inspector
             .prompt_scroll
             .update(&inspector.prompt, window, cx);
@@ -519,6 +534,7 @@ impl DiagramView {
                 window,
                 cx,
             ))
+            .child(start)
             .child(
                 div()
                     .id("diagram-inspector-coordinator")

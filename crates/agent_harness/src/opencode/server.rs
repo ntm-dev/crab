@@ -20,6 +20,7 @@ pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const STARTUP_TIMEOUT_ENV: &str = "CRAB_OPENCODE_STARTUP_TIMEOUT_SECS";
 const SERVER_USERNAME: &str = "opencode";
 const HEALTH_POLL: Duration = Duration::from_millis(150);
+const MCP_SERVERS_TIMEOUT: Duration = Duration::from_secs(3);
 const BUS_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const BUS_RECONNECT_ATTEMPTS: u32 = 40;
 
@@ -71,6 +72,8 @@ pub(super) struct Server {
     pub(super) stderr_tail: crate::StderrTail,
     protocol: tokio::sync::OnceCell<Protocol>,
     pub(super) version: OnceLock<ServerVersion>,
+    /// The names of its MCP servers, once known (see [`super::feed::name_mcp_call`]).
+    pub(super) mcp_servers: OnceLock<Vec<String>>,
 }
 
 pub(super) fn http_client() -> Result<reqwest::Client, HarnessError> {
@@ -110,6 +113,7 @@ impl Server {
             stderr_tail: crate::StderrTail::default(),
             protocol: tokio::sync::OnceCell::new(),
             version: OnceLock::new(),
+            mcp_servers: OnceLock::new(),
         })
     }
 
@@ -122,6 +126,7 @@ impl Server {
             stderr_tail: self.stderr_tail.clone(),
             protocol: self.protocol.clone(),
             version: self.version.clone(),
+            mcp_servers: self.mcp_servers.clone(),
         }
     }
 
@@ -247,6 +252,7 @@ impl Server {
             stderr_tail,
             protocol: tokio::sync::OnceCell::new(),
             version: OnceLock::new(),
+            mcp_servers: OnceLock::new(),
         };
 
         let deadline = tokio::time::Instant::now() + startup;
@@ -533,6 +539,27 @@ impl Server {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
+            }
+        }
+    }
+
+    /// Asks for the names of its MCP servers. Without them their tools are shown under the
+    /// names OpenCode gives them, so a server that is slow or too old to say is no error.
+    pub(super) async fn load_mcp_servers(&self, directory: Option<&str>) {
+        if self.protocol().await == Protocol::V2 {
+            return;
+        }
+        let asking = self.get::<HashMap<String, Value>>("/mcp", directory);
+        match tokio::time::timeout(MCP_SERVERS_TIMEOUT, asking).await {
+            Ok(Ok(servers)) => {
+                self.mcp_servers
+                    .get_or_init(|| servers.into_keys().collect());
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(target: "agent_harness::opencode", "MCP servers unavailable: {error}");
+            }
+            Err(_) => {
+                tracing::debug!(target: "agent_harness::opencode", "MCP servers took too long");
             }
         }
     }

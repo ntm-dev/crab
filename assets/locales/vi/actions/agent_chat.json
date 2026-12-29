@@ -55,6 +55,10 @@
     "name": "Cuộc trò chuyện OpenCode mới",
     "description": "Bắt đầu cuộc trò chuyện OpenCode mới."
   },
+  "agent_chat::OpenChatLive": {
+    "name": "Xem trực tiếp cuộc trò chuyện",
+    "description": "Vẽ việc cuộc trò chuyện đang làm thành sơ đồ trong một tab: tác tử của nó và các sub agent nó khởi chạy là các node."
+  },
   "agent_chat::RenameChat": {
     "name": "Đổi tên cuộc trò chuyện",
     "description": "Đổi tên cuộc trò chuyện ngay trên tab."

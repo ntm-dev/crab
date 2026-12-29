@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use super::normalize::decode_tool_use;
-use crate::{AgentEvent, ExternalSession, HarnessError};
+use crate::{AgentEvent, ExternalSession, HarnessError, proto::tool_output_text};
 
 const TITLE_LIMIT: usize = 120;
 
@@ -153,7 +153,7 @@ fn tool_result_events(content: &Value) -> Vec<AgentEvent> {
             Some(AgentEvent::ToolResult {
                 id: block.get("tool_use_id")?.as_str()?.to_owned(),
                 is_error: block.get("is_error").and_then(Value::as_bool) == Some(true),
-                output: None,
+                output: block.get("content").and_then(tool_output_text),
                 diff: None,
             })
         })
@@ -424,10 +424,60 @@ pub(crate) fn read_history(
     Ok(history_events(&records(&path)?))
 }
 
+/// Deletes the chat `session_id` the CLI saved: its file, and the folder of the same name with
+/// what its subagents and long outputs left. Every project folder is looked in, as the CLI
+/// resolves links in the folder it names them after.
+pub(crate) fn delete_session(config_dir: &Path, session_id: &str) -> Result<(), HarnessError> {
+    if !valid_session_id(session_id) {
+        return Err(HarnessError::Protocol(format!(
+            "not a Claude Code chat id: {session_id}"
+        )));
+    }
+    let ignore_missing = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    let projects = match std::fs::read_dir(config_dir.join("projects")) {
+        Ok(projects) => projects,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for project in projects {
+        let project = project?.path();
+        let file = project.join(format!("{session_id}.jsonl"));
+        if file.is_file() {
+            ignore_missing(std::fs::remove_file(&file))?;
+            ignore_missing(std::fs::remove_dir_all(project.join(session_id)))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn deleting_a_chat_removes_its_file_and_folder_only() {
+        let config = tempfile::tempdir().unwrap();
+        let project = config.path().join("projects/-tmp-app");
+        std::fs::create_dir_all(project.join("one/subagents")).unwrap();
+        std::fs::create_dir_all(project.join("two")).unwrap();
+        for name in ["one.jsonl", "one/subagents/a.jsonl", "two.jsonl", "two/b", "one-more.jsonl"] {
+            std::fs::write(project.join(name), "{}").unwrap();
+        }
+        delete_session(config.path(), "one").unwrap();
+        assert!(!project.join("one.jsonl").exists() && !project.join("one").exists());
+        for kept in ["two.jsonl", "two/b", "one-more.jsonl"] {
+            assert!(project.join(kept).exists(), "{kept}");
+        }
+        delete_session(config.path(), "one").expect("already gone");
+        for id in ["", "../two", "*", "."] {
+            assert!(delete_session(config.path(), id).is_err(), "{id}");
+        }
+        assert!(project.join("two.jsonl").exists());
+    }
 
     fn write_session(config: &Path, cwd: &Path, id: &str, records: &[Value]) {
         let dir = project_dir(config, cwd);

@@ -1224,6 +1224,15 @@ impl AgentPanel {
                         }),
                     )
                 })
+                .entry(t!("Watch Live"), None, {
+                    let chat = id.to_string();
+                    move |window, cx| {
+                        window.dispatch_action(
+                            Box::new(crate::OpenChatLive { chat: chat.clone() }),
+                            cx,
+                        )
+                    }
+                })
                 .separator()
                 .entry(t!("Fork Chat"), None, {
                     let id = id.clone();

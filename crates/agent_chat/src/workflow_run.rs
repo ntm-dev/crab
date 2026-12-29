@@ -43,6 +43,134 @@ pub(crate) struct Drivers(Vec<Entity<Driver>>);
 
 impl Global for Drivers {}
 
+impl Drivers {
+    /// The runs carried out since the app started, with where each is saved, the last one first.
+    pub(crate) fn runs(cx: &App) -> Vec<(&Path, &Run)> {
+        cx.try_global::<Drivers>()
+            .into_iter()
+            .flat_map(|drivers| drivers.0.iter().rev())
+            .map(|driver| {
+                let driver = driver.read(cx);
+                (driver.run_path.as_path(), &driver.run)
+            })
+            .collect()
+    }
+}
+
+/// What a chat's worktree holds, kept as a commit.
+struct SavedWork {
+    commit: String,
+    /// Where the commit stays readable once the worktree is gone, for the files the task changed
+    /// (see `task_file_changes`).
+    repository: Option<PathBuf>,
+    head: Option<String>,
+}
+
+async fn save_work(
+    worktree: &Path,
+    chat: &str,
+    base: Option<&str>,
+    from_head: bool,
+) -> anyhow::Result<SavedWork> {
+    let message = "Result of a workflow task";
+    let commit = if from_head {
+        turn_history::snapshot_from_head(worktree, chat, message).await?
+    } else {
+        turn_history::snapshot_commit(worktree, chat, base, message).await?
+    };
+    Ok(SavedWork {
+        commit,
+        repository: turn_history::git_common_directory(worktree).await.log_err(),
+        head: turn_history::merged_head(worktree).await.log_err(),
+    })
+}
+
+/// What the tasks after one are told of it once its user went on in its chat: they need what it
+/// first reported as well as what changed since.
+fn later_summary(summary: &str, reply: &str) -> String {
+    if reply.is_empty() || summary == truncated(reply) {
+        return summary.to_string();
+    }
+    format!(
+        "{summary}\n\nThe user then went on with this task. What it reported last, which counts \
+         where the two differ:\n{}",
+        truncated(reply)
+    )
+}
+
+/// Gives done task `id` of the ended run saved at `run_path` what its chat, `session`, holds now
+/// as its result, and runs the tasks after it again.
+pub(crate) fn use_new_result(
+    workspace: &mut Workspace,
+    run_path: PathBuf,
+    id: String,
+    session: Entity<AgentSession>,
+    cx: &mut Context<Workspace>,
+) -> gpui::Task<anyhow::Result<()>> {
+    let reply = session.read(cx).last_reply(cx).unwrap_or_default();
+    let metadata = session.read(cx).metadata();
+    let (chat, worktree, base) = (
+        metadata.id.clone(),
+        metadata.cwd.clone(),
+        metadata.base_commit.clone(),
+    );
+    let project_root = metadata.project_root().to_path_buf();
+    let in_project = chat_roots(workspace.project(), cx).contains(&project_root);
+    let saving =
+        cx.background_spawn(
+            async move { save_work(&worktree, &chat, base.as_deref(), false).await },
+        );
+    cx.spawn(async move |workspace, cx| {
+        let work = saving.await?;
+        workspace.update(cx, |workspace, cx| {
+            let use_it = |run: &mut Run| {
+                let earlier = run
+                    .states
+                    .get(&id)
+                    .and_then(|state| state.result.clone())
+                    .unwrap_or_default();
+                let result = TaskResult {
+                    summary: later_summary(&earlier.summary, &reply),
+                    commit: work.commit,
+                    repository: work.repository.or(earlier.repository),
+                    head: work.head.or(earlier.head),
+                    ..earlier
+                };
+                run.use_result(&id, result)
+            };
+            let driver = cx.try_global::<Drivers>().and_then(|drivers| {
+                drivers
+                    .0
+                    .iter()
+                    .find(|driver| driver.read(cx).run_path == run_path)
+                    .cloned()
+            });
+            if let Some(driver) = driver {
+                return driver.update(cx, |driver, cx| {
+                    use_it(&mut driver.run)?;
+                    driver.advance(cx);
+                    anyhow::Ok(())
+                });
+            }
+            // The tasks start in the project of this window.
+            anyhow::ensure!(
+                in_project,
+                "open {} in this window first",
+                project_root.display()
+            );
+            let lock = RunLock::take(&run_path)?;
+            anyhow::ensure!(lock.is_some(), "the workflow is open in another Crab");
+            let mut run = Run::load(&run_path)?;
+            if let Some(message) = missing_agent(&run.workflow, cx) {
+                anyhow::bail!(message);
+            }
+            use_it(&mut run)?;
+            start_driver(workspace, run, run_path, lock, cx);
+            anyhow::Ok(())
+        })?
+    })
+}
+
 pub(crate) struct Driver {
     run: Run,
     run_path: PathBuf,
@@ -72,6 +200,9 @@ pub(crate) struct Driver {
     inbox: HashMap<String, Vec<String>>,
     /// How many turns each running task took to read its messages, at most [`MESSAGE_TURNS`].
     message_turns: HashMap<String, u32>,
+    /// The tasks whose turn ended while subagents they started still work in the background (see
+    /// [`Self::wait_for_subagents`]).
+    settling: HashMap<String, gpui::Task<()>>,
     /// What waits for the coordinator between its turns.
     coordinators: Coordinators,
     /// Removes the worktrees that are not needed once the run has ended.
@@ -81,6 +212,12 @@ pub(crate) struct Driver {
 
 /// The most extra turns a task takes to read messages, so tasks cannot keep each other going.
 const MESSAGE_TURNS: u32 = 3;
+
+/// How long an agent that waited for its subagents must do nothing before its task is done. Each
+/// one that ends gives the agent a turn of its own, whose first words can take seconds to come.
+const SETTLE_DELAY: Duration = Duration::from_secs(10);
+/// How often such an agent is looked at.
+const SETTLE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) fn show(workspace: &mut Workspace, message: String, cx: &mut Context<Workspace>) {
     workspace.show_toast(
@@ -825,6 +962,21 @@ pub(crate) fn run_workflow(
     start_new_run(workspace, run, cx);
 }
 
+/// Says which task of `workflow` names an agent that is not available, if one does.
+pub(crate) fn missing_agent(workflow: &orchestrator::Workflow, cx: &App) -> Option<String> {
+    let task = workflow
+        .tasks
+        .iter()
+        .find(|task| agent_for(task, cx).is_none())?;
+    Some(
+        t!(
+            "Task '{task}' names an agent that is not available.",
+            task = task.id.clone()
+        )
+        .to_string(),
+    )
+}
+
 /// Starts a run that has not been saved yet, after checking that every task's agent is
 /// available, and says so. Returns `None`, with a toast saying why, when an agent is missing.
 pub(crate) fn start_new_run(
@@ -836,21 +988,8 @@ pub(crate) fn start_new_run(
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|elapsed| elapsed.as_secs());
-    if let Some(task) = run
-        .workflow
-        .tasks
-        .iter()
-        .find(|task| agent_for(task, cx).is_none())
-    {
-        show(
-            workspace,
-            t!(
-                "Task '{task}' names an agent that is not available.",
-                task = task.id.clone()
-            )
-            .to_string(),
-            cx,
-        );
+    if let Some(message) = missing_agent(&run.workflow, cx) {
+        show(workspace, message, cx);
         return None;
     }
     let run_path = runs_directory().join(format!("{}.json", uuid::Uuid::new_v4()));
@@ -1082,25 +1221,7 @@ fn start_driver(
     let project = workspace.project().clone();
     let store = store_for(workspace, cx);
     let weak = cx.entity().downgrade();
-    let driver = cx.new(|_| Driver {
-        run,
-        run_path,
-        _lock: lock,
-        project,
-        store,
-        workspace: weak,
-        active: HashMap::default(),
-        chats: HashMap::default(),
-        in_scratch: None,
-        preparing: false,
-        snapshot_error: None,
-        conflicted: HashMap::default(),
-        inbox: HashMap::default(),
-        message_turns: HashMap::default(),
-        coordinators: Coordinators::default(),
-        cleaning: gpui::Task::ready(()),
-        _subscriptions: Vec::new(),
-    });
+    let driver = cx.new(|_| Driver::new(run, run_path, lock, project, store, weak));
     if !cx.has_global::<Drivers>() {
         cx.set_global(Drivers::default());
     }
@@ -1112,7 +1233,11 @@ fn start_driver(
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(REQUEST_INTERVAL).await;
-                if this.update(cx, |this, cx| this.answer_requests(cx)).is_err() {
+                let looked = this.update(cx, |this, cx| {
+                    this.answer_requests(cx);
+                    this.start_due(cx);
+                });
+                if looked.is_err() {
                     break;
                 }
             }
@@ -1126,6 +1251,36 @@ fn start_driver(
 const REQUEST_INTERVAL: Duration = Duration::from_secs(2);
 
 impl Driver {
+    fn new(
+        run: Run,
+        run_path: PathBuf,
+        lock: Option<RunLock>,
+        project: Entity<Project>,
+        store: Entity<AgentStore>,
+        workspace: WeakEntity<Workspace>,
+    ) -> Self {
+        Self {
+            run,
+            run_path,
+            _lock: lock,
+            project,
+            store,
+            workspace,
+            active: HashMap::default(),
+            chats: HashMap::default(),
+            in_scratch: None,
+            preparing: false,
+            snapshot_error: None,
+            conflicted: HashMap::default(),
+            inbox: HashMap::default(),
+            message_turns: HashMap::default(),
+            settling: HashMap::default(),
+            coordinators: Coordinators::default(),
+            cleaning: gpui::Task::ready(()),
+            _subscriptions: Vec::new(),
+        }
+    }
+
     /// Where the run is saved.
     pub(crate) fn run_path(&self) -> &Path {
         &self.run_path
@@ -1170,6 +1325,7 @@ impl Driver {
         self.active.clear();
         self.inbox.clear();
         self.message_turns.clear();
+        self.settling.clear();
         self.coordinators = Coordinators::default();
         for session in running {
             session.update(cx, |session, cx| session.stop(cx));
@@ -1218,12 +1374,19 @@ impl Driver {
             self.save(cx);
             return;
         }
-        if !self.run.ready().is_empty() && self.needs_preparing() {
+        // A task that waits for its time is started by `start_due`. Preparing waits for it too: the
+        // files are copied as they are when the first task starts.
+        let due: Vec<TaskSpec> = self
+            .run
+            .due(orchestrator::now_ms())
+            .into_iter()
+            .cloned()
+            .collect();
+        if !due.is_empty() && self.needs_preparing() {
             self.prepare(cx);
             return;
         }
-        let ready: Vec<TaskSpec> = self.run.ready().into_iter().cloned().collect();
-        for task in ready {
+        for task in due {
             if self.run.start(&task.id).is_ok() {
                 self.launch(task, cx);
             }
@@ -1233,6 +1396,15 @@ impl Driver {
             // One toast at a time: this one replaces a failure's, so it says why itself.
             self.toast(ended_message(&self.run), cx);
             self.clean_up(cx);
+        }
+    }
+
+    /// Starts the tasks whose time has come since the last look. The clock is looked at now and
+    /// then rather than slept towards, so a computer that slept does not start them late.
+    fn start_due(&mut self, cx: &mut Context<Self>) {
+        if !self.run.stopped && !self.preparing && !self.run.due(orchestrator::now_ms()).is_empty()
+        {
+            self.advance(cx);
         }
     }
 
@@ -1464,6 +1636,7 @@ impl Driver {
         for task in end_what_it_added(&mut self.run, id) {
             // Its chat stopping must not count as a failure of its own.
             self.active.remove(&task);
+            self.settling.remove(&task);
             self.inbox.remove(&task);
             self.message_turns.remove(&task);
             if let Some(session) = self.chats.get(&task).cloned() {
@@ -1692,14 +1865,21 @@ impl Driver {
         cx: &mut Context<Self>,
     ) {
         let id = task.id;
-        let watched = session.clone();
-        self.active.insert(id.clone(), session.entity_id());
         self.chats.insert(id.clone(), session.clone());
         let chat_id = session.read(cx).metadata().id.clone();
         self.run.set_chat(&id, chat_id).log_err();
         self.run.set_prompt(&id, prompt.clone()).log_err();
         self.save(cx);
-        let subscription = cx.subscribe(&session, move |this, _, event: &SessionEvent, cx| {
+        self.follow(id, &session, cx);
+        session.update(cx, |session, cx| session.send_message(prompt, cx));
+    }
+
+    fn follow(&mut self, id: String, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
+        let watched = session.clone();
+        self.active.insert(id.clone(), session.entity_id());
+        self.settling.remove(&id);
+        session.update(cx, |session, _| session.take_subagent_watch());
+        let subscription = cx.subscribe(session, move |this, _, event: &SessionEvent, cx| {
             if this.active.get(&id) != Some(&watched.entity_id()) {
                 return;
             }
@@ -1716,13 +1896,65 @@ impl Driver {
                         .unwrap_or_else(|| "the agent stopped with an error".into());
                     this.fail(&id, error, cx)
                 }
-                SessionEvent::Finished { errored: false } => this.turn_ended(&id, &watched, cx),
+                SessionEvent::Finished { errored: false } => {
+                    if this.settling.contains_key(&id) {
+                        return;
+                    }
+                    if watched.read(cx).subagent_watch().started {
+                        this.wait_for_subagents(id.clone(), watched.clone(), cx);
+                    } else {
+                        this.turn_ended(&id, &watched, cx);
+                    }
+                }
                 SessionEvent::Stopped => this.fail(&id, "stopped by the user".into(), cx),
                 _ => {}
             }
         });
         self._subscriptions.push(subscription);
-        session.update(cx, |session, cx| session.send_message(prompt, cx));
+    }
+
+    /// The turn of task `id` ended, but its agent started subagents in the background. What they
+    /// do is part of the task, and the agent goes on when they report back, so the turn counts as
+    /// ended only once all of them did and the agent has nothing more to say. One that ended just
+    /// before the turn did has yet to report back too.
+    fn wait_for_subagents(
+        &mut self,
+        id: String,
+        session: Entity<AgentSession>,
+        cx: &mut Context<Self>,
+    ) {
+        let waiting = cx.spawn({
+            let id = id.clone();
+            async move |this, cx| {
+                let mut quiet = Duration::ZERO;
+                while quiet < SETTLE_DELAY {
+                    cx.background_executor().timer(SETTLE_INTERVAL).await;
+                    let is_at_work = session.read_with(cx, |session, _| {
+                        session.is_working() || session.has_background_subagents()
+                    });
+                    quiet = if is_at_work {
+                        Duration::ZERO
+                    } else {
+                        quiet + SETTLE_INTERVAL
+                    };
+                }
+                this.update(cx, |this, cx| {
+                    this.settling.remove(&id);
+                    if this.active.get(&id) != Some(&session.entity_id()) {
+                        return;
+                    }
+                    let watch = session.update(cx, |session, _| session.take_subagent_watch());
+                    if watch.cut_off {
+                        let error = "the agent stopped before its subagents were done";
+                        this.fail(&id, error.into(), cx);
+                    } else {
+                        this.turn_ended(&id, &session, cx);
+                    }
+                })
+                .log_err();
+            }
+        });
+        self.settling.insert(id, waiting);
     }
 
     /// A turn of task `id` ended well. Messages left for it while it worked are given to it in
@@ -1780,33 +2012,23 @@ impl Driver {
                 "conflict markers are left in {}",
                 left.join(", ")
             );
-            let message = "Result of a workflow task";
-            let commit = if from_head {
-                turn_history::snapshot_from_head(&worktree, &session_id, message).await?
-            } else {
-                turn_history::snapshot_commit(&worktree, &session_id, base.as_deref(), message)
-                    .await?
-            };
-            // Where both commits stay readable once the worktree is gone, for the files the
-            // task changed (see `task_file_changes`).
-            let repository = turn_history::git_common_directory(&worktree).await.log_err();
-            let head = turn_history::merged_head(&worktree).await.log_err();
-            anyhow::Ok((commit, base, repository, head))
+            let work = save_work(&worktree, &session_id, base.as_deref(), from_head).await?;
+            anyhow::Ok((work, base))
         });
         cx.spawn(async move |this, cx| {
             let saved = saving.await;
             this.update(cx, |this, cx| match saved {
-                Ok((commit, base, repository, head)) => {
+                Ok((work, base)) => {
                     this.run
                         .set_result(
                             &id,
                             TaskResult {
-                                commit,
+                                commit: work.commit,
                                 summary,
                                 stop,
                                 base,
-                                repository,
-                                head,
+                                repository: work.repository,
+                                head: work.head,
                             },
                         )
                         .log_err();
@@ -1824,6 +2046,7 @@ impl Driver {
 
     fn fail(&mut self, id: &str, error: String, cx: &mut Context<Self>) {
         self.active.remove(id);
+        self.settling.remove(id);
         self.inbox.remove(id);
         self.message_turns.remove(id);
         // The files left with conflict markers were those of the worktree it failed in.
@@ -2019,6 +2242,15 @@ impl Render for StatusModal {
                     .and_then(|state| state.error.clone())
                     .map(|error| format!(" — {error}"))
                     .unwrap_or_default();
+                let now = orchestrator::now_ms();
+                let status = match run.starts_later(&task.id, now) {
+                    Some(at) if matches!(self.source, StatusSource::Live(_)) => t!(
+                        "starts at {time}",
+                        time = orchestrator::schedule::clock_label(at, now)
+                    )
+                    .to_string(),
+                    _ => status_label(status),
+                };
                 let row = div()
                     .id(("workflow-task", index))
                     .flex()
@@ -2031,7 +2263,7 @@ impl Render for StatusModal {
                         div()
                             .flex_1()
                             .text_color(colors.text_muted)
-                            .child(format!("{}{detail}", status_label(status))),
+                            .child(format!("{status}{detail}")),
                     );
                 match chat {
                     Some(chat) => {
@@ -2075,7 +2307,170 @@ impl Render for StatusModal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::tests::{end_process, feed_between_turns, feed_events, new_global_store};
+    use agent_harness::{AgentEvent, BackgroundTaskInfo, BackgroundTaskKind, DoneStatus};
+    use gpui::TestAppContext;
     use orchestrator::{Diagram, STOPPED_ERROR};
+
+    fn background(kind: BackgroundTaskKind, ids: &[&str]) -> AgentEvent {
+        AgentEvent::BackgroundTasksChanged {
+            tasks: ids
+                .iter()
+                .map(|id| BackgroundTaskInfo {
+                    task_id: id.to_string(),
+                    kind,
+                    description: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn says(text: &str) -> AgentEvent {
+        AgentEvent::TextDelta { text: text.into() }
+    }
+
+    fn turn_done() -> AgentEvent {
+        AgentEvent::Done {
+            status: DoneStatus::Completed,
+            result: None,
+            error: None,
+            session_id: None,
+        }
+    }
+
+    /// A driver that follows the chat of its only task, "a", which is running.
+    async fn followed(
+        directory: &Path,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Driver>, Entity<AgentSession>) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let store = new_global_store(directory, cx);
+        let project = Project::test(project::FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.to_path_buf(), cx)
+        });
+        let mut diagram = Diagram::new("Release");
+        diagram.add_node("a", 0., 0.);
+        diagram.nodes[0].prompt = "Do it".into();
+        let mut run = Run::new(diagram.to_workflow().unwrap()).unwrap();
+        run.start("a").unwrap();
+        let run_path = directory.join("run.json");
+        let driver = cx.new(|_| {
+            Driver::new(run, run_path, None, project, store, WeakEntity::new_invalid())
+        });
+        driver.update(cx, |driver, cx| driver.follow("a".into(), &session, cx));
+        (driver, session)
+    }
+
+    fn is_active(driver: &Entity<Driver>, cx: &mut TestAppContext) -> bool {
+        cx.run_until_parked();
+        driver.read_with(cx, |driver, _| driver.active.contains_key("a"))
+    }
+
+    #[gpui::test]
+    async fn a_task_waits_for_the_subagents_it_left_in_the_background(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = followed(directory.path(), cx).await;
+        let subagents = |ids: &[&str]| background(BackgroundTaskKind::Agent, ids);
+
+        feed_events(
+            &session,
+            vec![says("Started two."), subagents(&["one", "two"]), turn_done()],
+            cx,
+        );
+        cx.executor().advance_clock(SETTLE_DELAY * 6);
+        assert!(is_active(&driver, cx), "both still work");
+
+        feed_events(
+            &session,
+            vec![subagents(&["two"]), says("One is back."), turn_done()],
+            cx,
+        );
+        cx.executor().advance_clock(SETTLE_DELAY * 2);
+        assert!(is_active(&driver, cx), "the second still works");
+
+        feed_between_turns(&session, vec![subagents(&[])], cx);
+        cx.executor().advance_clock(SETTLE_DELAY / 2);
+        assert!(is_active(&driver, cx), "the agent has yet to hear of it");
+        feed_events(&session, vec![says("Two is back.")], cx);
+        cx.executor().advance_clock(SETTLE_DELAY * 2);
+        assert!(is_active(&driver, cx), "the agent is at work on it");
+        let cost = AgentEvent::Cost {
+            total_micro_usd: 19_366,
+        };
+        feed_events(&session, vec![cost, turn_done()], cx);
+        cx.executor().advance_clock(SETTLE_DELAY + SETTLE_INTERVAL);
+        assert!(!is_active(&driver, cx), "nothing is left to wait for");
+        driver.read_with(cx, |driver, _| {
+            assert_eq!(driver.run.spent_by("a").micro_usd, 19_366);
+            assert!(driver.settling.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn a_task_whose_subagents_end_without_a_word_is_done_all_the_same(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = followed(directory.path(), cx).await;
+        let one = background(BackgroundTaskKind::Agent, &["one"]);
+        feed_events(&session, vec![says("Started."), one, turn_done()], cx);
+        cx.executor().advance_clock(SETTLE_DELAY);
+        assert!(is_active(&driver, cx));
+        let none = background(BackgroundTaskKind::Agent, &[]);
+        feed_between_turns(&session, vec![none], cx);
+        cx.executor().advance_clock(SETTLE_DELAY + SETTLE_INTERVAL);
+        assert!(!is_active(&driver, cx));
+    }
+
+    #[gpui::test]
+    async fn a_subagent_that_ends_just_before_the_turn_is_still_heard_of(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = followed(directory.path(), cx).await;
+        let subagents = |ids: &[&str]| background(BackgroundTaskKind::Agent, ids);
+        feed_events(
+            &session,
+            vec![
+                says("I will report."),
+                subagents(&["one"]),
+                subagents(&[]),
+                turn_done(),
+            ],
+            cx,
+        );
+        cx.executor().advance_clock(SETTLE_DELAY / 2);
+        assert!(is_active(&driver, cx), "its report is on the way");
+        feed_events(&session, vec![says("It says hi."), turn_done()], cx);
+        cx.executor().advance_clock(SETTLE_DELAY + SETTLE_INTERVAL);
+        assert!(!is_active(&driver, cx));
+    }
+
+    #[gpui::test]
+    async fn a_task_whose_agent_dies_before_its_subagents_are_done_fails(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = followed(directory.path(), cx).await;
+        let one = background(BackgroundTaskKind::Agent, &["one"]);
+        feed_events(&session, vec![says("Started."), one, turn_done()], cx);
+        end_process(&session, cx);
+        cx.executor().advance_clock(SETTLE_DELAY + SETTLE_INTERVAL);
+        assert!(!is_active(&driver, cx));
+        driver.read_with(cx, |driver, _| {
+            let error = driver.run.states["a"].error.as_deref();
+            assert_eq!(error, Some("the agent stopped before its subagents were done"));
+        });
+    }
+
+    #[gpui::test]
+    async fn a_task_does_not_wait_for_a_server_it_left_running(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = followed(directory.path(), cx).await;
+        let server = background(BackgroundTaskKind::Shell, &["server"]);
+        feed_events(&session, vec![says("It runs."), server, turn_done()], cx);
+        assert!(!is_active(&driver, cx));
+    }
 
     #[test]
     fn a_run_is_held_for_as_long_as_it_is_open() {
@@ -2143,6 +2538,14 @@ mod tests {
             .unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_later_reply_is_added_to_what_the_task_first_reported() {
+        assert_eq!(later_summary("Wrote it.", "Wrote it."), "Wrote it.");
+        assert_eq!(later_summary("Wrote it.", ""), "Wrote it.");
+        let later = later_summary("Wrote it.", "Renamed the endpoint.");
+        assert!(later.starts_with("Wrote it.") && later.ends_with("Renamed the endpoint."));
     }
 
     #[test]
@@ -2441,6 +2844,8 @@ mod tests {
             coordinator: false,
             integrator: false,
             settings: TaskSettings::default(),
+            start: None,
+            waits: Default::default(),
         }
     }
 

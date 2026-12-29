@@ -58,6 +58,8 @@ pub struct DiagramSummary {
     pub id: String,
     pub title: String,
     pub node_count: usize,
+    /// See [`Diagram::timed_nodes`].
+    pub timed_nodes: usize,
     pub modified: SystemTime,
     /// When the diagram was made, if it says (see [`Diagram::created`]).
     pub created: Option<SystemTime>,
@@ -119,6 +121,7 @@ impl DiagramStore {
             let loaded = read.and_then(|diagram| {
                 let modified = entry.metadata()?.modified()?;
                 Ok(DiagramSummary {
+                    timed_nodes: diagram.timed_nodes(),
                     id: diagram.id,
                     title: diagram.title,
                     node_count: diagram.nodes.len(),
@@ -190,12 +193,19 @@ impl DiagramStore {
         self.save_new(copy)
     }
 
-    /// Deletes the diagram's file. Its [`Self::scratchpad`] stays: tasks of its runs may still have
-    /// work there, so whoever deletes the runs decides. Deleting a diagram that is already gone is
-    /// fine.
+    /// When the diagrams here run by themselves.
+    pub fn schedules(&self) -> crate::schedule::ScheduleStore {
+        crate::schedule::ScheduleStore::new(&self.directory)
+    }
+
+    /// Deletes the diagram's file, and its schedule. Its [`Self::scratchpad`] stays: tasks of its
+    /// runs may still have work there, so whoever deletes the runs decides. Deleting a diagram that
+    /// is already gone is fine.
     pub fn delete(&self, id: &str) -> Result<()> {
         let _writing = write_lock();
-        match std::fs::remove_file(self.path(id)?) {
+        let path = self.path(id)?;
+        self.schedules().remove(id)?;
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error).with_context(|| format!("cannot delete diagram {id}")),

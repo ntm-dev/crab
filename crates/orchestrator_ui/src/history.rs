@@ -8,6 +8,7 @@
 //! are what gets saved. Only the viewport is shared, so panning stays where it was.
 
 use crate::{
+    activity::{ActivityPanel, Scope},
     chrome::{self, TabLook},
     run::node_status,
     run_status::running_icon,
@@ -37,16 +38,24 @@ const TASK_TAB_PADDING: f32 = 2.;
 pub(crate) enum TaskTab {
     #[default]
     Result,
+    /// What the task's agent did (see [`crate::activity`]).
+    Activity,
     Prompt,
     Tries,
 }
 
 impl TaskTab {
-    const ALL: [TaskTab; 3] = [TaskTab::Result, TaskTab::Prompt, TaskTab::Tries];
+    const ALL: [TaskTab; 4] = [
+        TaskTab::Result,
+        TaskTab::Activity,
+        TaskTab::Prompt,
+        TaskTab::Tries,
+    ];
 
     fn key(self) -> &'static str {
         match self {
             TaskTab::Result => "result",
+            TaskTab::Activity => "activity",
             TaskTab::Prompt => "prompt",
             TaskTab::Tries => "tries",
         }
@@ -55,7 +64,8 @@ impl TaskTab {
     fn label(self) -> SharedString {
         match self {
             TaskTab::Result => t!("Result"),
-            TaskTab::Prompt => t!("Prompt sent"),
+            TaskTab::Activity => t!("Activity"),
+            TaskTab::Prompt => t!("Sent"),
             TaskTab::Tries => t!("Tries"),
         }
     }
@@ -219,6 +229,7 @@ impl DiagramView {
         self.editing.picker = None;
         self.editing.icon_grid = None;
         self.editing.settings_open = false;
+        self.close_schedule();
         self.clear_message(cx);
         self.select(None, cx);
         self.show_run(handle, cx);
@@ -237,6 +248,25 @@ impl DiagramView {
             None => self.clear_run(cx),
         }
         cx.notify();
+    }
+
+    /// Shows the run of the diagram that is going on, if another view, another window or the
+    /// diagram's schedule started it. While a past run is looked at, it is shown after that.
+    pub(crate) fn pick_up_live_run(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = agent_chat::live_run_of_diagram(&self.diagram.id, cx) else {
+            return;
+        };
+        let shown = match &self.running.viewing {
+            Some(viewing) => viewing.previous.as_ref(),
+            None => self.run_handle(),
+        };
+        if shown.is_some_and(|shown| shown.is_live() && shown.path() == live.path()) {
+            return;
+        }
+        match &mut self.running.viewing {
+            Some(viewing) => viewing.previous = Some(live),
+            None => self.show_run(live, cx),
+        }
     }
 
     /// Whether a past run is being looked at, so nothing can be edited.
@@ -561,6 +591,14 @@ impl DiagramView {
                     )
                 }))
                 .children(self.render_changed_files(id, palette, cx)),
+            TaskTab::Activity => v_flex().map(|this| match &self.running.activity {
+                Some((_, panel)) => this.child(panel.clone()),
+                None => this.child(
+                    Label::new(t!("The task has no chat yet"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                ),
+            }),
             TaskTab::Prompt => {
                 let prompt = state
                     .tries
@@ -653,6 +691,24 @@ impl DiagramView {
                 )
                 .child(body),
         )
+    }
+
+    /// Follows what the chat of the selected node's task does, while that is what is shown.
+    pub(crate) fn sync_activity(&mut self, cx: &mut Context<Self>) {
+        let chat = self
+            .selected()
+            .filter(|_| self.running.task_tab == TaskTab::Activity)
+            .and_then(|id| self.run_handle()?.run(cx).states.get(id)?.chat.clone());
+        let shown = self.running.activity.as_ref().map(|(chat, _)| chat);
+        if shown == chat.as_ref() {
+            return;
+        }
+        self.running.activity = chat.and_then(|chat| {
+            let workspace = self.workspace.clone()?;
+            let feed = self.running.activity_feed(&workspace, &chat, cx)?;
+            let panel = cx.new(|cx| ActivityPanel::new(feed, Scope::Everyone, true, workspace, cx));
+            Some((chat, panel))
+        });
     }
 
     /// Reads the selected node's result as markdown, once per text.
@@ -811,7 +867,20 @@ fn result_style(window: &Window, cx: &App) -> MarkdownStyle {
 
 /// Text to read in a frame like the inspector's fields: past [`RESULT_MAX_HEIGHT`] it scrolls,
 /// with a scrollbar over its right edge.
-fn text_box(
+pub(crate) fn text_box(
+    id: &'static str,
+    scroll: &ScrollHandle,
+    text: impl IntoElement,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    text_box_up_to(RESULT_MAX_HEIGHT, id, scroll, text, palette, window, cx)
+}
+
+/// [`text_box`] that scrolls past `height` pixels.
+pub(crate) fn text_box_up_to(
+    height: f32,
     id: &'static str,
     scroll: &ScrollHandle,
     text: impl IntoElement,
@@ -831,7 +900,7 @@ fn text_box(
                 .child(
                     div()
                         .id(id)
-                        .max_h(px(RESULT_MAX_HEIGHT))
+                        .max_h(px(height))
                         .p(px(INSPECTOR_FIELD_PADDING))
                         // The text stops short of the scrollbar, drawn over the right edge.
                         .pr(px(SCROLLBAR_ROOM))

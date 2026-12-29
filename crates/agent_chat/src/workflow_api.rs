@@ -10,7 +10,7 @@ use crate::{
     turn_history,
     workflow_run::{
         Driver, Drivers, RunsInUse, StatusSource, agent_id, agent_named, forget_runs, live_driver,
-        runs_directory, show, start_new_run,
+        missing_agent, runs_directory, show, start_new_run,
     },
     workflow_worktrees::{Outcome, Scope, Unsaved, chats_to_clean, remove_worktrees, worktrees_of},
 };
@@ -287,9 +287,6 @@ pub fn open_task_chat(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> bool {
-    if !agent_chat_enabled(cx) {
-        return false;
-    }
     let Some(chat) = handle
         .run(cx)
         .states
@@ -298,8 +295,21 @@ pub fn open_task_chat(
     else {
         return false;
     };
+    open_chat_by_id(workspace, &chat, window, cx)
+}
+
+/// Opens chat `chat`. Returns whether agent chat is on, without which there are no chats.
+pub fn open_chat_by_id(
+    workspace: &mut Workspace,
+    chat: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    if !agent_chat_enabled(cx) {
+        return false;
+    }
     let store = store_for(workspace, cx);
-    let opening = store.update(cx, |store, cx| store.open_session(&chat, cx));
+    let opening = store.update(cx, |store, cx| store.open_session(chat, cx));
     cx.spawn_in(window, async move |workspace, cx| {
         let session = opening.await?;
         workspace.update_in(cx, |workspace, window, cx| {
@@ -446,6 +456,9 @@ pub(crate) async fn delete_saved_runs(
                     .sessions_metadata()
                     .any(|metadata| metadata.id == *chat)
             });
+            if crate::workflow_sessions::is_on(cx) {
+                store.delete_agent_sessions_of(&ids, cx);
+            }
             for chat in &ids {
                 store.delete_session(chat, cx);
             }
@@ -700,6 +713,24 @@ pub fn diagram_is_running(diagram_id: &str, cx: &App) -> bool {
     .is_some()
 }
 
+/// The run of diagram `diagram_id` that is being carried out and has tasks left, whoever started
+/// it. Reads no file.
+pub fn live_run_of_diagram(diagram_id: &str, cx: &App) -> Option<RunHandle> {
+    let source = run_source(diagram_id);
+    live_driver(cx, |run| {
+        run.source.as_deref() == Some(source.as_str()) && !run.is_finished()
+    })
+    .map(|driver| RunHandle::live(driver, cx))
+}
+
+/// Why [`run_diagram`] would refuse a valid `workflow`, if it would.
+pub fn why_not_run(workflow: &Workflow, cx: &App) -> Option<String> {
+    if !agent_chat_enabled(cx) {
+        return Some(t!("Turn on Agent Chat to run a workflow.").to_string());
+    }
+    missing_agent(workflow, cx)
+}
+
 /// Calls `changed` when a run starts, and whenever one being carried out saves its progress.
 pub fn observe_live_runs<V: 'static>(
     cx: &mut Context<V>,
@@ -918,6 +949,8 @@ mod tests {
             coordinator: false,
             integrator: false,
             settings: Default::default(),
+            start: None,
+            waits: Default::default(),
         }
     }
 

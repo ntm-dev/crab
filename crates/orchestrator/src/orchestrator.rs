@@ -13,7 +13,9 @@ pub mod diagram;
 pub mod diagram_store;
 mod mcp;
 mod node_task;
+pub mod schedule;
 
+pub use schedule::{TaskStart, TimeOfDay};
 pub use diagram::{
     Diagram, DiagramError, DiagramSettings, Edge, EdgeKind, LayoutAlign, MAX_NODE_HEIGHT, MAX_NODE_WIDTH, MIN_NODE_HEIGHT,
     MIN_NODE_WIDTH, Node, Side, Viewport, is_valid_color,
@@ -78,6 +80,14 @@ pub struct TaskSpec {
     /// How the task's chat runs.
     #[serde(default, skip_serializing_if = "TaskSettings::is_empty")]
     pub settings: TaskSettings,
+    /// When it starts once the tasks it waits for let it: `start = { after_minutes = 10 }` or
+    /// `start = { at = "09:30" }`. Right away when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<TaskStart>,
+    /// Minutes to wait once a task it waits for has ended, by that task's id:
+    /// `waits = { api = 60 }`. [`Self::start`] counts from the end of the longest of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waits: BTreeMap<String, u32>,
 }
 
 impl TaskSpec {
@@ -274,6 +284,28 @@ impl Workflow {
                 task.id
             );
             ensure!(ids.insert(task.id.as_str()), "task id `{}` is used twice", task.id);
+            let own_wait = match task.start {
+                Some(TaskStart::AfterMinutes(minutes)) => Some(minutes),
+                _ => None,
+            };
+            ensure!(
+                own_wait
+                    .iter()
+                    .chain(task.waits.values())
+                    .all(|minutes| *minutes <= schedule::MAX_WAIT_MINUTES),
+                "task `{}` waits longer than a week",
+                task.id
+            );
+            if let Some(stranger) = task
+                .waits
+                .keys()
+                .find(|earlier| !task.waits_for().any(|waited| waited == *earlier))
+            {
+                bail!(
+                    "task `{}` has a wait after `{stranger}`, which it does not depend on",
+                    task.id
+                );
+            }
         }
         for task in &self.tasks {
             for dependency in task.waits_for() {
@@ -537,6 +569,11 @@ pub struct TaskState {
     /// Every start of the task, the first one first: retries and loop rounds each add one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tries: Vec<Try>,
+    /// For a task with a [`TaskSpec::start`] or [`TaskSpec::waits`], once it is ready: when it
+    /// starts, in milliseconds since the Unix epoch. It stays when the task is tried again, which
+    /// it is right away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<u64>,
 }
 
 /// What an agent used: tokens read and written, and what that cost.
@@ -730,11 +767,12 @@ impl Run {
                         chat: None,
                         result: None,
                         tries: Vec::new(),
+                        start_at: None,
                     },
                 )
             })
             .collect();
-        Ok(Self {
+        let mut run = Self {
             workflow,
             states,
             source: None,
@@ -748,7 +786,40 @@ impl Run {
             note: None,
             added_by: BTreeMap::new(),
             reported: BTreeSet::new(),
-        })
+        };
+        run.set_start_times();
+        Ok(run)
+    }
+
+    /// Decides when each ready task with a [`TaskSpec::start`] or [`TaskSpec::waits`] starts,
+    /// where that is not decided.
+    fn set_start_times(&mut self) {
+        let now = now_ms();
+        let run_started = self.started_at.map_or(now, |seconds| seconds * 1000);
+        for task in &self.workflow.tasks {
+            if task.start.is_none() && task.waits.is_empty() {
+                continue;
+            }
+            // Each wait counts from the end of its own task, which may be long before the last
+            // task ended and made this one ready.
+            let waited = task
+                .waits
+                .iter()
+                .filter_map(|(earlier, minutes)| {
+                    let ended = self.states.get(earlier)?.tries.last()?.ended_at?;
+                    Some(ended.saturating_add(u64::from(*minutes) * schedule::MINUTE_MS))
+                })
+                .fold(now, u64::max);
+            if let Some(state) = self.states.get_mut(&task.id)
+                && state.status == Status::Ready
+                && state.start_at.is_none()
+            {
+                let start_at = task.start.map_or(waited, |start| {
+                    start.starts_at(waited, run_started, &chrono::Local)
+                });
+                state.start_at = Some(start_at.max(waited));
+            }
+        }
     }
 
     /// Ends the run: the tasks running or about to start fail with [`STOPPED_ERROR`], and no
@@ -831,6 +902,7 @@ impl Run {
                 state.status = Status::Blocked;
                 state.attempts = 0;
                 state.error = None;
+                state.start_at = None;
             }
         }
         let inner: Vec<String> = self
@@ -885,9 +957,29 @@ impl Run {
                 state.status = Status::Ready;
             }
         }
+        self.set_start_times();
     }
 
-    /// The tasks that may start now, in the order the workflow lists them.
+    /// The ready tasks whose time to start has come at `now`, in milliseconds since the Unix
+    /// epoch.
+    pub fn due(&self, now: u64) -> Vec<&TaskSpec> {
+        self.ready()
+            .into_iter()
+            .filter(|task| self.starts_later(&task.id, now).is_none())
+            .collect()
+    }
+
+    /// When ready task `id` starts, if that is after `now`; both in milliseconds since the Unix
+    /// epoch.
+    pub fn starts_later(&self, id: &str, now: u64) -> Option<u64> {
+        let state = self.states.get(id)?;
+        state
+            .start_at
+            .filter(|at| state.status == Status::Ready && *at > now)
+    }
+
+    /// The tasks that may start now, or at the time they are to (see [`Self::due`]), in the order
+    /// the workflow lists them.
     pub fn ready(&self) -> Vec<&TaskSpec> {
         self.workflow
             .tasks
@@ -936,9 +1028,11 @@ impl Run {
                 chat: None,
                 result: None,
                 tries: Vec::new(),
+                start_at: None,
             },
         );
         self.workflow = workflow;
+        self.set_start_times();
         Ok(())
     }
 
@@ -1142,6 +1236,71 @@ impl Run {
         Ok(())
     }
 
+    /// The tasks that wait for task `id`, directly or through others, in the order the workflow
+    /// lists them.
+    pub fn tasks_after(&self, id: &str) -> Vec<&str> {
+        self.workflow
+            .tasks
+            .iter()
+            .map(|task| task.id.as_str())
+            .filter(|other| *other != id && self.workflow.waits_on(other, id))
+            .collect()
+    }
+
+    /// Whether [`Self::use_result`] may give done task `id` another result; the error says why
+    /// not. A coordinator, and a task it added, may not: what the coordinator made of the results
+    /// was decided in turns that are over.
+    pub fn may_use_result(&self, id: &str) -> Result<()> {
+        self.spec(id)?;
+        let status = self.status(id);
+        ensure!(
+            status == Some(Status::Done),
+            "task `{id}` is {status:?}, not done"
+        );
+        ensure!(self.is_finished(), "the run has not ended");
+        let coordinator = self.workflow.coordinator();
+        ensure!(
+            coordinator != Some(id) && !self.added_by.contains_key(id),
+            "task `{id}` is the coordinator or was added by it"
+        );
+        ensure!(
+            coordinator.is_none_or(|coordinator| !self.workflow.waits_on(coordinator, id)),
+            "the coordinator runs after task `{id}`"
+        );
+        Ok(())
+    }
+
+    /// Gives task `id` of a run that ended another `result`, and has every task after it run
+    /// again as if it never had. Returns how many those are. The loops going back from them count
+    /// afresh; one going back from `id` itself is not entered again.
+    pub fn use_result(&mut self, id: &str, result: TaskResult) -> Result<usize> {
+        self.may_use_result(id)?;
+        let after: Vec<String> = self
+            .tasks_after(id)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        self.states.get_mut(id).context("unknown task")?.result = Some(result);
+        if after.is_empty() {
+            return Ok(0);
+        }
+        for task in &after {
+            self.looped.remove(task);
+            if let Some(state) = self.states.get_mut(task) {
+                state.status = Status::Blocked;
+                state.attempts = 0;
+                state.error = None;
+                state.result = None;
+                state.start_at = None;
+            }
+        }
+        self.stopped = false;
+        self.ended_at = None;
+        self.free_blocked();
+        self.note_end();
+        Ok(after.len())
+    }
+
     /// The results of the tasks `id` waits for, in the order it lists them. Tasks without a
     /// result (they left nothing, or are not done) are skipped.
     pub fn dependency_results(&self, id: &str) -> Vec<(&str, &TaskResult)> {
@@ -1298,6 +1457,33 @@ impl Run {
         }
     }
 
+    /// When the first of the tasks waiting for their time at `now` starts; both in milliseconds
+    /// since the Unix epoch.
+    pub fn next_timed_start(&self, now: u64) -> Option<u64> {
+        self.states
+            .keys()
+            .filter_map(|id| self.starts_later(id, now))
+            .min()
+    }
+
+    /// How many tasks with a [`TaskSpec::start`] or [`TaskSpec::waits`] have yet to start at
+    /// `now`: those waiting for their time, and those that will once the tasks before them end.
+    pub fn timed_to_start(&self, now: u64) -> usize {
+        let stuck = self.stuck();
+        self.workflow
+            .tasks
+            .iter()
+            .filter(|task| match self.status(&task.id) {
+                Some(Status::Ready) => self.starts_later(&task.id, now).is_some(),
+                Some(Status::Blocked) => {
+                    (task.start.is_some() || !task.waits.is_empty())
+                        && !stuck.contains(&task.id.as_str())
+                }
+                _ => false,
+            })
+            .count()
+    }
+
     /// Blocked tasks that can never start: something they need to succeed failed or never
     /// starts, or something they run after never starts. A failure alone does not hold back a
     /// task that runs after it, and the integrator goes on without those that never start.
@@ -1407,6 +1593,89 @@ depends_on = ["api", "ui"]
 
     fn ready_ids(run: &Run) -> Vec<&str> {
         run.ready().iter().map(|task| task.id.as_str()).collect()
+    }
+
+    fn left(commit: &str) -> TaskResult {
+        TaskResult {
+            commit: commit.into(),
+            ..TaskResult::default()
+        }
+    }
+
+    fn do_task(run: &mut Run, id: &str, commit: &str) {
+        run.start(id).unwrap();
+        run.set_result(id, left(commit)).unwrap();
+        run.finish(id).unwrap();
+    }
+
+    #[test]
+    fn a_new_result_has_only_the_tasks_after_it_run_again() {
+        let mut run = run();
+        do_task(&mut run, "api", "a1");
+        assert!(run.use_result("api", left("a2")).is_err(), "it goes on");
+        do_task(&mut run, "ui", "u1");
+        do_task(&mut run, "docs", "d1");
+        assert!(run.ended_at.is_some());
+
+        assert_eq!(run.use_result("ui", left("u2")).unwrap(), 1);
+        assert_eq!(run.status("api"), Some(Status::Done));
+        assert_eq!(run.status("ui"), Some(Status::Done));
+        assert_eq!(ready_ids(&run), ["docs"]);
+        assert_eq!(run.ended_at, None);
+        let commits: Vec<_> = run
+            .dependency_results("docs")
+            .into_iter()
+            .map(|(_, result)| result.commit.clone())
+            .collect();
+        assert_eq!(commits, ["a1", "u2"]);
+        do_task(&mut run, "docs", "d2");
+        assert_eq!(run.states["docs"].tries.len(), 2, "the first run stays listed");
+
+        // Nothing comes after the last one: its result changes and the run stays ended.
+        assert_eq!(run.use_result("docs", left("d3")).unwrap(), 0);
+        assert!(run.is_finished() && run.ended_at.is_some());
+        assert_eq!(run.states["docs"].result, Some(left("d3")));
+    }
+
+    #[test]
+    fn a_new_result_carries_on_a_run_that_was_stopped_or_failed_after_it() {
+        let mut stopped = run();
+        do_task(&mut stopped, "api", "a1");
+        stopped.start("ui").unwrap();
+        stopped.stop();
+        assert!(stopped.use_result("ui", left("u")).is_err(), "it never ended well");
+        assert_eq!(stopped.use_result("api", left("a2")).unwrap(), 2);
+        assert!(!stopped.stopped);
+        assert_eq!(ready_ids(&stopped), ["ui"]);
+
+        let mut failed = run();
+        do_task(&mut failed, "api", "a1");
+        failed.start("ui").unwrap();
+        failed.fail("ui", "broke").unwrap();
+        failed.use_result("api", left("a2")).unwrap();
+        assert_eq!(ready_ids(&failed), ["ui"]);
+        assert_eq!(failed.states["ui"].error, None);
+    }
+
+    #[test]
+    fn a_coordinator_and_what_it_added_keep_their_results() {
+        let mut run = Run::new(
+            Workflow::parse(
+                "name = \"w\"\n[[task]]\nid = \"first\"\nprompt = \"a\"\n\
+                 [[task]]\nid = \"lead\"\nprompt = \"b\"\ncoordinator = true\ndepends_on = [\"first\"]\n\
+                 [[task]]\nid = \"last\"\nprompt = \"c\"\ndepends_on = [\"lead\"]\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for id in ["first", "lead", "last"] {
+            do_task(&mut run, id, id);
+        }
+        assert!(run.may_use_result("first").is_err());
+        assert!(run.may_use_result("lead").is_err());
+        assert!(run.may_use_result("last").is_ok());
+        run.added_by.insert("last".into(), "lead".into());
+        assert!(run.may_use_result("last").is_err());
     }
 
     #[test]
@@ -1578,6 +1847,8 @@ depends_on = ["api", "ui"]
             coordinator: false,
             integrator: false,
             settings: TaskSettings::default(),
+            start: None,
+            waits: BTreeMap::new(),
         }
     }
 
@@ -2262,6 +2533,150 @@ depends_on = ["api", "ui"]
         assert!(!plain.contains("added_by") && !plain.contains("reported"), "{plain}");
         let old: Run = serde_json::from_str(&plain).unwrap();
         assert!(old.added_by.is_empty() && old.reported.is_empty());
+    }
+
+    fn waiting_run() -> Run {
+        let source = SOURCE.replace(
+            "prompt = \"Write the login form\"",
+            "prompt = \"Write the login form\"\nretries = 1\nstart = { after_minutes = 10 }",
+        );
+        let mut run = Run::new(Workflow::parse(&source).unwrap()).unwrap();
+        run.start("api").unwrap();
+        run.finish("api").unwrap();
+        run
+    }
+
+    #[test]
+    fn a_task_with_a_start_time_waits_for_it_and_the_run_goes_on() {
+        let mut run = waiting_run();
+        let start = run.states["ui"].start_at.unwrap();
+        assert!(start > now_ms() + 9 * 60_000);
+        assert_eq!(ready_ids(&run), ["ui"]);
+        assert!(run.due(start - 1).is_empty());
+        assert_eq!(run.starts_later("ui", start - 1), Some(start));
+        assert_eq!(run.due(start).len(), 1);
+        assert!(!run.is_finished(), "a waiting task keeps the run going");
+
+        // Saved while it waits, it still starts at the same time.
+        let mut loaded: Run =
+            serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        loaded.recover_after_restart();
+        assert_eq!(loaded, run);
+
+        // Tried again, it does not wait again.
+        run.start("ui").unwrap();
+        run.fail("ui", "no").unwrap();
+        assert_eq!(run.states["ui"].start_at, Some(start));
+
+        let mut stopped = waiting_run();
+        stopped.stop();
+        assert!(stopped.is_finished());
+        assert_eq!(stopped.status("ui"), Some(Status::Failed));
+    }
+
+    #[test]
+    fn a_wait_after_a_task_counts_from_when_that_task_ended() {
+        let minute = schedule::MINUTE_MS;
+        let run_with = |start: Option<TaskStart>| {
+            let mut last = spec("last", &["first", "second"]);
+            last.start = start;
+            last.waits = [("first".to_string(), 60), ("second".to_string(), 1)].into();
+            let mut run = Run::new(Workflow {
+                name: "w".into(),
+                tasks: vec![spec("first", &[]), spec("second", &[]), last],
+                loops: Vec::new(),
+            })
+            .unwrap();
+            run.start("first").unwrap();
+            run.finish("first").unwrap();
+            // As if it had ended a while before the second one.
+            let ended = now_ms() - 20 * minute;
+            run.states.get_mut("first").unwrap().tries[0].ended_at = Some(ended);
+            assert_eq!(run.status("last"), Some(Status::Blocked));
+            run.start("second").unwrap();
+            run.finish("second").unwrap();
+            assert_eq!(run.status("last"), Some(Status::Ready));
+            (run.states["last"].start_at.unwrap(), ended)
+        };
+        let (starts, ended) = run_with(None);
+        assert_eq!(starts, ended + 60 * minute, "the longest wait counts");
+        let (starts, ended) = run_with(Some(TaskStart::AfterMinutes(5)));
+        assert_eq!(starts, ended + 65 * minute, "its own wait comes after");
+    }
+
+    #[test]
+    fn the_tasks_yet_to_start_on_a_timer_are_counted() {
+        let mut soon = spec("soon", &["first"]);
+        soon.waits = [("first".to_string(), 1)].into();
+        let mut later = spec("later", &["soon"]);
+        later.start = Some(TaskStart::AfterMinutes(5));
+        let mut run = Run::new(Workflow {
+            name: "w".into(),
+            tasks: vec![spec("first", &[]), soon, later, spec("plain", &["first"])],
+            loops: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(run.timed_to_start(now_ms()), 2);
+        run.start("first").unwrap();
+        run.finish("first").unwrap();
+        assert_eq!(run.timed_to_start(now_ms()), 2, "one waits, one will");
+        run.start("soon").unwrap();
+        assert_eq!(run.timed_to_start(now_ms()), 1);
+        run.fail("soon", "no").unwrap();
+        assert_eq!(run.timed_to_start(now_ms()), 0, "the last one never starts");
+    }
+
+    #[test]
+    fn a_wait_is_read_from_a_file_and_only_after_a_task_it_depends_on() {
+        let with = |waits: &str| {
+            Workflow::parse(&SOURCE.replace(
+                "depends_on = [\"api\"]",
+                &format!("depends_on = [\"api\"]\nwaits = {waits}"),
+            ))
+        };
+        let workflow = with("{ api = 60 }").unwrap();
+        assert!(workflow.tasks.iter().any(|task| task.waits.get("api") == Some(&60)));
+        assert!(with("{ ghost = 60 }").is_err());
+        assert!(with("{ api = 10081 }").is_err());
+    }
+
+    #[test]
+    fn a_waiting_task_of_a_loop_waits_again_each_round() {
+        let mut run = loop_run(3, "");
+        for task in &mut run.workflow.tasks {
+            task.start = Some(TaskStart::AfterMinutes(10));
+        }
+        let ids: Vec<String> = run.workflow.tasks.iter().map(|task| task.id.clone()).collect();
+        let mut rounds = 0;
+        while !run.is_finished() && rounds < 30 {
+            let ready = run.ready().first().map(|task| task.id.clone()).unwrap();
+            if let Some(state) = run.states.get_mut(&ready) {
+                // As if its time had come.
+                state.start_at = state.start_at.map(|_| 1);
+            }
+            complete(&mut run, &ready, "more");
+            for id in &ids {
+                if run.status(id) == Some(Status::Ready) {
+                    assert_ne!(run.states[id].start_at, Some(1), "{id} waits anew");
+                }
+            }
+            rounds += 1;
+        }
+        assert!(run.is_finished());
+    }
+
+    #[test]
+    fn a_task_cannot_wait_longer_than_a_week() {
+        let source = SOURCE.replace("retries = 1", "start = { after_minutes = 10081 }");
+        assert!(Workflow::parse(&source).is_err());
+        let source = SOURCE.replace("retries = 1", "start = { at = \"25:00\" }");
+        assert!(Workflow::parse(&source).is_err());
+        let source = SOURCE.replace("retries = 1", "start = { at = \"09:30\" }");
+        let workflow = Workflow::parse(&source).unwrap();
+        assert_eq!(
+            workflow.tasks[0].start,
+            TimeOfDay::parse("09:30").map(TaskStart::At)
+        );
     }
 
     #[test]

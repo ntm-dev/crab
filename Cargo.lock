@@ -8304,6 +8304,7 @@ name = "orchestrator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "serde",
  "serde_json",
  "tempfile",
@@ -8322,6 +8323,7 @@ dependencies = [
  "fs",
  "gpui",
  "i18n",
+ "language",
  "markdown",
  "menu",
  "orchestrator",

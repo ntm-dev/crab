@@ -150,6 +150,8 @@ impl DiagramView {
             })
         {
             self.open_node_chat(&id, window, cx);
+        } else if let Some(id) = self.subagent_at(position) {
+            self.open_subagent_chat(&id, window, cx);
         }
     }
 

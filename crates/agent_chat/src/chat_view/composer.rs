@@ -428,15 +428,44 @@ impl ChatView {
     }
 
     pub(super) fn render_status_strip(&self, cx: &Context<Self>) -> impl IntoElement {
-        let failed = self.session.read(cx).run_failed();
+        let session = self.session.read(cx);
+        let failed = session.run_failed();
+        let chat = session.metadata().id.clone();
+        let faint = text_faint(cx);
+        let lit = cx.theme().colors().text;
         h_flex()
             .h(px(24.))
             .px(px(24.))
             .text_size(ui(11.))
-            .when(failed, |this| {
+            .justify_between()
+            .child(div().when(failed, |this| {
                 this.text_color(cx.theme().status().error)
                     .child(t!("Run failed"))
-            })
+            }))
+            .child(
+                h_flex()
+                    .id("agent-watch-live")
+                    .debug_selector(|| "agent-watch-live".into())
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .text_color(faint)
+                    .hover(move |style| style.text_color(lit))
+                    .tooltip(Tooltip::text(t!(
+                        "Show this chat as a diagram: its agent, the subagents it starts and what each of them does"
+                    )))
+                    .child(
+                        Icon::new(IconName::Eye)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(t!("Watch live"))
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(
+                            Box::new(crate::OpenChatLive { chat: chat.clone() }),
+                            cx,
+                        )
+                    }),
+            )
     }
 
     pub(super) fn render_scroll_button(&self, cx: &Context<Self>) -> impl IntoElement {

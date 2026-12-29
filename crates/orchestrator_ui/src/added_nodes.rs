@@ -314,6 +314,8 @@ mod tests {
             coordinator: false,
             integrator: false,
             settings: Default::default(),
+            start: None,
+            waits: Default::default(),
         }
     }
 

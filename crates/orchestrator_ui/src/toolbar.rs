@@ -50,7 +50,9 @@ pub(crate) struct Sidebar {
 #[derive(Clone, PartialEq)]
 enum SidebarContent {
     Settings,
+    Schedule,
     Selection(Selection),
+    Subagent(String),
 }
 
 impl Sidebar {
@@ -61,16 +63,29 @@ impl Sidebar {
 
 /// `viewing`: a past run is looked at, so the buttons that edit or run the diagram are left
 /// out. `has_nodes`: there is something for "Fit view" to fit. `results`: whether the results
-/// drawer is open, or `None` for a diagram that never ran.
+/// drawer is open, or `None` for a diagram that never ran. `schedule`: when the diagram runs by
+/// itself next.
 fn render_toolbar(
     palette: &Palette,
-    settings_open: bool,
+    (settings_open, schedule_open, schedule): (bool, bool, Option<u64>),
     (can_undo, can_redo): (bool, bool),
     (viewing, has_nodes): (bool, bool),
     (running, following): (bool, bool),
-    results: Option<bool>,
+    (results, subagents): (Option<bool>, Option<bool>),
     cx: &mut Context<DiagramView>,
 ) -> Div {
+    let subagents = subagents.map(|shown| {
+        Button::new("diagram-subagents", t!("Subagents"))
+            .label_size(LabelSize::Small)
+            .start_icon(Icon::new(IconName::AgentBot).size(IconSize::Small))
+            .toggle_state(shown)
+            .tooltip(Tooltip::text(if shown {
+                t!("Hide the subagents each node started")
+            } else {
+                t!("Show the subagents each node started")
+            }))
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_subagents(cx)))
+    });
     let results = results.map(|open| {
         Button::new("diagram-results", t!("Results"))
             .label_size(LabelSize::Small)
@@ -136,6 +151,27 @@ fn render_toolbar(
         .label_size(LabelSize::Small)
         .start_icon(Icon::new(IconName::Layout).size(IconSize::Small))
         .on_click(cx.listener(|view, _, _, cx| view.auto_layout(cx)));
+    let schedule_label = schedule.map_or_else(
+        || t!("Schedule"),
+        |next| orchestrator::schedule::clock_label(next, orchestrator::now_ms()).into(),
+    );
+    let schedule = Button::new("diagram-schedule-open", schedule_label)
+        .label_size(LabelSize::Small)
+        .start_icon(
+            Icon::new(IconName::Clock)
+                .size(IconSize::Small)
+                .color(if schedule.is_some() {
+                    Color::Accent
+                } else {
+                    Color::Default
+                }),
+        )
+        .toggle_state(schedule_open)
+        .tooltip(Tooltip::text(t!("Run this workflow by itself at a set time")))
+        .on_click(cx.listener(|view, _, window, cx| {
+            window.focus(&view.focus_handle, cx);
+            view.toggle_schedule(cx)
+        }));
     let settings = IconButton::new("diagram-settings", IconName::Settings)
         .icon_size(IconSize::Small)
         .toggle_state(settings_open)
@@ -163,7 +199,13 @@ fn render_toolbar(
                 .child(div().debug_selector(|| "diagram-redo".into()).child(redo))
         })
         .when(editing && has_nodes, |toolbar| {
-            toolbar.child(div().debug_selector(move || run_selector.into()).child(run))
+            toolbar
+                .child(div().debug_selector(move || run_selector.into()).child(run))
+                .child(
+                    div()
+                        .debug_selector(|| "diagram-schedule-open".into())
+                        .child(schedule),
+                )
         })
         .when(editing && has_nodes, |toolbar| {
             toolbar.child(
@@ -177,6 +219,13 @@ fn render_toolbar(
                 div()
                     .debug_selector(|| "diagram-results".into())
                     .child(results),
+            )
+        })
+        .when_some(subagents, |toolbar, subagents| {
+            toolbar.child(
+                div()
+                    .debug_selector(|| "diagram-subagents".into())
+                    .child(subagents),
             )
         })
         // An empty diagram offers "Add node" in its middle instead, over its hint.
@@ -235,11 +284,23 @@ impl DiagramView {
             .gap(px(TOOLBAR_PADDING))
             .child(render_toolbar(
                 palette,
-                self.editing.settings_open,
+                (
+                    self.editing.settings_open,
+                    self.editing.schedule.open,
+                    self.editing
+                        .schedule
+                        .saved
+                        .as_ref()
+                        .and_then(|saved| saved.next),
+                ),
                 (self.can_undo(), self.can_redo()),
                 (self.viewing(), !self.drawn().nodes.is_empty()),
                 (self.can_follow(cx), self.following()),
-                (self.has_history() || self.drawer_open()).then(|| self.drawer_open()),
+                (
+                    (self.has_history() || self.drawer_open()).then(|| self.drawer_open()),
+                    // Only a run has subagents.
+                    self.run_handle().map(|_| self.shows_subagents()),
+                ),
                 cx,
             ))
             .children(self.render_viewing_banner(palette, cx))
@@ -250,6 +311,10 @@ impl DiagramView {
     pub(crate) fn sync_sidebar(&mut self) {
         let shown = if self.editing.settings_open {
             Some(SidebarContent::Settings)
+        } else if self.editing.schedule.open {
+            Some(SidebarContent::Schedule)
+        } else if let Some(id) = self.picked_subagent() {
+            Some(SidebarContent::Subagent(id.to_string()))
         } else {
             self.selection().cloned().map(SidebarContent::Selection)
         };
@@ -313,10 +378,16 @@ impl DiagramView {
     ) -> Option<Stateful<Div>> {
         let panel = self
             .render_settings(palette, cx)
+            .or_else(|| self.render_schedule(palette, cx))
+            .or_else(|| self.render_subagent_details(palette, window, cx))
             .or_else(|| self.render_inspector(palette, window, cx))
             .or_else(|| self.render_edge_inspector(palette, cx))?;
         let title = if self.editing.settings_open {
             t!("Agent workflow settings")
+        } else if self.editing.schedule.open {
+            t!("Schedule")
+        } else if self.picked_subagent().is_some() {
+            t!("Subagent details")
         } else if self.selected().is_some() {
             t!("Node")
         } else {

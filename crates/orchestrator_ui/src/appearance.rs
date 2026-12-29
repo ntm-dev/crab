@@ -159,8 +159,9 @@ pub(crate) fn card_colors(card: &NodeCard, palette: &Palette) -> CardColors {
         ),
     };
     let background = card.background.unwrap_or(palette.node_background);
-    // A node the run's coordinator added fades into the canvas: it belongs to the run only.
-    let background = if card.added {
+    // A node the run's coordinator added, or a subagent, fades into the canvas: it belongs to the
+    // run only.
+    let background = if card.added || card.subagent {
         background.blend(palette.background.opacity(ADDED_NODE_FADE))
     } else {
         background
@@ -295,13 +296,19 @@ impl DiagramView {
     /// Opens or closes the settings.
     pub(crate) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.editing.settings_open = !self.editing.settings_open;
+        self.close_schedule();
         if !self.editing.settings_open {
             self.close_settings_picker();
         }
         cx.notify();
     }
 
+    /// Closes the settings, or the schedule, which takes their place in the sidebar.
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.editing.schedule.open {
+            self.close_schedule();
+            cx.notify();
+        }
         if self.editing.settings_open {
             self.editing.settings_open = false;
             self.close_settings_picker();
@@ -867,6 +874,7 @@ mod tests {
             settings: Default::default(),
             coordinator: false,
             integrator: false,
+            start: None,
         };
         let mut settings = DiagramSettings::default();
         assert_eq!(node_color(&node, &settings), None);
@@ -894,6 +902,7 @@ mod tests {
             settings: Default::default(),
             coordinator: false,
             integrator: false,
+            start: None,
         }
     }
 
@@ -958,6 +967,8 @@ mod tests {
             coordinator: false,
             integrator: false,
             added: false,
+            subagent: false,
+            timed: false,
             bounds: crate::geometry::Rect::default(),
         }
     }

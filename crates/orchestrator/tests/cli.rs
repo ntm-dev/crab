@@ -107,7 +107,8 @@ fn add_task_takes_a_title() {
         ])
     });
     let mut taken = Vec::new();
-    for _ in 0..100 {
+    // Starting the command takes many seconds on a busy computer.
+    for _ in 0..600 {
         taken = take_requests(&requests);
         if !taken.is_empty() {
             break;

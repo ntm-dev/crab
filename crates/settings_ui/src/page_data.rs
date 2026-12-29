@@ -7772,7 +7772,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn chat_section() -> [SettingsPageItem; 9] {
+    fn chat_section() -> [SettingsPageItem; 10] {
         [
             SettingsPageItem::SectionHeader(n!("Chat")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -7922,6 +7922,30 @@ fn agent_chat_page() -> SettingsPage {
                             .agent_chat
                             .get_or_insert_default()
                             .clean_up_workflow_worktrees = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Clean Up Agent Sessions of Workflow Nodes"),
+                description: n!(
+                    "Claude Code and OpenCode keep their own copy of every chat on this computer. Turn this on to delete that copy for workflow nodes: 7 days after the last message to a finished node, or when you delete the workflow. Failed nodes keep theirs until then. Crab has its own copy, so you can still read the chat, its result and its activity. You can still write to the chat too, but the conversation is then sent to the agent again as text: that uses more tokens, and the agent no longer has its earlier thinking and images. Codex chats are not affected."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.clean_up_agent_sessions"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .clean_up_agent_sessions
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .clean_up_agent_sessions = value;
                     },
                 }),
                 metadata: None,

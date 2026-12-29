@@ -162,6 +162,8 @@ fn call_tool(run_file: &Path, params: &Value, send: &dyn Fn(&Request) -> Result<
                     coordinator: false,
                     integrator: false,
                     settings: Default::default(),
+                    start: None,
+                    waits: Default::default(),
                 };
                 send(&Request::AddTask {
                     task,
@@ -196,6 +198,7 @@ fn call_tool(run_file: &Path, params: &Value, send: &dyn Fn(&Request) -> Result<
 fn status(run_file: &Path) -> Result<String> {
     let run = Run::load(run_file)?;
     let (done, total) = run.progress();
+    let now = crate::now_ms();
     let tasks: Vec<Value> = run
         .workflow
         .tasks
@@ -207,6 +210,9 @@ fn status(run_file: &Path) -> Result<String> {
                 "status": state.map(|state| format!("{:?}", state.status).to_lowercase()),
                 "depends_on": task.depends_on,
                 "after": task.after,
+                "starts_at": run
+                    .starts_later(&task.id, now)
+                    .map(|at| crate::schedule::clock_label(at, now)),
                 "error": state.and_then(|state| state.error.clone()),
                 "reported": state
                     .and_then(|state| state.result.as_ref())

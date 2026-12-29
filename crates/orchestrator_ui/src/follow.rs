@@ -82,23 +82,33 @@ impl DiagramView {
             self.running.followed.clear();
             return;
         }
-        let running = self.running_ids(cx);
+        let mut running = self.running_ids(cx);
         if running.is_empty() {
             return;
         }
+        // A subagent that starts moves the view as a task does.
+        let subagents = self.running_subagents(&running);
+        let subagent_ids: Vec<String> = subagents.iter().map(|node| node.id.clone()).collect();
+        let subagent_rects: Vec<Rect> = subagents.into_iter().map(node_rect).collect();
         // Only a task that starts moves the view: one that ends leaves it where it is, so the
         // others still running do not jump about.
-        if running.iter().all(|id| self.running.followed.contains(id)) {
+        if running
+            .iter()
+            .chain(&subagent_ids)
+            .all(|id| self.running.followed.contains(id))
+        {
             return;
         }
         let Some(world) = self
             .canvas_nodes()
             .filter(|node| running.contains(&node.id))
             .map(node_rect)
+            .chain(subagent_rects)
             .reduce(|a, b| bounds_of_rects(&a, &b))
         else {
             return;
         };
+        running.extend(subagent_ids);
         self.running.followed = running;
         let area = self.bounds.get().size;
         let area = Size {

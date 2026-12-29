@@ -282,6 +282,18 @@ impl DiagramView {
             .filter(|node| running.contains(&node.id))
             .map(|node| display_title(&node.title))
             .collect();
+        // Nothing runs while every task left waits for its time: the bar says when the next starts.
+        let now = orchestrator::now_ms();
+        let next_start = run.next_timed_start(now).filter(|_| names.is_empty());
+        let running = match next_start {
+            Some(at) => NamedText::from(t!(
+                "Next task starts at {time}",
+                time = orchestrator::schedule::clock_label(at, now)
+            )),
+            None => running_label(&names),
+        }
+        .render(Color::Default)
+        .when(next_start.is_some(), |line| line.flex_none());
         let icon = running_icon(
             "diagram-run-status-icon",
             IconSize::XSmall,
@@ -333,6 +345,9 @@ impl DiagramView {
         let max_width = room.clamp(STATUS_MIN_ROOM, STATUS_MAX_WIDTH);
         // The least important part, left out where the names of the running tasks need the room.
         let started = started.filter(|_| max_width >= STATUS_STARTED_ROOM);
+        // Left out too where it would cut off the time the next task starts at.
+        let spent = crate::run::spent_label(&run.total_spent())
+            .filter(|_| next_start.is_none() || max_width >= STATUS_STARTED_ROOM);
         let dot = || Label::new("·").size(LabelSize::Small).color(Color::Muted);
         let fixed = |label: Label| div().flex_none().child(label);
         let pill = h_flex()
@@ -352,7 +367,7 @@ impl DiagramView {
             .children(failed_fill)
             .children(done_fill)
             .child(icon)
-            .child(running_label(&names).render(Color::Default))
+            .child(running)
             .child(dot())
             .child(fixed(
                 Label::new(t!(
@@ -363,7 +378,7 @@ impl DiagramView {
                 .size(LabelSize::Small)
                 .color(Color::Muted),
             ))
-            .when_some(crate::run::spent_label(&run.total_spent()), |pill, spent| {
+            .when_some(spent, |pill, spent| {
                 pill.child(dot()).child(fixed(
                     Label::new(spent)
                         .size(LabelSize::Small)

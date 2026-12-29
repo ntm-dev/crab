@@ -130,6 +130,23 @@ pub trait Harness: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Whether [`Self::delete_saved_session`] works for this agent.
+    fn deletes_saved_sessions(&self) -> bool {
+        false
+    }
+
+    /// Deletes what the agent itself saved of a chat, which it can then no longer resume. One
+    /// that is already gone is no error.
+    async fn delete_saved_session(
+        &self,
+        _cwd: &std::path::Path,
+        _session_id: &str,
+    ) -> Result<(), HarnessError> {
+        Err(HarnessError::Protocol(
+            "this agent's saved chats can't be deleted".into(),
+        ))
+    }
+
     async fn run(
         &self,
         request: RunRequest,

@@ -113,6 +113,7 @@ impl DiagramView {
             .shown_diagram()
             .nodes
             .iter()
+            .chain(self.subagent_nodes())
             .map(node_rect)
             .reduce(|a, b| bounds_of_rects(&a, &b))?;
         let world = bounds_of_rects(&nodes, &self.visible_world());
@@ -216,6 +217,10 @@ impl DiagramView {
                 let color = node_color(node, &settings).unwrap_or(palette.node_muted);
                 (scale.rect_to_map(&node_rect(node)), color.opacity(NODE_OPACITY))
             })
+            .chain(self.subagent_nodes().iter().map(|node| {
+                let color = palette.node_muted.opacity(NODE_OPACITY / 2.);
+                (scale.rect_to_map(&node_rect(node)), color)
+            }))
             .collect();
         let visible = scale.rect_to_map(&self.visible_world());
         let frame = palette.node_text;
