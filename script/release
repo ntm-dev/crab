@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 
-# Cuts a stable release from main: bumps the version, dates the changelog, commits, tags, and
-# pushes. Pushing the tag starts the release-stable workflow.
+# Prepares a stable release from main: bumps the version and dates the changelog on a branch of its
+# own, and opens a pull request for it, because main takes changes through pull requests alone.
+# Merging that pull request starts the release-stable workflow, which tags the merged commit and
+# builds it.
 #
 # Betas are not cut here. Every push to the beta branch is released as a beta by the
 # release-beta workflow, which picks the version itself (see script/next-beta-version).
@@ -24,6 +26,7 @@ cd "$(dirname "$0")/.."
 manifest=crates/crab/Cargo.toml
 changelog=.github/release/CHANGELOG.md
 tag="v$version"
+release_branch="release-$version"
 
 fail() {
   echo "error: $1" >&2
@@ -86,6 +89,16 @@ if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
   fail "tag $tag already exists on origin"
 fi
 
+if git rev-parse --quiet --verify "refs/heads/$release_branch" >/dev/null; then
+  fail "branch $release_branch already exists locally; delete it to start over"
+fi
+if git ls-remote --exit-code --heads origin "refs/heads/$release_branch" >/dev/null; then
+  fail "branch $release_branch already exists on origin; merge its pull request or delete it"
+fi
+if [[ "$push" == true ]] && ! gh auth status --hostname github.com --active >/dev/null 2>&1; then
+  fail "gh is missing or not logged in; it opens the pull request"
+fi
+
 if awk -v version="$version" '/^## / && $2 == version { found = 1 } END { exit !found }' "$changelog"; then
   fail "$changelog already has a section for $version"
 fi
@@ -93,6 +106,8 @@ fi
 if ! script/changelog-section Unreleased >/dev/null 2>&1; then
   fail "$changelog has no entries under Unreleased; add the release notes first"
 fi
+
+git switch --quiet --create "$release_branch"
 
 today=$(date +%F)
 awk -v heading="## $version - $today" '
@@ -118,14 +133,18 @@ echo
 
 git add "$manifest" Cargo.lock "$changelog"
 git commit --quiet -m "Bump to $version"
-git tag "$tag"
-echo "Committed $(git rev-parse --short HEAD) and tagged $tag."
+echo "Committed $(git rev-parse --short HEAD) to $release_branch."
+git switch --quiet "$branch"
 
 if [[ "$push" == false ]]; then
-  echo "Not pushing. When ready: git push origin $branch && git push origin $tag"
+  echo "Not pushing. When ready, push $release_branch and open a pull request from it into $branch."
   exit 0
 fi
 
-git push --quiet origin "$branch"
-git push --quiet origin "$tag"
-echo "Pushed. Watch the release at https://github.com/ntm-dev/crab/actions/workflows/release-stable.yml"
+git push --quiet origin "$release_branch"
+gh pr create --base "$branch" --head "$release_branch" --title "Release $version" --body "Merging this tags the merged commit as $tag, builds it and publishes it as the latest stable release.
+
+Release Notes:
+
+- N/A"
+echo "Merge the pull request to release $version, then watch https://github.com/ntm-dev/crab/actions/workflows/release-stable.yml"
