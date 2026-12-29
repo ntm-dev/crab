@@ -197,6 +197,10 @@ impl FakeOpencode {
             ("GET", "/provider") => ("200 OK", self.providers.lock().unwrap().clone()),
             ("GET", "/command") => ("200 OK", self.commands.lock().unwrap().clone()),
             ("GET", "/config") => ("200 OK", self.config.lock().unwrap().clone()),
+            ("GET", "/mcp") => (
+                "200 OK",
+                json!({ "my docs": { "status": "connected" }, "my": { "status": "failed" } }),
+            ),
             ("GET", "/agent") => (
                 "200 OK",
                 json!([
@@ -496,6 +500,46 @@ async fn foreign_session_idle_never_settles_our_turn() {
             status: DoneStatus::Completed,
             ..
         })
+    ));
+}
+
+#[tokio::test]
+async fn a_tool_of_an_mcp_server_is_named_after_it() {
+    let fake = FakeOpencode::start().await;
+    let (controls, _steer, _token) = controls();
+    let mut stream = harness(&fake)
+        .run(request("hi"), controls)
+        .await
+        .unwrap();
+    next_event(&mut stream).await;
+    next_event(&mut stream).await;
+    assistant_message(&fake, "ses_test", "msg_1");
+    for (id, tool) in [("prt_mcp", "my_docs_find_page"), ("prt_other", "mystery")] {
+        fake.emit(json!({
+            "type": "message.part.updated",
+            "properties": { "part": {
+                "id": id, "messageID": "msg_1", "sessionID": "ses_test",
+                "type": "tool", "tool": tool, "callID": id,
+                "state": { "status": "completed", "input": { "q": "x" }, "output": "found" },
+            }},
+        }));
+    }
+    let mut seen = Vec::new();
+    while seen.len() < 4 {
+        seen.push(next_event(&mut stream).await);
+    }
+    assert!(matches!(
+        &seen[0],
+        AgentEvent::ToolCall { call: ToolCall::Mcp { server, tool, input: Some(_) }, .. }
+            if server == "my docs" && tool == "find_page"
+    ));
+    assert!(matches!(
+        &seen[1],
+        AgentEvent::ToolResult { output: Some(output), .. } if output == "found"
+    ));
+    assert!(matches!(
+        &seen[2],
+        AgentEvent::ToolCall { call: ToolCall::Unknown { name, .. }, .. } if name == "mystery"
     ));
 }
 

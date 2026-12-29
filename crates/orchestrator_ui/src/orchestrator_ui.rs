@@ -1,7 +1,9 @@
+mod activity;
 mod added_nodes;
 mod appearance;
 mod broadcast;
 mod changed_files;
+mod chat_live;
 mod chrome;
 mod color_picker;
 mod context_menu;
@@ -23,7 +25,11 @@ mod results;
 mod run;
 mod run_feed;
 mod run_status;
+mod schedule;
+mod scheduler;
+mod start_time;
 pub mod style;
+mod subagent_nodes;
 mod task_chips;
 mod toolbar;
 mod view;
@@ -39,6 +45,7 @@ pub use geometry::{
     output_handle_at, sided_edge_curve, to_screen, to_world, viewport_for_bounds, zoom_at,
 };
 pub use panel::{DiagramPanel, open_diagram};
+pub use scheduler::start_scheduler;
 pub use view::{BadgeColor, DiagramView, NodeBadge, NodeStatus, node_status_color};
 
 actions!(
@@ -54,6 +61,7 @@ actions!(
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
+            .register_action(chat_live::open)
             .register_action(|workspace, _: &ToggleFocus, window, cx| {
                 workspace.toggle_panel_focus::<DiagramPanel>(window, cx);
             })

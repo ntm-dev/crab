@@ -22,6 +22,7 @@ use crate::{
         NODE_STATUS_BORDER_WIDTH, NodeRun, Running, card_border, render_corner_mark,
         render_run_badges,
     },
+    start_time::wait_label,
     style::{
         CONTROL_BUTTON_SIZE, CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, DOT_DIAMETER, DOT_GAP,
         EDGE_ORIGIN_OPACITY, EDGE_SELECTED_STROKE_WIDTH, EDGE_STROKE_WIDTH, HANDLE_BORDER_WIDTH,
@@ -49,6 +50,9 @@ use workspace::{
     item::{Item, ItemEvent},
     notifications::NotificationId,
 };
+
+/// Width, in world units, of the box that centers the pill on an arrow that waits.
+const ARROW_WAIT_ROOM: f32 = 200.;
 
 /// Where a node stands in a run (see [`crate::run`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +106,11 @@ pub(crate) struct NodeCard {
     /// The run's coordinator added the node: its card carries a badge and a muted background.
     /// Set where the cards are drawn, which can read the run (see [`DiagramView::is_added`]).
     pub added: bool,
+    /// It is not a node but a subagent of one: its card carries a badge and a muted background
+    /// (see [`crate::subagent_nodes`]).
+    pub subagent: bool,
+    /// The node starts after a wait or at a set time: its card carries a clock.
+    pub timed: bool,
     pub bounds: Rect,
 }
 
@@ -140,6 +149,8 @@ pub(crate) fn node_cards(diagram: &Diagram, view: &Viewport) -> Vec<NodeCard> {
                 coordinator: node.coordinator,
                 integrator: node.integrator,
                 added: false,
+                subagent: false,
+                timed: node.start.is_some(),
                 bounds: Rect {
                     origin: to_screen(view, world.origin),
                     size: Size {
@@ -259,7 +270,7 @@ fn write_owned_fields(store: &DiagramStore, id: &str, unsaved: &Unsaved) -> anyh
 pub struct DiagramView {
     pub(crate) diagram: Diagram,
     /// Shared with the background task that writes the diagram.
-    store: Arc<DiagramStore>,
+    pub(crate) store: Arc<DiagramStore>,
     pub(crate) focus_handle: FocusHandle,
     /// Shows a toast when a save fails, and starts runs. Unset until the view is added to a
     /// workspace.
@@ -408,6 +419,7 @@ impl DiagramView {
                 self.take_saved_nodes(cx);
                 self.take_saved_settings(cx);
             }
+            ChangeKind::Scheduled => self.load_schedule(cx),
             ChangeKind::Created => {}
         }
     }
@@ -528,11 +540,17 @@ impl DiagramView {
         !self.glowing_cards(cx).is_empty() && !cx.reduce_motion()
     }
 
-    /// Shows every node, zoomed in at most to 1. A diagram without nodes, or a view that has not
-    /// been drawn yet, gets a finite viewport too.
+    /// Shows every node and subagent, zoomed in at most to 1. A diagram without nodes, or a view
+    /// that has not been drawn yet, gets a finite viewport too.
     pub fn fit_to_window(&mut self, cx: &mut Context<Self>) {
+        // Nodes moved just now have their subagents elsewhere than last drawn.
+        self.sync_subagents(cx);
         let area = self.bounds.get().size;
-        let nodes: Vec<Node> = self.canvas_nodes().cloned().collect();
+        let nodes: Vec<Node> = self
+            .canvas_nodes()
+            .chain(self.subagent_nodes())
+            .cloned()
+            .collect();
         let viewport = fit(
             &nodes,
             Size {
@@ -695,7 +713,7 @@ fn pixels(point: geometry::Point) -> gpui::Point<Pixels> {
 }
 
 /// Dots on every multiple of [`DOT_GAP`] in world units, so the grid moves with the viewport.
-fn paint_dots(bounds: Bounds<Pixels>, view: &Viewport, color: Hsla, window: &mut Window) {
+pub(crate) fn paint_dots(bounds: Bounds<Pixels>, view: &Viewport, color: Hsla, window: &mut Window) {
     let spacing = DOT_GAP * view.zoom;
     if spacing < MIN_DOT_SPACING {
         return;
@@ -734,7 +752,7 @@ const RIPPLE_OPACITY: f32 = 0.7;
 
 /// The clock of the animations, in seconds since the first frame drawn.
 #[derive(Clone, Copy)]
-struct Motion {
+pub(crate) struct Motion {
     phase: f32,
     /// Whether dots flow along the edges into running tasks. Off when the diagram's animation
     /// setting is off.
@@ -742,7 +760,7 @@ struct Motion {
 }
 
 impl Motion {
-    fn now(flow: bool) -> Self {
+    pub(crate) fn now(flow: bool) -> Self {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         Self {
             flow,
@@ -756,7 +774,7 @@ impl Motion {
 
 /// The edges, the selected one in the accent color, the glow of the cards that are running, and
 /// the line of a connection being dragged (`preview`, in view coordinates).
-fn paint_edges(
+pub(crate) fn paint_edges(
     bounds: Bounds<Pixels>,
     edges: &[EdgeShape],
     running_cards: &[(Rect, Option<Hsla>)],
@@ -868,7 +886,7 @@ fn paint_edges(
 /// The dashed border of the running cards, in each one's color or else the "Running" color,
 /// drawn over them: the dashes travel clockwise at [`NODE_RUNNING_DASH_SPEED`] while `moving`,
 /// else they stand still.
-fn paint_running_borders(
+pub(crate) fn paint_running_borders(
     bounds: Bounds<Pixels>,
     cards: &[(Rect, Option<Hsla>)],
     zoom: f32,
@@ -1416,11 +1434,11 @@ pub(crate) fn render_card(
         .children(run.map(|run| render_run_badges(&card.id, run, zoom, cx)))
 }
 
-/// The badge on the top left of a card's border that says what the node is to the run: its
-/// coordinator, its integrator or a node the coordinator added (never two of them). It is not a
-/// child of the card, whose border, and the dashes of a running one, are painted over its
-/// children: the canvas draws it after both.
-fn render_card_badge(
+/// The badges on the top left of a card's border: what the node is to the run (its coordinator,
+/// its integrator, a node the coordinator added or a subagent, never two of them), then a clock
+/// when it is timed. They are not children of the card, whose border, and the dashes of a running
+/// one, are painted over its children: the canvas draws them after both.
+pub(crate) fn render_card_badges(
     card: &NodeCard,
     zoom: f32,
     text: &NodeText,
@@ -1430,9 +1448,7 @@ fn render_card_badge(
         let selector = format!("diagram-{name}-badge-{}", card.id);
         div()
             .debug_selector(move || selector)
-            .absolute()
-            .left(px(card.bounds.origin.x + NODE_MARK_INSET * zoom))
-            .top(px(card.bounds.origin.y - height / 2.))
+            .flex_none()
             .h(px(height))
             .flex()
             .items_center()
@@ -1442,18 +1458,20 @@ fn render_card_badge(
             .border(px(CONTROL_SEPARATOR_WIDTH))
             .border_color(palette.controls_separator)
     };
+    let size = NODE_MARK_SIZE * zoom;
     let mark = |name: &str, icon: IconName| {
-        let size = NODE_MARK_SIZE * zoom;
         badge(name, size).w(px(size)).child(
             Icon::new(icon)
                 .size(IconSize::Custom(rems_from_px(size * 0.7)))
                 .color(Color::Accent),
         )
     };
-    if card.coordinator {
+    let role = if card.coordinator {
         Some(mark("coordinator", IconName::Sparkle))
     } else if card.integrator {
         Some(mark("integrator", IconName::Combine))
+    } else if card.subagent {
+        Some(mark("subagent", IconName::AgentBot))
     } else if card.added {
         let height = text.small_line * zoom;
         Some(
@@ -1466,7 +1484,69 @@ fn render_card_badge(
         )
     } else {
         None
-    }
+    };
+    let clock = card.timed.then(|| mark("timed", IconName::Clock));
+    (role.is_some() || clock.is_some()).then(|| {
+        div()
+            .absolute()
+            .left(px(card.bounds.origin.x + NODE_MARK_INSET * zoom))
+            .top(px(card.bounds.origin.y - size / 2.))
+            .h(px(size))
+            .flex()
+            .items_center()
+            .gap(px(NODE_BADGE_GAP * zoom))
+            .children(role)
+            .children(clock)
+    })
+}
+
+/// How long the arrow `edge` waits, on a pill over the middle of its `path` (in world units).
+fn render_arrow_wait(
+    edge: &Edge,
+    path: &EdgePath,
+    view: &Viewport,
+    text: &NodeText,
+    palette: &Palette,
+) -> Option<Div> {
+    let minutes = edge.wait_minutes.filter(|_| !edge.kind.is_loop())?;
+    let middle = to_screen(view, edge_paths::point_along(&path.pieces(), 0.5)?);
+    let zoom = view.zoom;
+    let selector = format!("diagram-arrow-wait-{}-{}", edge.from, edge.to);
+    let height = NODE_MARK_SIZE * zoom;
+    let pill = div()
+        .debug_selector(move || selector)
+        .flex_none()
+        .h(px(height))
+        .px(px(NODE_BADGE_GAP * zoom))
+        .flex()
+        .items_center()
+        .gap(px(NODE_BADGE_GAP / 2. * zoom))
+        .rounded_full()
+        .bg(palette.controls_background)
+        .border(px(CONTROL_SEPARATOR_WIDTH))
+        .border_color(palette.controls_separator)
+        .text_size(px(text.small * zoom))
+        .text_color(palette.node_text)
+        .whitespace_nowrap()
+        .child(
+            Icon::new(IconName::Clock)
+                .size(IconSize::Custom(rems_from_px(height * 0.7)))
+                .color(Color::Accent),
+        )
+        .child(wait_label(minutes));
+    // The pill is as wide as its text: a wider box around the point centers it.
+    let room = ARROW_WAIT_ROOM * zoom;
+    Some(
+        div()
+            .absolute()
+            .left(px(middle.x - room / 2.))
+            .top(px(middle.y - height / 2.))
+            .w(px(room))
+            .h(px(height))
+            .flex()
+            .justify_center()
+            .child(pill),
+    )
 }
 
 /// The square grip in the bottom right corner of a card that resizes it, drawn over the diagram
@@ -1490,14 +1570,20 @@ fn render_resize_grip(card: &NodeCard, palette: &Palette) -> impl IntoElement {
 
 /// Zoom in, zoom out and fit, as in xyflow's `Controls`. The panel occludes the diagram, so a
 /// press on it neither pans nor clears the selection.
-fn render_controls(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
+pub(crate) fn render_controls<V: 'static>(
+    palette: &Palette,
+    zoom_by: fn(&mut V, f32, &mut Context<V>),
+    fit: fn(&mut V, &mut Context<V>),
+    cx: &mut Context<V>,
+) -> Div {
     let button = |id: &'static str,
                   icon: IconName,
                   last: bool,
-                  cx: &mut Context<DiagramView>,
-                  action: fn(&mut DiagramView, &mut Context<DiagramView>)| {
+                  cx: &mut Context<V>,
+                  action: Box<dyn Fn(&mut V, &mut Context<V>)>| {
         div()
             .id(id)
+            .debug_selector(move || id.into())
             .size(px(CONTROL_BUTTON_SIZE))
             .flex()
             .items_center()
@@ -1525,21 +1611,21 @@ fn render_controls(palette: &Palette, cx: &mut Context<DiagramView>) -> Div {
             IconName::Plus,
             false,
             cx,
-            |view, cx| view.zoom_by(ZOOM_STEP, cx),
+            Box::new(move |view, cx| zoom_by(view, ZOOM_STEP, cx)),
         ))
         .child(button(
             "diagram-zoom-out",
             IconName::Dash,
             false,
             cx,
-            |view, cx| view.zoom_by(1. / ZOOM_STEP, cx),
+            Box::new(move |view, cx| zoom_by(view, 1. / ZOOM_STEP, cx)),
         ))
         .child(button(
             "diagram-fit",
             IconName::Maximize,
             true,
             cx,
-            |view, cx| view.fit_to_window(cx),
+            Box::new(fit),
         ))
 }
 
@@ -1552,6 +1638,8 @@ impl Render for DiagramView {
         self.sync_drawer(window, cx);
         self.sync_run_files(cx);
         self.sync_result_markdown(cx);
+        self.sync_activity(cx);
+        self.sync_subagents(cx);
         self.sync_sidebar();
         let diagram = self.render_diagram(window, cx);
         let palette = palette_with(&self.drawn().settings, Palette::from_theme(cx));
@@ -1578,7 +1666,9 @@ impl Render for DiagramView {
 impl DiagramView {
     fn render_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.sync_inspector(window, cx);
+        self.sync_schedule(window, cx);
         self.sync_loop_field(window, cx);
+        self.sync_wait_field(window, cx);
         self.sync_follow(cx);
         self.sync_changed_files(cx);
         self.sync_feed(window, cx);
@@ -1682,7 +1772,7 @@ impl DiagramView {
                 .find(|(from, to, _)| *from == edge.from && *to == edge.to)
                 .map(|(_, _, direction)| *direction)
         };
-        let edges = edge_shapes(
+        let mut edges = edge_shapes(
             &paths,
             &view,
             self.selection(),
@@ -1704,8 +1794,21 @@ impl DiagramView {
             &|id| failed_ids.iter().any(|failed| failed == id),
             &origin_direction,
         );
-        let running_cards = self.glowing_cards(cx);
-        let animating = self.wants_animation_frames(cx);
+        let mut running_cards = self.glowing_cards(cx);
+        let mut animating = self.wants_animation_frames(cx);
+        let (subagent_dashes, subagent_cards, subagent_badges) =
+            match self.render_subagents(&view, &palette, cx) {
+                Some(layer) => {
+                    edges.extend(layer.edges);
+                    // One can go on in the background after its task has ended.
+                    if self.drawn().settings.animation && !layer.running.is_empty() {
+                        running_cards.extend(layer.running.iter().copied());
+                        animating = !cx.reduce_motion();
+                    }
+                    (layer.running, layer.cards, layer.badges)
+                }
+                None => Default::default(),
+            };
         // The nodes the run added are drawn beneath the diagram's own, their running borders
         // too (see [`Self::shown_diagram`]).
         let beneath = |id: &str| self.running.added.nodes.iter().any(|node| node.id == id);
@@ -1774,9 +1877,14 @@ impl DiagramView {
             .absolute()
             .size_full()
         };
+        let subagent_borders = borders(subagent_dashes);
         let added_borders = borders(added_dashes);
         let running_borders = borders(dashed_cards);
         let node_text = NodeText::of(cx);
+        let arrow_waits: Vec<Div> = paths
+            .iter()
+            .filter_map(|(edge, path)| render_arrow_wait(edge, path, &view, &node_text, &palette))
+            .collect();
         let card_cursor = self.grab_cursor();
         let mut added_badges = Vec::new();
         let mut badges = Vec::new();
@@ -1785,7 +1893,9 @@ impl DiagramView {
             .iter()
             .map(|card| {
                 let selected = self.selected() == Some(card.id.as_str());
-                let run = self.node_run(&card.id, cx);
+                let run = self
+                    .node_run(&card.id, cx)
+                    .or_else(|| self.planned_start(&card.id));
                 let card = NodeCard {
                     added: self.is_added(&card.id, cx),
                     ..card.clone()
@@ -1799,7 +1909,7 @@ impl DiagramView {
                 let rendered = render_card(&card, view.zoom, selected, run.as_ref(), &palette, cx)
                     .cursor(cursor);
                 let beneath = beneath(&card.id);
-                let badge = render_card_badge(&card, view.zoom, &node_text, &palette);
+                let badge = render_card_badges(&card, view.zoom, &node_text, &palette);
                 if beneath {
                     added_badges.extend(badge);
                 } else {
@@ -1893,6 +2003,10 @@ impl DiagramView {
                     .size_full()
                     .child(background),
             )
+            .children(arrow_waits)
+            .children(subagent_cards)
+            .child(subagent_borders)
+            .children(subagent_badges)
             .children(added_cards)
             .child(added_borders)
             .children(added_badges)
@@ -1901,7 +2015,12 @@ impl DiagramView {
             .children(badges)
             .children(handles)
             .children(grips)
-            .child(render_controls(&palette, cx))
+            .child(render_controls(
+                &palette,
+                Self::zoom_by,
+                Self::fit_to_window,
+                cx,
+            ))
             .children(self.render_feed(&palette, cx))
             .children(self.render_run_status(&palette, cx))
             .children(self.render_minimap(&palette, cx))

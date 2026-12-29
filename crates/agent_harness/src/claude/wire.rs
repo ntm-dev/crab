@@ -59,6 +59,8 @@ pub(crate) struct SystemFrame {
     pub error: Option<Value>,
     #[serde(default)]
     pub no_response: Option<Value>,
+    #[serde(default)]
+    pub usage: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -148,6 +150,9 @@ pub(crate) struct ContentBlock {
     pub tool_use_id: String,
     #[serde(default)]
     pub is_error: Option<bool>,
+    /// What the tool gave back: a string, or blocks of text and images.
+    #[serde(default)]
+    pub content: Value,
 }
 
 #[derive(Debug, Default, Deserialize)]

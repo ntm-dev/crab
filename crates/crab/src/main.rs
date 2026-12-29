@@ -689,6 +689,7 @@ fn main() {
         outline_panel::init(cx);
         agent_chat::init(Some(agent_shell_env_rx), cx);
         orchestrator_ui::init(cx);
+        orchestrator_ui::start_scheduler(cx);
         tasks_ui::init(cx);
         snippets_ui::init(cx);
         search::init(cx);

@@ -6,6 +6,7 @@ use i18n::{SharedString, t};
 use serde_json::Value;
 
 use super::wire::{ContentBlock, Frame, SystemFrame};
+use crate::proto::tool_output_text;
 
 fn assistant_error_text(code: &str) -> String {
     match code {
@@ -354,6 +355,31 @@ impl Normalizer {
     pub fn normalize(&mut self, frame: Frame, interrupted: bool) -> Vec<AgentEvent> {
         match frame {
             Frame::System(f) => {
+                // After a resume the tool id may be SendMessage's or missing; the task id is stable.
+                // Background shell tasks share these subtypes and must not count as subagents.
+                let subagent = f
+                    .task_id
+                    .as_deref()
+                    .and_then(|task| self.spawn_by_task_id.get(task).map(String::as_str))
+                    .or_else(|| f.tool_use_id.as_deref().filter(|id| !id.is_empty()))
+                    .filter(|spawn| self.spawn_tool_ids.contains(*spawn));
+                let tokens = f
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.get("total_tokens"))
+                    .and_then(Value::as_u64);
+                let context = subagent.zip(tokens).map(|(spawn, tokens)| {
+                    tag(
+                        spawn,
+                        AgentEvent::ContextUsage {
+                            tokens: Some(tokens),
+                            window: None,
+                        },
+                    )
+                });
+                if f.subtype == "task_progress" {
+                    return context.into_iter().collect();
+                }
                 if f.subtype == "task_notification" {
                     let status = match f.status.as_deref().unwrap_or("") {
                         "completed" | "complete" | "succeeded" | "success" => DoneStatus::Completed,
@@ -370,16 +396,8 @@ impl Normalizer {
                             status,
                         });
                     }
-                    // After a resume the tool id may be SendMessage's or missing; the task id is stable.
-                    let parent = f
-                        .task_id
-                        .as_deref()
-                        .and_then(|task| self.spawn_by_task_id.get(task).map(String::as_str))
-                        .or_else(|| f.tool_use_id.as_deref().filter(|t| !t.is_empty()));
-                    // Background shell tasks share this subtype and must not settle as subagents.
-                    if let Some(parent) = parent
-                        && self.spawn_tool_ids.contains(parent)
-                    {
+                    events.extend(context);
+                    if let Some(parent) = subagent {
                         events.push(tag(
                             parent,
                             AgentEvent::Done {
@@ -586,7 +604,7 @@ impl Normalizer {
                             id: b.id.clone(),
                             call: decode_tool_use(&b.name, &b.input),
                         };
-                        // The CLI never echoes a spawn's prompt on the child feed.
+                        // Not every version of the CLI echoes a spawn's prompt on the child feed.
                         let opening = matches!(b.name.as_str(), "Agent" | "Task")
                             .then(|| b.input.get("prompt"))
                             .flatten()
@@ -671,7 +689,7 @@ impl Normalizer {
                                 AgentEvent::ToolResult {
                                     id: b.tool_use_id.clone(),
                                     is_error: b.is_error.unwrap_or(false),
-                                    output: None,
+                                    output: tool_output_text(&b.content),
                                     diff: None,
                                 },
                             )
@@ -695,7 +713,7 @@ impl Normalizer {
                     .map(|b| AgentEvent::ToolResult {
                         id: b.tool_use_id.clone(),
                         is_error: b.is_error.unwrap_or(false),
-                        output: None,
+                        output: tool_output_text(&b.content),
                         diff: None,
                     })
                     .collect()
@@ -1012,6 +1030,22 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_result_carries_what_the_tool_gave_back() {
+        let events = normalize_one(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"2 issues"}]}]}}"#,
+        );
+        assert_eq!(
+            events,
+            vec![AgentEvent::ToolResult {
+                id: "t1".into(),
+                is_error: false,
+                output: Some("2 issues".into()),
+                diff: None,
+            }]
+        );
+    }
+
+    #[test]
     fn spawn_prompt_seeds_the_subagent_opening_user_message() {
         let ev = normalize_one(
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sub","name":"Task","input":{"description":"probe","prompt":"scan the fold path"}}]}}"#,
@@ -1141,6 +1175,43 @@ mod tests {
             ] if matches!(first.as_ref(), AgentEvent::ToolResult { .. })
                 && matches!(second.as_ref(), AgentEvent::UserMessage { text } if text == "Keep going.")
         ));
+    }
+
+    #[test]
+    fn progress_and_the_end_of_a_subagent_say_how_much_it_holds() {
+        let mut norm = Normalizer::new();
+        let mut events = |raw: &str| {
+            let frame = crate::claude::wire::parse_frame(raw).expect("parses");
+            without_tasks(norm.normalize(frame, false))
+        };
+        let holds = |tokens: u64| AgentEvent::Subagent {
+            parent_tool_use_id: "toolu_agent".into(),
+            event: Box::new(AgentEvent::ContextUsage {
+                tokens: Some(tokens),
+                window: None,
+            }),
+        };
+        events(
+            r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_agent","subagent_type":"general-purpose","task_type":"local_agent"}"#,
+        );
+        assert_eq!(
+            events(
+                r#"{"type":"system","subtype":"task_progress","task_id":"a1","tool_use_id":"toolu_agent","usage":{"total_tokens":20886,"tool_uses":1,"duration_ms":1092}}"#
+            ),
+            [holds(20_886)]
+        );
+        let ended = events(
+            r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_agent","status":"completed","usage":{"total_tokens":24419}}"#,
+        );
+        assert_eq!(ended.len(), 2, "its size and its end: {ended:?}");
+        assert_eq!(ended[0], holds(24_419));
+        assert!(
+            events(
+                r#"{"type":"system","subtype":"task_progress","task_id":"bg1","tool_use_id":"toolu_bash","usage":{"total_tokens":5}}"#
+            )
+            .is_empty(),
+            "a shell task is no subagent"
+        );
     }
 
     #[test]

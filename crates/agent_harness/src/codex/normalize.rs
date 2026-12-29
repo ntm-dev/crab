@@ -307,7 +307,8 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
                 vec![AgentEvent::ToolResult {
                     id,
                     is_error: status == "failed" || exit_code != 0,
-                    output: None,
+                    output: field(item, &["aggregatedOutput", "aggregated_output"])
+                        .and_then(crate::proto::tool_output_text),
                     diff: None,
                 }]
             }
@@ -350,7 +351,10 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
             Phase::Completed => vec![AgentEvent::ToolResult {
                 id,
                 is_error: status == "failed",
-                output: None,
+                output: item
+                    .pointer("/result/content")
+                    .or_else(|| item.pointer("/error/message"))
+                    .and_then(crate::proto::tool_output_text),
                 diff: None,
             }],
         },
@@ -906,6 +910,29 @@ mod tests {
                 output: None,
                 diff: None,
             }]
+        );
+    }
+
+    #[test]
+    fn a_completed_call_carries_what_it_gave_back() {
+        let output = |item: Value| match map_item(Phase::Completed, &item).as_slice() {
+            [AgentEvent::ToolResult { output, .. }] => output.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            output(json!({"type": "mcpToolCall", "id": "m1", "status": "completed",
+                          "result": {"content": [{"type": "text", "text": "2 issues"}]}})),
+            Some("2 issues".into())
+        );
+        assert_eq!(
+            output(json!({"type": "mcpToolCall", "id": "m2", "status": "failed",
+                          "result": null, "error": {"message": "no access"}})),
+            Some("no access".into())
+        );
+        assert_eq!(
+            output(json!({"type": "commandExecution", "id": "c1", "status": "completed",
+                          "exitCode": 0, "aggregatedOutput": "ok\n"})),
+            Some("ok\n".into())
         );
     }
 

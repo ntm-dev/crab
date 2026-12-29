@@ -537,9 +537,61 @@ pub enum AgentEvent {
     },
 }
 
+/// The most characters kept of what a tool gave back.
+pub const TOOL_OUTPUT_MAX_CHARS: usize = 20_000;
+
+/// `text`, cut after `most` characters with an ellipsis.
+pub fn clip_text(text: String, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+/// What a tool gave back, as text: a string, or the content blocks MCP and Claude use. A block
+/// that is not text, such as an image, only says what it is.
+pub(crate) fn tool_output_text(content: &serde_json::Value) -> Option<String> {
+    let text = match content {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| {
+                let text = |key: &str| block.get(key).and_then(serde_json::Value::as_str);
+                text("text")
+                    .map(str::to_owned)
+                    .or_else(|| text("type").map(|kind| format!("[{kind}]")))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then(|| clip_text(text, TOOL_OUTPUT_MAX_CHARS))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_tool_gave_back_is_read_as_text() {
+        let read = |content| tool_output_text(&content);
+        assert_eq!(read(serde_json::json!("done")).as_deref(), Some("done"));
+        assert_eq!(
+            read(serde_json::json!([
+                { "type": "text", "text": "two bugs" },
+                { "type": "image", "source": { "data": "iVBOR" } },
+            ]))
+            .as_deref(),
+            Some("two bugs\n[image]")
+        );
+        for nothing in [serde_json::json!(null), serde_json::json!([]), serde_json::json!(" ")] {
+            assert_eq!(read(nothing), None);
+        }
+        let long = "é".repeat(TOOL_OUTPUT_MAX_CHARS + 1);
+        let kept = read(serde_json::json!(long)).unwrap();
+        assert_eq!(kept.chars().count(), TOOL_OUTPUT_MAX_CHARS + 1);
+        assert!(kept.ends_with("é…"));
+    }
 
     #[test]
     fn agent_event_round_trips() {

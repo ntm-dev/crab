@@ -558,6 +558,41 @@ pub(super) fn tool_call(name: &str, input: &Value) -> ToolCall {
     }
 }
 
+/// OpenCode calls an MCP tool `<server>_<tool>`, with anything but letters, digits, `_` and `-`
+/// in either turned into `_`. Both can hold a `_`, so only the names of its `servers` tell where
+/// one ends.
+pub(super) fn name_mcp_call(event: &mut AgentEvent, servers: &[String]) {
+    let call = match event {
+        AgentEvent::Subagent { event, .. } => return name_mcp_call(event, servers),
+        AgentEvent::ToolCall { call, .. } => call,
+        _ => return,
+    };
+    let ToolCall::Unknown { name, input } = call else {
+        return;
+    };
+    let named = servers
+        .iter()
+        .filter_map(|server| {
+            let prefix: String = server
+                .chars()
+                .map(|character| match character {
+                    'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => character,
+                    _ => '_',
+                })
+                .collect();
+            let tool = name.strip_prefix(&prefix)?.strip_prefix('_')?;
+            (!tool.is_empty()).then(|| (server, tool.to_owned()))
+        })
+        .max_by_key(|(server, _)| server.len());
+    if let Some((server, tool)) = named {
+        *call = ToolCall::Mcp {
+            server: server.clone(),
+            tool,
+            input: input.take(),
+        };
+    }
+}
+
 pub(super) fn context_usage_event(
     info: &Value,
     context_windows: &HashMap<String, u64>,

@@ -7,8 +7,9 @@
 use crate::{
     edit::Selection,
     geometry::{
-        ARROW_LENGTH, EDGE_HIT_SEGMENTS, EDGE_HIT_TOLERANCE, Point, Rect, arrow_head, cubic_point,
-        distance_to_segment, edge_positions, node_rect, node_size, sided_edge_curve, to_screen,
+        ARROW_LENGTH, EDGE_HIT_SEGMENTS, EDGE_HIT_TOLERANCE, Point, Position, Rect, arrow_head,
+        cubic_point, distance_to_segment, edge_positions, node_rect, node_size, sided_edge_curve,
+        to_screen,
     },
     layout,
     style::{
@@ -90,7 +91,7 @@ impl EdgePath {
 
 /// Whether the segment from `a` to `b` runs through the inside of `rect` (touching its border
 /// does not count).
-fn segment_enters(a: Point, b: Point, rect: &Rect) -> bool {
+pub(crate) fn segment_enters(a: Point, b: Point, rect: &Rect) -> bool {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let (mut enter, mut leave) = (0_f32, 1_f32);
     let sides = [
@@ -113,6 +114,35 @@ fn segment_enters(a: Point, b: Point, rect: &Rect) -> bool {
     enter < leave
 }
 
+/// The least room between two cards for an arrow out of the right of one into the left of the
+/// other. With less, it would double back behind the cards.
+const SIDE_ROOM: f32 = 24.;
+
+/// The sides an edge is drawn from and to: those it was given, else out of the right into the
+/// left as long as the next card is on the right. Around a card that is under, over or to the
+/// left of the one before, that arrow would loop behind both, so it takes the facing sides.
+fn drawn_sides(edge: &Edge, from: &Rect, to: &Rect) -> (Position, Position) {
+    let sides = edge_positions(edge);
+    let has_own_sides = edge.from_side.is_some() || edge.to_side.is_some();
+    let right = to.origin.x - (from.origin.x + from.size.width);
+    if has_own_sides || edge.kind.is_loop() || right >= SIDE_ROOM {
+        return sides;
+    }
+    let left = from.origin.x - (to.origin.x + to.size.width);
+    let below = to.origin.y - (from.origin.y + from.size.height);
+    let above = from.origin.y - (to.origin.y + to.size.height);
+    let facing = [
+        (below, (Position::Bottom, Position::Top)),
+        (above, (Position::Top, Position::Bottom)),
+        (left, (Position::Left, Position::Right)),
+    ];
+    facing
+        .into_iter()
+        .filter(|(room, _)| *room > 0.)
+        .max_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map_or(sides, |(_, facing)| facing)
+}
+
 /// The path of every edge whose two nodes exist, in world units, in the order of the edges.
 pub(crate) fn edge_paths(diagram: &Diagram) -> Vec<(Edge, EdgePath)> {
     let rects: Vec<(&str, Rect)> = diagram
@@ -126,7 +156,7 @@ pub(crate) fn edge_paths(diagram: &Diagram) -> Vec<(Edge, EdgePath)> {
         .iter()
         .filter_map(|edge| {
             let (from, to) = (rect_of(&edge.from)?, rect_of(&edge.to)?);
-            let sides = edge_positions(edge);
+            let sides = drawn_sides(edge, &from, &to);
             let curve = sided_edge_curve(&from, sides.0, &to, sides.1);
             let is_other = |id: &str| id != edge.from && id != edge.to;
             // `route` gives up past its limit, so the bezier is all there can be.
@@ -353,6 +383,7 @@ mod tests {
             settings: Default::default(),
             coordinator: false,
             integrator: false,
+            start: None,
         }
     }
 
@@ -363,6 +394,7 @@ mod tests {
             from_side: None,
             to_side: None,
             kind: orchestrator::EdgeKind::AfterSuccess,
+            wait_minutes: None,
         }
     }
 
@@ -407,6 +439,40 @@ mod tests {
         let paths = edge_paths(&d);
         let curve = edge_curve(&node_rect(&d.nodes[0]), &node_rect(&d.nodes[2]));
         assert_eq!(paths, vec![(edge("a", "c"), EdgePath::Bezier(curve))]);
+    }
+
+    #[test]
+    fn an_edge_takes_the_facing_sides_of_cards_that_are_not_left_to_right() {
+        use Position::{Bottom, Left, Right, Top};
+        let from = node_rect(&node("a", 400., 400.));
+        let sides = |edge: &Edge, x: f32, y: f32| {
+            drawn_sides(edge, &from, &node_rect(&node("b", x, y)))
+        };
+        let plain = edge("a", "b");
+        for (x, y, expected) in [
+            (760., 400., (Right, Left)),
+            (760., 900., (Right, Left)),
+            (400., 600., (Bottom, Top)),
+            (540., 600., (Bottom, Top)),
+            (300., 700., (Bottom, Top)),
+            (400., 200., (Top, Bottom)),
+            (0., 420., (Left, Right)),
+            // One card on the other: no sides face each other.
+            (420., 420., (Right, Left)),
+        ] {
+            assert_eq!(sides(&plain, x, y), expected, "to ({x}, {y})");
+        }
+
+        let given = sided_edge("a", Side::Top, "b", Side::Bottom);
+        assert_eq!(sides(&given, 400., 600.), (Top, Bottom), "sides it was given");
+        let back = Edge {
+            kind: orchestrator::EdgeKind::Loop {
+                rounds: 3,
+                stop_when: String::new(),
+            },
+            ..edge("a", "b")
+        };
+        assert_eq!(sides(&back, 0., 420.), (Right, Left), "a loop");
     }
 
     #[test]

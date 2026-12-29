@@ -1,3 +1,4 @@
+mod activity;
 mod agent_chat_settings;
 mod agent_panel;
 mod annotate_line;
@@ -21,9 +22,15 @@ mod usage_rings;
 mod workflow_api;
 mod workflow_canvas;
 mod workflow_run;
+mod workflow_sessions;
 mod workflow_worktrees;
 
+pub use activity::{
+    ActivityFeed, ActivityFile, ActivityStep, AgentActivity, AgentState, Artifact, StepDetail,
+    StepKind, chat_activity,
+};
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
+pub use session::ToolStatus;
 pub use agent_panel::AgentPanel;
 pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
@@ -34,10 +41,11 @@ pub use workflow_api::{
     ChangedFile, DiagramRuns, FileStatus, PastRun, RunHandle, WorkflowAgent, WorkflowChoice,
     WorkflowModel,
     WorkflowOption, delete_runs_of_diagram, delete_scratchpad, diagram_is_running, load_workflow_models, observe_live_runs,
-    observe_workflow_agents, open_chat_with_prompt,
+    observe_workflow_agents, open_chat_by_id, open_chat_with_prompt,
     open_task_chat, open_task_file_diff, open_task_terminal, run_changed_files, run_diagram,
     run_for_diagram, run_loaded_workflow,
     runs_of_diagram, runs_of_diagrams, task_changed_files, workflow_agent_ids, workflow_agents,
+    live_run_of_diagram, why_not_run,
 };
 
 use command_palette_hooks::CommandPaletteFilter;
@@ -116,6 +124,14 @@ actions!(
         MoveChatToTab,
     ]
 );
+
+/// Shows what a chat does as a diagram, in a tab: its agent and the subagents it starts as
+/// nodes. Handled by the crate that draws diagrams, which depends on this one.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = agent_chat, no_json)]
+pub struct OpenChatLive {
+    pub chat: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -233,6 +233,7 @@
   "done": "xong",
   "failed": "thất bại",
   "ready to start": "sẵn sàng bắt đầu",
+  "starts at {time}": "bắt đầu lúc {time}",
   "running": "đang chạy",
   "waiting for other tasks": "đang chờ các tác vụ khác",
   "Task '{task}' failed and will be tried again: {error}": "Tác vụ '{task}' thất bại và sẽ được thử lại: {error}",
@@ -335,5 +336,19 @@
   "{path} is larger than 24 MB": "{path} lớn hơn 24 MB",
   "{seconds}s": "{seconds} giây",
   "{used} / {total} tokens": "{used} / {total} token",
-  "… {count} more lines": "… còn {count} dòng nữa"
+  "… {count} more lines": "… còn {count} dòng nữa",
+  "Watch Live": "Xem trực tiếp",
+  "Watch live": "Xem trực tiếp",
+  "Show this chat as a diagram: its agent, the subagents it starts and what each of them does": "Hiện chat này dưới dạng sơ đồ: agent chính, các sub agent nó tạo ra và việc từng agent đang làm",
+  "Couldn't use the new result: {error}": "Không dùng được kết quả mới: {error}",
+  "Node \"{node}\" failed. What changes in this chat from here on does not go into the workflow.": "Node \"{node}\" đã thất bại. Thay đổi trong chat này từ đây không vào workflow.",
+  "Node \"{node}\" is done. What changes in this chat from here on does not go into the workflow.": "Node \"{node}\" đã xong. Thay đổi trong chat này từ đây không vào workflow.",
+  "Node \"{node}\" is done. What changes in this chat from here on does not go into the workflow. Once the whole workflow has ended you can have it use the new result.": "Node \"{node}\" đã xong. Thay đổi trong chat này từ đây không vào workflow. Khi cả workflow kết thúc, bạn có thể cho nó dùng kết quả mới.",
+  "Node \"{node}\" is done. What changes in this chat from here on does not go into the workflow. The coordinator already worked from its result, so to use a new one run the workflow again.": "Node \"{node}\" đã xong. Thay đổi trong chat này từ đây không vào workflow. Node điều phối đã làm việc dựa trên kết quả của nó, nên muốn dùng kết quả mới thì hãy chạy lại workflow.",
+  "This is an earlier run of node \"{node}\". What changes in this chat does not go into the workflow.": "Đây là lần chạy trước của node \"{node}\". Thay đổi trong chat này không vào workflow.",
+  "Use the new result": "Dùng kết quả mới",
+  "Use the new result and run the nodes after it again": "Dùng kết quả mới và chạy lại các node sau",
+  "Run Again": "Chạy lại",
+  "Run {count} nodes after \"{node}\" again?": "Chạy lại {count} node sau \"{node}\"?",
+  "They start over in new chats from the files and the last reply of this chat as they are now. What they left before is replaced in this run, and their agents use tokens again.": "Các node đó chạy lại từ đầu trong chat mới, dựa trên file và câu trả lời cuối của chat này ở thời điểm hiện tại. Kết quả cũ của chúng trong lần chạy này bị thay thế, và agent của chúng lại tốn token."
 }

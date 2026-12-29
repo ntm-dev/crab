@@ -40,7 +40,8 @@ pub(crate) struct Bundle {
 }
 
 /// The transcript as it may be shared: unsent messages are dropped, and attached files, which
-/// are paths on this machine, are forgotten.
+/// are paths on this machine, are forgotten. So is what tools gave back, which can be the content
+/// of any file the agent read.
 fn shareable(entries: Vec<SerializedEntry>) -> Vec<SerializedEntry> {
     entries
         .into_iter()
@@ -58,6 +59,23 @@ fn shareable(entries: Vec<SerializedEntry>) -> Vec<SerializedEntry> {
                 attachments: Vec::new(),
                 skills,
                 undelivered,
+            },
+            SerializedEntry::Tool {
+                id,
+                call,
+                status,
+                diff,
+                started_at,
+                ended_at,
+                output: _,
+            } => SerializedEntry::Tool {
+                id,
+                call,
+                status,
+                output: None,
+                diff,
+                started_at,
+                ended_at,
             },
             other => other,
         })

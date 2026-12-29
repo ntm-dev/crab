@@ -21,7 +21,7 @@ pub(crate) type Pick = Rc<dyn Fn(&mut DiagramView, &mut Context<DiagramView>)>;
 #[derive(Clone)]
 pub(crate) struct Item {
     pub(crate) label: SharedString,
-    icon: Option<(IconName, Color)>,
+    pub(crate) icon: Option<(IconName, Color)>,
     pub(crate) chosen: bool,
     pub(crate) pick: Pick,
 }
@@ -30,9 +30,9 @@ pub(crate) struct Item {
 pub(crate) struct Chip {
     /// Its debug selector is `diagram-inspector-{name}`.
     pub(crate) name: &'static str,
-    mark: Option<(IconName, Color)>,
+    pub(crate) mark: Option<(IconName, Color)>,
     pub(crate) label: SharedString,
-    tooltip: SharedString,
+    pub(crate) tooltip: SharedString,
     pub(crate) items: Vec<Item>,
 }
 
@@ -42,7 +42,7 @@ fn agent_mark(agent: &WorkflowAgent) -> (IconName, Color) {
     (agent.icon, color)
 }
 
-fn render_chip(chip: Chip, node: &str, view: WeakEntity<DiagramView>) -> AnyElement {
+pub(crate) fn render_chip(chip: Chip, node: &str, view: WeakEntity<DiagramView>) -> AnyElement {
     let selector = format!("diagram-inspector-{}", chip.name);
     let trigger = ButtonLike::new(SharedString::from(format!("{selector}-{node}")))
         .size(ButtonSize::Compact)

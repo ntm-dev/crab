@@ -985,6 +985,7 @@ mod tests {
             settings: Default::default(),
             coordinator: false,
             integrator: false,
+            start: None,
         }
     }
 
@@ -1385,6 +1386,7 @@ mod tests {
             from_side: None,
             to_side: None,
             kind: orchestrator::EdgeKind::AfterSuccess,
+            wait_minutes: None,
         };
         assert_eq!(edge_positions(&edge), (Position::Right, Position::Left));
         edge.from_side = Some(Side::Bottom);
@@ -1424,6 +1426,7 @@ mod tests {
             from_side: None,
             to_side: None,
             kind: orchestrator::EdgeKind::AfterSuccess,
+            wait_minutes: None,
         });
         let edge = Some(d.edges[0].clone());
         let v = view(10.0, 20.0, 2.0);

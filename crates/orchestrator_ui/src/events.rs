@@ -9,6 +9,8 @@ pub(crate) enum ChangeKind {
     Saved,
     Renamed,
     Deleted,
+    /// When it runs by itself changed, or a time it was to run came.
+    Scheduled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

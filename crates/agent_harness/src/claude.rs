@@ -179,6 +179,9 @@ impl ClaudeHarness {
             "--permission-prompt-tool",
             "stdio",
         ]);
+        // Without it nothing is said of what a subagent's own subagents do. The same as
+        // `--forward-subagent-text`, which older versions would refuse to start with.
+        cmd.env("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT", "1");
         if let Some(model) = &request.model {
             let choice = request
                 .model_options
@@ -630,6 +633,22 @@ impl Harness for ClaudeHarness {
         let cwd = cwd.to_owned();
         let session_id = session_id.to_owned();
         tokio::task::spawn_blocking(move || history::read_history(&config_dir, &cwd, &session_id))
+            .await
+            .map_err(|error| HarnessError::Protocol(error.to_string()))?
+    }
+
+    fn deletes_saved_sessions(&self) -> bool {
+        true
+    }
+
+    async fn delete_saved_session(
+        &self,
+        _cwd: &std::path::Path,
+        session_id: &str,
+    ) -> Result<(), HarnessError> {
+        let config_dir = self.config_dir();
+        let session_id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || history::delete_session(&config_dir, &session_id))
             .await
             .map_err(|error| HarnessError::Protocol(error.to_string()))?
     }
@@ -1604,6 +1623,15 @@ mod tests {
                 .any(|arg| arg == "--no-session-persistence")
         };
         assert!(persists(&request));
+        assert!(
+            harness
+                .build_command(&PathBuf::from("claude"), &request, None)
+                .as_std()
+                .get_envs()
+                .any(|(name, value)| name == "CLAUDE_CODE_FORWARD_SUBAGENT_TEXT"
+                    && value.is_some_and(|value| value == "1")),
+            "the work of a subagent's own subagents is asked for"
+        );
         request.ephemeral = true;
         assert!(!persists(&request));
     }

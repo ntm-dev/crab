@@ -19,7 +19,7 @@ use gpui::{
 };
 use i18n::{n, t};
 use orchestrator::{
-    Diagram, DiagramStore, DiagramSummary, LoadError, Workflow, diagrams_directory,
+    Diagram, DiagramStore, DiagramSummary, LoadError, Run, Status, Workflow, diagrams_directory,
 };
 use settings::{DockSide, Settings as _};
 use std::{path::PathBuf, time::SystemTime};
@@ -232,6 +232,8 @@ pub struct DiagramPanel {
     sort: SortBy,
     /// When each diagram last ran, failed and succeeded, as last read, for the orders by runs.
     runs: DiagramRunsById,
+    /// When the diagrams run by themselves, as last read.
+    schedules: orchestrator::schedule::Schedules,
     /// Whether the panel is the app's: it reads the runs and saves its order. A test's panel does
     /// neither, so it depends on nothing outside its directory.
     in_app: bool,
@@ -260,6 +262,7 @@ impl DiagramPanel {
             entries: Vec::new(),
             sort: SortBy::default(),
             runs: DiagramRunsById::default(),
+            schedules: Default::default(),
             in_app: false,
             selected: None,
             renaming: None,
@@ -335,6 +338,9 @@ impl DiagramPanel {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.entries = self.store.list();
+        if let Some(schedules) = self.store.schedules().load().log_err() {
+            self.schedules = schedules;
+        }
         sort_entries(&mut self.entries, self.sort, &self.runs);
         self.read_runs(cx);
         if let Some(selected) = &self.selected
@@ -868,6 +874,39 @@ impl DiagramPanel {
                 .into_any_element(),
         };
         let selector = format!("diagram-row-{}", summary.id);
+        let next_run = self
+            .schedules
+            .get(&summary.id)
+            .and_then(|schedule| schedule.next);
+        let live = agent_chat::live_run_of_diagram(&summary.id, cx);
+        let live = live.as_ref().map(|handle| handle.run(cx));
+        let now_ms = orchestrator::now_ms();
+        let nodes = RowNodes::of(summary, live, now_ms);
+        let clock = (next_run.is_some() || nodes.timed > 0).then(|| {
+            let next_task = live.and_then(|run| run.next_timed_start(now_ms));
+            let label = |at| orchestrator::schedule::clock_label(at, now_ms);
+            let tooltip = match (next_task, next_run) {
+                (Some(at), _) => t!("Next task starts at {time}", time = label(at)),
+                (None, Some(at)) => t!("Next run: {time}", time = label(at)),
+                (None, None) => t!("Some nodes start on a timer"),
+            };
+            let (name, color) = if nodes.is_held_by_a_timer() {
+                ("waiting", Color::Warning)
+            } else {
+                ("scheduled", Color::Muted)
+            };
+            let selector = format!("diagram-row-{name}-{}", summary.id);
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .flex_none()
+                .tooltip(Tooltip::text(tooltip))
+                .child(
+                    Icon::new(IconName::Clock)
+                        .size(IconSize::Small)
+                        .color(color),
+                )
+        });
         let id = summary.id.clone();
         let menu_id = summary.id.clone();
         v_flex()
@@ -900,7 +939,8 @@ impl DiagramPanel {
                     .w_full()
                     .gap(px(SPACING))
                     .child(title)
-                    .children(agent_chat::diagram_is_running(&summary.id, cx).then(|| {
+                    .children(clock)
+                    .children(nodes.any_running.then(|| {
                         let selector = format!("diagram-row-running-{}", summary.id);
                         div()
                             .id(SharedString::from(selector.clone()))
@@ -924,9 +964,11 @@ impl DiagramPanel {
             )
             .child(
                 div()
+                    .w_full()
+                    .truncate()
                     .text_size(font_size(DETAILS_FONT_SIZE))
                     .text_color(details_color)
-                    .child(node_count_label(summary.node_count)),
+                    .child(nodes.label()),
             )
             .into_any_element()
     }
@@ -1062,6 +1104,62 @@ fn node_count_label(count: usize) -> SharedString {
         t!("{count} node", count = count)
     } else {
         t!("{count} nodes", count = count)
+    }
+}
+
+/// What a row says about the nodes of its diagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowNodes {
+    count: usize,
+    /// Those that start on a timer; while the diagram runs, those of them yet to start.
+    timed: usize,
+    /// While the diagram runs: how many ended, done or failed, and whether any has started.
+    run: Option<(usize, bool)>,
+    /// Whether a node runs right now: a run whose nodes left all wait for their time has none.
+    any_running: bool,
+}
+
+impl RowNodes {
+    fn of(summary: &DiagramSummary, live: Option<&Run>, now: u64) -> Self {
+        let Some(run) = live else {
+            return Self {
+                count: summary.node_count,
+                timed: summary.timed_nodes,
+                run: None,
+                any_running: false,
+            };
+        };
+        let (done, count, failed) = crate::history::run_counts(run);
+        let started = run.states.values().any(|state| !state.tries.is_empty());
+        Self {
+            count,
+            timed: run.timed_to_start(now),
+            run: Some((done + failed, started)),
+            any_running: run
+                .states
+                .values()
+                .any(|state| state.status == Status::Running),
+        }
+    }
+
+    /// Whether the run is under way with nodes left that a timer holds back.
+    fn is_held_by_a_timer(&self) -> bool {
+        self.timed > 0 && self.run.is_some_and(|(_, started)| started)
+    }
+
+    fn label(&self) -> String {
+        let mut parts = vec![node_count_label(self.count)];
+        match self.run {
+            Some((ended, _)) => {
+                parts.push(t!("{count} ran", count = ended));
+                if self.timed > 0 {
+                    parts.push(t!("{count} waiting for a timer", count = self.timed));
+                }
+            }
+            None if self.timed > 0 => parts.push(t!("{count} timed", count = self.timed)),
+            None => {}
+        }
+        parts.join(" · ")
     }
 }
 
@@ -2011,5 +2109,68 @@ depends_on = ["api"]
         assert_eq!(node_count_label(0).as_ref(), "0 nodes");
         assert_eq!(node_count_label(1).as_ref(), "1 node");
         assert_eq!(node_count_label(3).as_ref(), "3 nodes");
+    }
+
+    /// Plan, then Build a minute after it by their arrow, and Docs ten minutes after it.
+    fn timed_diagram() -> Diagram {
+        let mut diagram = Diagram::new("Nightly");
+        for title in ["Plan", "Build", "Docs"] {
+            diagram.add_node(title, 0., 0.);
+        }
+        for node in &mut diagram.nodes {
+            node.prompt = "do it".into();
+        }
+        diagram.connect("plan", "build").unwrap();
+        diagram.connect("plan", "docs").unwrap();
+        diagram.set_edge_wait("plan", "build", Some(1));
+        diagram.nodes[2].start = Some(orchestrator::TaskStart::AfterMinutes(10));
+        diagram
+    }
+
+    #[test]
+    fn a_row_tells_the_nodes_that_ran_and_those_a_timer_holds_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DiagramStore::new(directory.path().to_path_buf());
+        let diagram = store.save_new(timed_diagram()).unwrap();
+        let summary = store.list().remove(0).unwrap();
+        let mut run = Run::new(diagram.to_workflow().unwrap()).unwrap();
+        let now = orchestrator::now_ms();
+        let row = |run: Option<&Run>| {
+            let nodes = RowNodes::of(&summary, run, now);
+            (nodes.label(), nodes.is_held_by_a_timer())
+        };
+        assert_eq!(row(None), ("3 nodes · 2 timed".into(), false));
+        assert_eq!(
+            row(Some(&run)),
+            ("3 nodes · 0 ran · 2 waiting for a timer".into(), false)
+        );
+        let any_running = |run: &Run| RowNodes::of(&summary, Some(run), now).any_running;
+        assert!(!any_running(&run));
+        run.start("plan").unwrap();
+        assert!(row(Some(&run)).1, "a node runs and others wait");
+        assert!(any_running(&run));
+        run.finish("plan").unwrap();
+        assert!(!any_running(&run), "the nodes left wait for their time");
+        assert_eq!(
+            row(Some(&run)),
+            ("3 nodes · 1 ran · 2 waiting for a timer".into(), true)
+        );
+        for id in ["build", "docs"] {
+            run.start(id).unwrap();
+            run.finish(id).unwrap();
+        }
+        assert_eq!(row(Some(&run)), ("3 nodes · 3 ran".into(), false));
+    }
+
+    #[gpui::test]
+    fn a_row_with_a_timed_node_has_a_clock(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DiagramStore::new(directory.path().to_path_buf());
+        let timed = store.save_new(timed_diagram()).unwrap().id;
+        let plain = save(directory.path(), "Plain", HOUR);
+        let (_panel, cx) = open(directory.path(), cx);
+        let clock = |id: &str| selector(format!("diagram-row-scheduled-{id}"));
+        assert!(cx.debug_bounds(clock(&timed)).is_some());
+        assert!(cx.debug_bounds(clock(&plain)).is_none());
     }
 }

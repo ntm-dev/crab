@@ -1,8 +1,9 @@
 # Beta releases. Every push to the beta branch is released as a GitHub pre-release, so only
 # installs that chose the beta update channel receive it. The workflow picks the version
-# (script/next-beta-version), commits the bump to the beta branch, tags it, and calls the shared
-# build. The release notes are the titles of the pull requests merged since the previous release:
-# betas need no CHANGELOG entry.
+# (script/next-beta-version), commits the bump, pushes it as a tag, and calls the shared build. The
+# bump is only in the tag: the beta branch takes changes through pull requests alone, and the next
+# version is counted from the tags. The release notes are the titles of the pull requests merged
+# since the previous release: betas need no CHANGELOG entry.
 name: release-beta
 on:
   push:
@@ -15,8 +16,7 @@ permissions:
   contents: write
 jobs:
   tag:
-    # The commit this workflow pushes does not start it again (the token it pushes with never
-    # starts workflows); this covers a bump that someone merged in by hand.
+    # Covers a bump that someone merged in by hand.
     if: ${{ !startsWith(github.event.head_commit.message, 'Bump to ') }}
     runs-on: ubuntu-24.04
     outputs:
@@ -47,7 +47,7 @@ jobs:
           git add crates/crab/Cargo.toml Cargo.lock
           git commit --quiet -m "Bump to $version"
           git tag "$tag"
-          git push origin "HEAD:${GITHUB_REF_NAME}" "refs/tags/$tag"
+          git push origin "refs/tags/$tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   release:

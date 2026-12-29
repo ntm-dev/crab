@@ -1160,6 +1160,12 @@ pub struct AgentChatSettingsContent {
     ///
     /// Default: true
     pub clean_up_workflow_worktrees: Option<bool>,
+    /// Delete the sessions Claude Code and OpenCode keep of the chats of workflow nodes: 7 days after the
+    /// last message to a finished node, or with the workflow. Crab keeps its own copy of each chat, and
+    /// sends it as text when you write to the chat again.
+    ///
+    /// Default: false
+    pub clean_up_agent_sessions: Option<bool>,
     /// Let Claude Code chats use your Chrome browser through the Claude in Chrome extension.
     ///
     /// Default: true

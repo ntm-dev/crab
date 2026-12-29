@@ -216,6 +216,8 @@ pub(crate) struct Editing {
     pub(crate) grip_hover: Option<String>,
     /// Whether the settings are open in the sidebar.
     pub(crate) settings_open: bool,
+    /// When the diagram runs by itself, and the form that sets it.
+    pub(crate) schedule: crate::schedule::ScheduleForm,
     /// The width of the sidebar and where it is scrolled to.
     pub(crate) sidebar: crate::toolbar::Sidebar,
     /// The color picker that is open under a swatch of the settings or the inspector.
@@ -244,7 +246,9 @@ pub(crate) struct Editing {
     pub(crate) minimap_drag: Option<crate::minimap::MapScale>,
     pub(crate) inspector: Option<Inspector>,
     /// The stop words field of the selected loop arrow (see [`crate::edge_inspector`]).
-    pub(crate) loop_field: Option<crate::edge_inspector::LoopField>,
+    pub(crate) loop_field: Option<crate::edge_inspector::EdgeField>,
+    /// The minutes field of the selected arrow, a loop aside.
+    pub(crate) wait_field: Option<crate::edge_inspector::EdgeField>,
     /// The node the view still has to scroll clear of the inspector, once the panel has been
     /// laid out (see [`DiagramView::reveal_beside_inspector`]). Set when the selection changes,
     /// dropped by a drag.
@@ -387,8 +391,12 @@ impl DiagramView {
         }
     }
 
-    /// Selects a node, an edge or nothing. Selecting something opens its inspector.
+    /// Selects a node, an edge or nothing. Selecting something opens its inspector. A subagent
+    /// picked is let go of either way.
     pub(crate) fn select(&mut self, selection: Option<Selection>, cx: &mut Context<Self>) {
+        if self.drop_picked_subagent() {
+            cx.notify();
+        }
         if self.editing.selection != selection {
             self.editing.selection = selection;
             self.editing.history.break_merge();
@@ -551,13 +559,17 @@ impl DiagramView {
             .cloned();
         self.diagram.nodes = snapshot.nodes;
         self.diagram.edges = snapshot.edges;
-        self.diagram.settings = snapshot.settings;
+        self.diagram.settings = DiagramSettings {
+            show_subagents: self.diagram.settings.show_subagents,
+            ..snapshot.settings
+        };
         self.editing.history.break_merge();
         self.editing.picker = None;
         self.editing.icon_grid = None;
         self.editing.gesture = None;
-        // A loop's field shows the words as they were; it is made again.
+        // An arrow's field shows what it said before; it is made again.
         self.editing.loop_field = None;
+        self.editing.wait_field = None;
         if let [id] = came_back.as_slice() {
             self.select(Some(Selection::Node(id.clone())), cx);
         } else {
@@ -581,7 +593,7 @@ impl DiagramView {
         cx.notify();
     }
 
-    fn change_node(
+    pub(crate) fn change_node(
         &mut self,
         id: &str,
         unchanged: impl Fn(&Node) -> bool,
@@ -776,11 +788,15 @@ impl DiagramView {
         let view = self.diagram.viewport;
         if self.viewing() {
             self.editing.gesture = None;
-            let Some(id) = node_at(self.drawn(), &view, position) else {
-                return false;
-            };
-            self.select(Some(Selection::Node(id)), cx);
-            return true;
+            if let Some(id) = node_at(self.drawn(), &view, position) {
+                self.select(Some(Selection::Node(id)), cx);
+                return true;
+            }
+            if let Some(id) = self.subagent_at(position) {
+                self.pick_subagent(&id, cx);
+                return true;
+            }
+            return false;
         }
         if let Some((from, side)) = handle_at(&self.diagram, &view, position) {
             self.editing.gesture = Some(Gesture::Connect {
@@ -826,6 +842,11 @@ impl DiagramView {
         if let Some(id) = self.added_at(position) {
             self.editing.gesture = None;
             self.select(Some(Selection::Node(id)), cx);
+            return true;
+        }
+        if let Some(id) = self.subagent_at(position) {
+            self.editing.gesture = None;
+            self.pick_subagent(&id, cx);
             return true;
         }
         // The paths as last drawn: routing them again on every press would search the grid.
@@ -1073,7 +1094,10 @@ impl DiagramView {
             "escape" if !modifiers.modified() && self.editing.picker.is_some() => {
                 self.close_picker(cx)
             }
-            "escape" if !modifiers.modified() && self.editing.settings_open => {
+            "escape"
+                if !modifiers.modified()
+                    && (self.editing.settings_open || self.editing.schedule.open) =>
+            {
                 self.close_settings(cx)
             }
             "escape" if !modifiers.modified() && self.viewing() => self.stop_viewing(cx),
@@ -1601,6 +1625,7 @@ mod tests {
                 from_side: None,
                 to_side: None,
                 kind: orchestrator::EdgeKind::AfterSuccess,
+                wait_minutes: None,
             }]
         );
         assert_eq!(
@@ -1679,6 +1704,7 @@ mod tests {
             from_side,
             to_side,
             kind: orchestrator::EdgeKind::AfterSuccess,
+            wait_minutes: None,
         }
     }
 
@@ -2092,6 +2118,7 @@ mod tests {
                 from_side: None,
                 to_side: None,
                 kind: orchestrator::EdgeKind::AfterSuccess,
+                wait_minutes: None,
             }))
         );
         assert!(view.read_with(cx, |view, _| view.selected().is_none()));
@@ -2108,6 +2135,7 @@ mod tests {
                 from_side: None,
                 to_side: None,
                 kind: orchestrator::EdgeKind::AfterSuccess,
+                wait_minutes: None,
             }]
         );
     }

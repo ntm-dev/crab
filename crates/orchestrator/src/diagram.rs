@@ -58,6 +58,8 @@ pub struct DiagramSettings {
     pub node_background: Option<String>,
     /// Which edge of the nodes the view's "Auto layout" lines up.
     pub layout_align: LayoutAlign,
+    /// Whether the subagents the agents of a run start are drawn beside their nodes.
+    pub show_subagents: bool,
 }
 
 impl Default for DiagramSettings {
@@ -68,6 +70,7 @@ impl Default for DiagramSettings {
             node_color: None,
             node_background: None,
             layout_align: LayoutAlign::default(),
+            show_subagents: true,
         }
     }
 }
@@ -133,6 +136,9 @@ pub struct Node {
     /// node. At most one per diagram.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub integrator: bool,
+    /// When the task starts (see [`TaskSpec::start`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<crate::TaskStart>,
 }
 
 impl Node {
@@ -193,6 +199,9 @@ pub struct Edge {
     /// When `to` may start; saved only when it is not the default.
     #[serde(default, skip_serializing_if = "EdgeKind::is_default")]
     pub kind: EdgeKind,
+    /// Minutes to wait once `from` has ended before `to` starts. A loop has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_minutes: Option<u32>,
 }
 
 /// What an arrow asks of the task it leaves before the task it points to starts.
@@ -390,6 +399,7 @@ impl Diagram {
             settings: TaskSettings::default(),
             coordinator: false,
             integrator: false,
+            start: None,
         });
         id
     }
@@ -422,6 +432,7 @@ impl Diagram {
             from_side: from_side.filter(|side| *side != Side::Right),
             to_side: to_side.filter(|side| *side != Side::Left),
             kind: EdgeKind::default(),
+            wait_minutes: None,
         });
         Ok(())
     }
@@ -470,6 +481,7 @@ impl Diagram {
             from_side,
             to_side,
             kind: kind.clone(),
+            wait_minutes: None,
         });
         Ok(kind)
     }
@@ -480,6 +492,18 @@ impl Diagram {
         match self.edges.iter_mut().find(|edge| edge.joins(from, to)) {
             Some(edge) if edge.kind.is_loop() == kind.is_loop() => {
                 edge.kind = kind;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets how many minutes `to` waits once `from` has ended; `None` is not at all. Returns
+    /// whether there is such an arrow, a loop aside.
+    pub fn set_edge_wait(&mut self, from: &str, to: &str, minutes: Option<u32>) -> bool {
+        match self.edges.iter_mut().find(|edge| edge.joins(from, to)) {
+            Some(edge) if !edge.kind.is_loop() => {
+                edge.wait_minutes = minutes;
                 true
             }
             _ => false,
@@ -546,6 +570,19 @@ impl Diagram {
         false
     }
 
+    /// How many nodes start on a timer: their own, or that of an arrow into them.
+    pub fn timed_nodes(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|node| {
+                node.start.is_some()
+                    || self
+                        .forward_edges()
+                        .any(|edge| edge.to == node.id && edge.wait_minutes.is_some())
+            })
+            .count()
+    }
+
     /// The arrows that make a task wait: all but the loops.
     pub fn forward_edges(&self) -> impl Iterator<Item = &Edge> {
         self.edges.iter().filter(|edge| !edge.kind.is_loop())
@@ -575,6 +612,12 @@ impl Diagram {
                 coordinator: node.coordinator,
                 integrator: node.integrator,
                 settings: node.settings.clone(),
+                start: node.start,
+                waits: self
+                    .forward_edges()
+                    .filter(|edge| edge.to == node.id)
+                    .filter_map(|edge| Some((edge.from.clone(), edge.wait_minutes?)))
+                    .collect(),
             })
             .collect();
         let ids: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
@@ -685,8 +728,13 @@ impl Diagram {
                 settings: task.settings.clone(),
                 coordinator: task.coordinator,
                 integrator: task.integrator,
+                start: task.start,
             });
         }
+        let wait = |from: &String, to: &str| {
+            let task = workflow.tasks.iter().find(|task| task.id == to)?;
+            task.waits.get(from).copied()
+        };
         let arrow = |diagram: &mut Diagram, from: &String, to: &str, kind: EdgeKind| {
             // There is at most one arrow between a pair: a task listed in both `depends_on` and
             // `after` keeps the stricter one, which comes first.
@@ -696,6 +744,7 @@ impl Diagram {
                     to: to.to_string(),
                     from_side: None,
                     to_side: None,
+                    wait_minutes: wait(from, to).filter(|_| !kind.is_loop()),
                     kind,
                 });
             }
@@ -778,6 +827,7 @@ impl Diagram {
             settings: task.settings.clone(),
             coordinator: false,
             integrator: false,
+            start: task.start,
         });
         let edge = |from: &str, kind: EdgeKind| Edge {
             from: from.to_string(),
@@ -785,6 +835,7 @@ impl Diagram {
             from_side: None,
             to_side: None,
             kind,
+            wait_minutes: task.waits.get(from).copied(),
         };
         if task.depends_on.is_empty() {
             self.edges.push(Edge {
@@ -949,6 +1000,8 @@ mod tests {
             coordinator: false,
             integrator: false,
             settings: Default::default(),
+            start: None,
+            waits: Default::default(),
         };
 
         diagram.place_added(&added("one", &[&a, &b]), "One", &lead);
@@ -1149,6 +1202,7 @@ mod tests {
                 from_side: None,
                 to_side: None,
                 kind: EdgeKind::AfterSuccess,
+                wait_minutes: None,
             }]
         );
     }
@@ -1305,6 +1359,7 @@ stop_when = "LGTM"
             from_side: None,
             to_side: None,
             kind: EdgeKind::AfterSuccess,
+            wait_minutes: None,
         };
         for (index, node) in diagram.nodes.iter_mut().enumerate() {
             node.x = index as f32 * 7.;
@@ -1344,6 +1399,7 @@ stop_when = "LGTM"
                 settings: TaskSettings::default(),
                 coordinator: false,
                 integrator: false,
+                start: None,
             })
             .collect();
         diagram.edges = edges
@@ -1354,6 +1410,7 @@ stop_when = "LGTM"
                 from_side: None,
                 to_side: None,
                 kind: EdgeKind::AfterSuccess,
+                wait_minutes: None,
             })
             .collect();
         diagram
@@ -1399,6 +1456,46 @@ stop_when = "LGTM"
         for key in ["settings", "color", "icon", "width", "height"] {
             assert!(!written.contains(key), "{key} written: {written}");
         }
+    }
+
+    #[test]
+    fn when_a_node_starts_goes_to_its_task_and_back() {
+        let (mut diagram, _) = diagram_with(&["Plan"]);
+        diagram.nodes[0].prompt = "plan it".into();
+        assert!(!serde_json::to_string(&diagram.nodes[0]).unwrap().contains("start"));
+        let start = crate::TimeOfDay::parse("09:30").map(crate::TaskStart::At);
+        diagram.nodes[0].start = start;
+        let back: Diagram =
+            serde_json::from_str(&serde_json::to_string(&diagram).unwrap()).unwrap();
+        assert_eq!(back, diagram);
+        let workflow = diagram.to_workflow().unwrap();
+        assert_eq!(workflow.tasks[0].start, start);
+        assert_eq!(Diagram::from_workflow(&workflow).unwrap().nodes[0].start, start);
+    }
+
+    #[test]
+    fn the_wait_of_an_arrow_goes_to_the_task_it_points_to_and_back() {
+        let (mut diagram, ids) = diagram_with(&["Plan", "Build"]);
+        for node in &mut diagram.nodes {
+            node.prompt = "do it".into();
+        }
+        let (plan, build) = (ids[0].as_str(), ids[1].as_str());
+        diagram.connect(plan, build).unwrap();
+        assert!(!serde_json::to_string(&diagram).unwrap().contains("wait"));
+        assert!(diagram.set_edge_wait(plan, build, Some(60)));
+        assert!(!diagram.set_edge_wait(build, plan, Some(60)), "no such arrow");
+        // It stays when the arrow is given another kind.
+        assert!(diagram.set_edge_kind(plan, build, EdgeKind::AfterFinish));
+        let saved: Diagram =
+            serde_json::from_str(&serde_json::to_string(&diagram).unwrap()).unwrap();
+        assert_eq!(saved, diagram);
+        let workflow = diagram.to_workflow().unwrap();
+        assert_eq!(workflow.tasks[1].waits, [(plan.to_string(), 60)].into());
+        let back = Diagram::from_workflow(&workflow).unwrap();
+        assert_eq!(back.edges[0].wait_minutes, Some(60));
+
+        diagram.draw_arrow(build, None, plan, None).unwrap();
+        assert!(!diagram.set_edge_wait(build, plan, Some(60)), "a loop has no wait");
     }
 
     #[test]
