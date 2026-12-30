@@ -47,7 +47,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use ui::{Tooltip, prelude::*, rems_from_px};
 use util::ResultExt as _;
 use workspace::{
-    Toast, Workspace, WorkspaceId,
+    ItemNavHistory, Toast, Workspace, WorkspaceId,
     item::{Item, ItemEvent},
     notifications::NotificationId,
 };
@@ -277,6 +277,7 @@ pub struct DiagramView {
     /// Shows a toast when a save fails, and starts runs. Unset until the view is added to a
     /// workspace.
     pub(crate) workspace: Option<WeakEntity<Workspace>>,
+    nav_history: Option<ItemNavHistory>,
     /// The run shown on the nodes, and how a new one starts (see [`crate::run`]).
     pub(crate) running: Running,
     /// The selection, the gesture under way, the inspector and the rest of [`crate::edit`].
@@ -322,6 +323,7 @@ impl DiagramView {
             store: Arc::new(store),
             focus_handle: cx.focus_handle(),
             workspace: None,
+            nav_history: None,
             running: Running::default(),
             editing: Editing::default(),
             pan: None,
@@ -711,6 +713,16 @@ impl Item for DiagramView {
             self.workspace = workspace;
             // It opens files in the workspace it was made with; the next frame makes it again.
             self.running.activity = None;
+        }
+    }
+
+    fn set_nav_history(&mut self, history: ItemNavHistory, _: &mut Window, _: &mut Context<Self>) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(history) = &mut self.nav_history {
+            history.push::<()>(None, None, cx);
         }
     }
 

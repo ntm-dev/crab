@@ -157,6 +157,7 @@ pub struct ChatView {
     side_pane_openings: usize,
     _side_pane_load: Task<()>,
     workspace: WeakEntity<Workspace>,
+    nav_history: Option<workspace::ItemNavHistory>,
     focus_handle: FocusHandle,
     store: Entity<AgentStore>,
     project: Entity<Project>,
@@ -358,6 +359,7 @@ impl ChatView {
             side_pane_openings: 0,
             _side_pane_load: Task::ready(()),
             workspace,
+            nav_history: None,
             focus_handle: cx.focus_handle(),
             store,
             project,
@@ -3700,6 +3702,21 @@ impl Item for ChatView {
         self.set_workspace(workspace.weak_handle(), cx);
     }
 
+    fn set_nav_history(
+        &mut self,
+        history: workspace::ItemNavHistory,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(history) = &mut self.nav_history {
+            history.push::<()>(None, None, cx);
+        }
+    }
+
     fn can_move_to_window(&self) -> bool {
         true
     }
@@ -3944,6 +3961,29 @@ mod tests {
             "moving to a tab twice reuses the subagent tab"
         );
         assert!(chat.read_with(cx, |chat, _| chat.side_pane_content().is_none()));
+
+        let active = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.active_item(cx).expect("a tab").item_id()
+            })
+        };
+        let subagent_tab = active(cx);
+        assert_ne!(subagent_tab, chat.entity_id());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.go_back(workspace.active_pane().downgrade(), window, cx)
+            })
+            .await
+            .expect("goes back");
+        assert_eq!(active(cx), chat.entity_id());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.go_forward(workspace.active_pane().downgrade(), window, cx)
+            })
+            .await
+            .expect("goes forward");
+        assert_eq!(active(cx), subagent_tab);
+
         let subagent_view = workspace
             .read_with(cx, |workspace, cx| {
                 workspace

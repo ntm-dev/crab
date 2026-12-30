@@ -36,7 +36,7 @@ use std::{cell::Cell, rc::Rc};
 use ui::prelude::*;
 use util::truncate_and_trailoff;
 use workspace::{
-    Workspace, WorkspaceId,
+    ItemNavHistory, Workspace, WorkspaceId,
     item::{Item, ItemEvent},
 };
 
@@ -80,6 +80,7 @@ pub(crate) struct ChatLiveView {
     panel: Entity<ActivityPanel>,
     selected: String,
     workspace: WeakEntity<Workspace>,
+    nav_history: Option<ItemNavHistory>,
     focus_handle: FocusHandle,
     pan: Option<Pan>,
     /// Whether the viewport was moved by hand: until then every agent is kept in sight.
@@ -269,6 +270,7 @@ impl ChatLiveView {
             panel,
             selected: ROOT.to_string(),
             workspace,
+            nav_history: None,
             focus_handle: cx.focus_handle(),
             pan: None,
             moved: false,
@@ -814,6 +816,16 @@ impl Item for ChatLiveView {
             .update(cx, |panel, _| panel.set_workspace(workspace.weak_handle()));
     }
 
+    fn set_nav_history(&mut self, history: ItemNavHistory, _: &mut Window, _: &mut Context<Self>) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(history) = &mut self.nav_history {
+            history.push::<()>(None, None, cx);
+        }
+    }
+
     fn can_move_to_window(&self) -> bool {
         true
     }
@@ -834,6 +846,7 @@ mod tests {
     use super::*;
     use crate::{
         activity::tests::{agent, nested},
+        run::tests::{FakeStarter, open_in_workspace, runnable},
         view::tests::init,
     };
     use agent_chat::StepKind;
@@ -871,6 +884,48 @@ mod tests {
             let tooltip = view.tab_tooltip_text(cx).expect("a tooltip");
             assert!(tooltip.ends_with(title), "{tooltip}");
         });
+    }
+
+    #[gpui::test]
+    async fn back_and_forward_come_to_workflow_and_live_tabs(cx: &mut TestAppContext) {
+        let (diagram, _directory, cx) = open_in_workspace(
+            runnable(),
+            std::rc::Rc::new(FakeStarter::default()),
+            cx,
+        )
+        .await;
+        let workspace = diagram
+            .read_with(cx, |diagram, _| diagram.workspace.clone())
+            .and_then(|workspace| workspace.upgrade())
+            .expect("the workspace it is in");
+        let live = workspace.update_in(cx, |workspace, window, cx| {
+            let feed = cx.new(|_| ActivityFeed::of_agents(nested()));
+            let handle = workspace.weak_handle();
+            let live = cx.new(|cx| ChatLiveView::new(feed, handle, cx));
+            workspace.add_item_to_active_pane(Box::new(live.clone()), None, true, window, cx);
+            live
+        });
+        let active = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.active_item(cx).expect("a tab").item_id()
+            })
+        };
+        for _ in 0..2 {
+            assert_eq!(active(cx), live.entity_id());
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.go_back(workspace.active_pane().downgrade(), window, cx)
+                })
+                .await
+                .expect("goes back");
+            assert_eq!(active(cx), diagram.entity_id());
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.go_forward(workspace.active_pane().downgrade(), window, cx)
+                })
+                .await
+                .expect("goes forward");
+        }
     }
 
     #[gpui::test]

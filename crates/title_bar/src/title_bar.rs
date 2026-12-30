@@ -269,21 +269,35 @@ impl Render for TitleBar {
                 IconButton::new("title-bar-go-back", IconName::ArrowLeft)
                     .icon_size(IconSize::Small)
                     .disabled(!can_go_back)
-                    .on_click(|_, window, cx| {
-                        if let Ok(action) = cx.build_action("pane::GoBack", None) {
-                            window.dispatch_action(action, cx);
-                        }
-                    }),
+                    // Not an action: with the focus in a side panel it would not reach the editor
+                    // area.
+                    .on_click(cx.listener(|title_bar, _, window, cx| {
+                        title_bar
+                            .workspace
+                            .update(cx, |workspace, cx| {
+                                let pane = workspace.active_pane().downgrade();
+                                workspace
+                                    .go_back(pane, window, cx)
+                                    .detach_and_log_err(cx);
+                            })
+                            .log_err();
+                    })),
             )
             .child(
                 IconButton::new("title-bar-go-forward", IconName::ArrowRight)
                     .icon_size(IconSize::Small)
                     .disabled(!can_go_forward)
-                    .on_click(|_, window, cx| {
-                        if let Ok(action) = cx.build_action("pane::GoForward", None) {
-                            window.dispatch_action(action, cx);
-                        }
-                    }),
+                    .on_click(cx.listener(|title_bar, _, window, cx| {
+                        title_bar
+                            .workspace
+                            .update(cx, |workspace, cx| {
+                                let pane = workspace.active_pane().downgrade();
+                                workspace
+                                    .go_forward(pane, window, cx)
+                                    .detach_and_log_err(cx);
+                            })
+                            .log_err();
+                    })),
             );
         let leading_inset = if window.is_fullscreen() || window.is_simple_fullscreen() {
             rems(0.5).into()

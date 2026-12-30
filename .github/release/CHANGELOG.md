@@ -55,6 +55,7 @@ All notable user-facing changes to Crab are listed here, newest first.
 - The Search panel shows a progress bar under its title while it searches, and the number of results and files below the search fields.
 - Language servers, and the processes they start, no longer stay behind and use memory when Crab quits, crashes or is killed.
 - The status bar changes color while a debug session is running, and the line the debugger stopped at has the yellow of VS Code. Themes can set `status_bar.debugging.background` and `status_bar.debugging.foreground`.
+- Back and Forward in the title bar return to the tabs of chats, workflows and **Watch Live**, and work while a side panel has the focus.
 - Colors that language servers provide are on by default, on top of the usual syntax colors. Set `semantic_tokens` to `off` to go back.
 - The Panda themes and the dark and light VS Code Modern and VS Code 2026 themes color more kinds of code, closer to the VS Code themes they come from.
 
