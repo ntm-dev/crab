@@ -6,13 +6,13 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use super::normalize::{decode_tool_use, handed_back, model_reported};
+use super::normalize::{decode_tool_use, handed_back, model_reported, plan_text};
 use crate::{AgentEvent, DoneStatus, ExternalSession, HarnessError, proto::tool_output_text};
 
 const TITLE_LIMIT: usize = 120;
 
 /// The CLI names each project folder after its path with every other character turned into `-`.
-fn project_dir(config_dir: &Path, cwd: &Path) -> PathBuf {
+pub(crate) fn project_dir(config_dir: &Path, cwd: &Path) -> PathBuf {
     let encoded: String = cwd
         .to_string_lossy()
         .chars()
@@ -88,7 +88,11 @@ fn user_text(record: &Value) -> Option<String> {
     {
         return None;
     }
-    let content = record.pointer("/message/content")?;
+    message_text(record.pointer("/message/content")?)
+}
+
+/// What the user said in the `content` of a message.
+pub(crate) fn message_text(content: &Value) -> Option<String> {
     if let Some(text) = content.as_str() {
         return typed_text(text);
     }
@@ -204,6 +208,9 @@ fn assistant_events(content: &Value) -> Vec<AgentEvent> {
                         assistant_message_id: String::new(),
                     });
                 } else if let Some(id) = block.get("id").and_then(Value::as_str) {
+                    if let Some(text) = plan_text(name, input) {
+                        events.push(AgentEvent::TextDelta { text });
+                    }
                     events.push(AgentEvent::ToolCall {
                         id: id.to_owned(),
                         call: decode_tool_use(name, input),

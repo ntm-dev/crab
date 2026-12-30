@@ -89,10 +89,22 @@ pub(crate) enum AppCommand {
     Terminal,
     Stop,
     Notes,
+    SideQuestion,
+    Permissions,
+    Context,
+    Usage,
+    Tasks,
+    Copy,
+    Rename,
+    Branch,
+    RemoteControl,
+    Plan,
+    Rewind,
+    Memory,
 }
 
 impl AppCommand {
-    const ALL: [AppCommand; 9] = [
+    const ALL: [AppCommand; 21] = [
         AppCommand::Model,
         AppCommand::New,
         AppCommand::Resume,
@@ -102,7 +114,38 @@ impl AppCommand {
         AppCommand::Terminal,
         AppCommand::Stop,
         AppCommand::Notes,
+        AppCommand::SideQuestion,
+        AppCommand::Permissions,
+        AppCommand::Context,
+        AppCommand::Usage,
+        AppCommand::Tasks,
+        AppCommand::Copy,
+        AppCommand::Rename,
+        AppCommand::Branch,
+        AppCommand::RemoteControl,
+        AppCommand::Plan,
+        AppCommand::Rewind,
+        AppCommand::Memory,
     ];
+
+    /// Stands in for a command of Claude Code that only works in its own app.
+    pub fn is_claudes(self) -> bool {
+        matches!(
+            self,
+            AppCommand::SideQuestion
+                | AppCommand::Permissions
+                | AppCommand::Context
+                | AppCommand::Usage
+                | AppCommand::Tasks
+                | AppCommand::Copy
+                | AppCommand::Rename
+                | AppCommand::Branch
+                | AppCommand::RemoteControl
+                | AppCommand::Plan
+                | AppCommand::Rewind
+                | AppCommand::Memory
+        )
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -115,6 +158,18 @@ impl AppCommand {
             AppCommand::Terminal => "terminal",
             AppCommand::Stop => "stop",
             AppCommand::Notes => "notes",
+            AppCommand::SideQuestion => "btw",
+            AppCommand::Permissions => "permissions",
+            AppCommand::Context => "context",
+            AppCommand::Usage => "usage",
+            AppCommand::Tasks => "tasks",
+            AppCommand::Copy => "copy",
+            AppCommand::Rename => "rename",
+            AppCommand::Branch => "branch",
+            AppCommand::RemoteControl => "remote-control",
+            AppCommand::Plan => "plan",
+            AppCommand::Rewind => "rewind",
+            AppCommand::Memory => "memory",
         }
     }
 
@@ -129,6 +184,22 @@ impl AppCommand {
             AppCommand::Terminal => t!("Crab: open a terminal"),
             AppCommand::Stop => t!("Crab: stop the agent"),
             AppCommand::Notes => t!("Crab: add my open notes on the code to the message"),
+            AppCommand::SideQuestion => {
+                t!("Crab: ask a side question, also while the agent works, without adding it to the chat")
+            }
+            AppCommand::Permissions => t!("Crab: choose what the agent may do"),
+            AppCommand::Context => t!("Crab: show what fills the context window"),
+            AppCommand::Usage => t!("Crab: show how much of your plan is used"),
+            AppCommand::Tasks => t!("Crab: show what runs in the background"),
+            AppCommand::Copy => t!("Crab: copy the last reply"),
+            AppCommand::Rename => t!("Crab: rename this chat"),
+            AppCommand::Branch => t!("Crab: go on in a copy of this chat"),
+            AppCommand::RemoteControl => {
+                t!("Crab: go on with this chat on claude.ai or in the Claude app too")
+            }
+            AppCommand::Plan => t!("Crab: have Claude plan first, and work once you approve"),
+            AppCommand::Rewind => t!("Crab: go back to before a message, with the files too"),
+            AppCommand::Memory => t!("Crab: open what Claude reads at the start of every chat"),
         }
     }
 
@@ -143,7 +214,19 @@ impl AppCommand {
             | AppCommand::New
             | AppCommand::Resume
             | AppCommand::Stop
-            | AppCommand::Notes => None,
+            | AppCommand::Notes
+            | AppCommand::SideQuestion
+            | AppCommand::Permissions
+            | AppCommand::Context
+            | AppCommand::Usage
+            | AppCommand::Tasks
+            | AppCommand::Copy
+            | AppCommand::Rename
+            | AppCommand::Branch
+            | AppCommand::RemoteControl
+            | AppCommand::Plan
+            | AppCommand::Rewind
+            | AppCommand::Memory => None,
         }
     }
 }
@@ -220,6 +303,17 @@ pub(crate) fn app_command_for_text(text: &str, items: &[CommandItem]) -> Option<
     })
 }
 
+/// What `text` asks beside the chat; empty when only the command is there.
+pub(crate) fn side_question_in<'a>(text: &'a str, items: &[CommandItem]) -> Option<&'a str> {
+    let (name, question) = agent_harness::leading_command(text)?;
+    items
+        .iter()
+        .any(|item| {
+            item.target == CommandTarget::App(AppCommand::SideQuestion) && item.name == name
+        })
+        .then_some(question)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +379,19 @@ mod tests {
         assert_eq!(app_command_for_text("/model", &items), None);
         assert_eq!(app_command_for_text("/new", &items), Some(AppCommand::New));
         assert_eq!(app_command_for_text("/new chat", &items), None);
+    }
+
+    #[test]
+    fn a_side_question_is_all_that_follows_its_command() {
+        let items = command_items(&[]);
+        assert_eq!(side_question_in("/btw why this\nway?", &items), Some("why this\nway?"));
+        assert_eq!(side_question_in("/btw", &items), Some(""));
+        assert_eq!(side_question_in("/btwice", &items), None);
+        assert_eq!(side_question_in("see /btw why", &items), None);
+
+        let items = command_items(&[agent("btw")]);
+        assert_eq!(side_question_in("/btw why", &items), None);
+        assert_eq!(side_question_in("/crab:btw why", &items), Some("why"));
     }
 
     #[test]

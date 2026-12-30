@@ -60,6 +60,9 @@ pub struct RunControls {
     pub interrupt: CancellationToken,
     /// Permission mode changes made while the run is going.
     pub permission: watch::Receiver<PermissionMode>,
+    /// The name to turn Remote Control on under, or `None` to have it off. Only a change counts,
+    /// not the value the run starts with. Closed once the agent's process has ended.
+    pub remote_control: watch::Receiver<Option<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +178,33 @@ pub trait Harness: Send + Sync {
         _request: RunRequest,
     ) -> Result<Option<ContextBreakdown>, HarnessError> {
         Ok(None)
+    }
+
+    /// Asks about the chat `request` would go on with, also while a turn of it runs. The agent
+    /// answers without tools, and nothing of it gets into the chat. `history` is what was asked
+    /// this way before.
+    async fn side_question(
+        &self,
+        _request: RunRequest,
+        _question: String,
+        _history: Vec<SideExchange>,
+    ) -> Result<String, HarnessError> {
+        Err(HarnessError::Protocol(
+            "this agent takes no side questions".into(),
+        ))
+    }
+
+    /// Puts the files the agent edited in the chat `request` resumes back to how they were before
+    /// the message `prompt_id`, and says which those are. A `dry_run` only says so.
+    async fn rewind_files(
+        &self,
+        _request: RunRequest,
+        _prompt_id: String,
+        _dry_run: bool,
+    ) -> Result<Vec<String>, HarnessError> {
+        Err(HarnessError::Protocol(
+            "this agent can't put files back".into(),
+        ))
     }
 
     /// The program and arguments that open `chat` in a terminal; `None` when it can't be.

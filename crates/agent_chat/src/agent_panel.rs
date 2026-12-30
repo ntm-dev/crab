@@ -3724,6 +3724,19 @@ mod tests {
             workspace.items_of_type::<ChatView>(cx).next().unwrap()
         });
         view.update_in(cx, |view, window, cx| {
+            view.set_draft("/btw how is it going?".into(), window, cx);
+            view.send_for_test(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "it does not end the session there");
+        view.read_with(cx, |view, cx| {
+            assert!(view.is_outside(cx));
+            assert_eq!(view.side_answers_for_test(cx).len(), 1);
+            assert_eq!(view.draft_for_test(cx).0, "");
+            let request = view.session().read(cx).context_request(cx);
+            assert_eq!(request.and_then(|request| request.resume).as_deref(), Some("ended"));
+        });
+        view.update_in(cx, |view, window, cx| {
             view.move_to_panel(&crate::MoveChatToPanel, window, cx)
         });
         cx.run_until_parked();

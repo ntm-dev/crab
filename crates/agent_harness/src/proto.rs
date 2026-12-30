@@ -43,6 +43,9 @@ pub enum PermissionMode {
     ReadOnly,
     ApproveForMe,
     FullAccess,
+    /// Only for Claude Code, and no choice of its own: the agent reads and plans, and changes
+    /// nothing until the user approves its plan. The chosen mode counts again from then on.
+    Plan,
 }
 
 impl PermissionMode {
@@ -67,7 +70,8 @@ impl PermissionMode {
 
     /// Falls back to `Auto` for modes the harness doesn't offer.
     pub fn for_harness(self, harness: HarnessId) -> Self {
-        if Self::choices(harness).contains(&self) {
+        let plans = self == Self::Plan && harness == HarnessId::ClaudeCode;
+        if plans || Self::choices(harness).contains(&self) {
             self
         } else {
             Self::Auto
@@ -118,7 +122,11 @@ pub struct ModelOptionChoice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRequest {
+    /// Empty, and without files and skills, to only start Claude Code, which then waits.
     pub prompt: String,
+    /// The id Claude Code is to save the prompt under, a UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
     /// Option id to choice id.
@@ -193,6 +201,13 @@ pub struct CloudSession {
     pub archived: bool,
     /// Unix seconds.
     pub updated_at: i64,
+}
+
+/// A question asked beside a chat, which is no part of it, and what the agent answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SideExchange {
+    pub question: String,
+    pub response: String,
 }
 
 /// What fills a chat's context window.
@@ -543,9 +558,40 @@ pub struct BackgroundTaskInfo {
     pub description: String,
 }
 
+/// Whether a chat can be used on claude.ai and in the Claude app, too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteControl {
+    pub state: RemoteControlState,
+    /// The chat's page on claude.ai.
+    pub url: Option<String>,
+    /// Why it failed, in the agent's words.
+    pub problem: Option<String>,
+}
+
+impl RemoteControl {
+    /// What [`CloudSession::id`] the chat has while it is connected.
+    pub fn web_id(&self) -> Option<&str> {
+        (self.state == RemoteControlState::Connected)
+            .then(|| self.url.as_deref()?.rsplit('/').next())
+            .flatten()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteControlState {
+    #[default]
+    Off,
+    Connecting,
+    Connected,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AgentEvent {
+    RemoteControlChanged(RemoteControl),
     #[serde(rename_all = "camelCase")]
     SessionStarted {
         harness: HarnessId,

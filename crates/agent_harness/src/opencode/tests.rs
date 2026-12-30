@@ -437,6 +437,7 @@ impl TurnWire {
                 steering,
                 interrupt: interrupt.clone(),
                 permission: permission_rx,
+                remote_control: tokio::sync::watch::channel(None).1,
             },
             permission: request.permission.for_harness(HarnessId::Opencode),
             request,
@@ -3190,6 +3191,7 @@ async fn stop_during_boot_ends_the_run_and_kills_the_server() {
                 steering,
                 interrupt: interrupt.clone(),
                 permission: tokio::sync::watch::channel(crate::PermissionMode::Ask).1,
+                remote_control: tokio::sync::watch::channel(None).1,
             },
         ),
     )
@@ -3251,6 +3253,7 @@ async fn a_missing_project_folder_is_reported_as_such() {
                 steering,
                 interrupt: tokio_util::sync::CancellationToken::new(),
                 permission: tokio::sync::watch::channel(crate::PermissionMode::Ask).1,
+                remote_control: tokio::sync::watch::channel(None).1,
             },
         )
         .await

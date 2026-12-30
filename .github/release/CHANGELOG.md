@@ -27,6 +27,12 @@ All notable user-facing changes to Crab are listed here, newest first.
 - The chat list has a filter: show only the chats that work, need your input or are archived, those of one agent, or those of all projects.
 - Right-click a chat to stop its agent, end its session or archive the chat. A session outside Crab can be ended there too; Crab asks first.
 - **Open in Terminal** in a chat's menu goes on with a Claude Code chat in Claude Code's own app, in Crab's terminal. When you exit it there, what was said is added to the chat in Crab. **Show Terminal** goes to the terminal of Crab a session outside its chats runs in. **Open in Web** opens the page of a session that has one.
+- Type `/btw` and a question in a Claude Code chat to ask something on the side, also while the agent works or in a session outside Crab. The answer shows over the message box and does not become a part of the chat.
+- `/remote-control` in a Claude Code chat lets you go on with it on claude.ai and in the Claude app, signed in to the same account, while Crab is open. What is written and answered there shows in Crab too. It stays on until you turn it off, end the session or close Crab.
+- `/plan` has Claude Code plan first and work once you approve the plan; write what to plan after it, or type it alone to turn planning on and off.
+- `/rewind` takes a Claude Code chat back to before one of your messages, with the files Claude edited since or without. It knows the messages sent from this version on.
+- `/memory` lists the files Claude Code reads at the start of every chat and opens the one you choose.
+- `/permissions`, `/context`, `/usage`, `/tasks`, `/copy`, `/rename` and `/branch` work in a Claude Code chat with Crab's own controls. A command that needs Claude Code's own app offers to open the chat in a terminal.
 - A session with Remote Control on has a mark in the chat list.
 - The details of a Claude Code subagent say which model it works with, by name and version, in a live chat, in a workflow and in the chat itself. In a live chat each subagent has the same mark as in a workflow.
 - The answer of a Claude Code subagent is shown as text when you open the subagent, not inside a tool call.

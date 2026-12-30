@@ -141,6 +141,15 @@ pub(crate) fn handed_back(name: &str, input: &Value) -> Option<String> {
         .filter(|message| !message.trim().is_empty())
 }
 
+/// The plan Claude puts to the user, a paragraph of its own. It is said nowhere but in the call.
+pub(crate) fn plan_text(name: &str, input: &Value) -> Option<String> {
+    (name == super::PLAN_TOOL)
+        .then(|| opt_str_field(input, "plan"))
+        .flatten()
+        .filter(|plan| !plan.trim().is_empty())
+        .map(|plan| format!("\n\n{}\n", plan.trim()))
+}
+
 pub(crate) fn decode_tool_use(name: &str, input: &Value) -> ToolCall {
     match name {
         "Bash" => ToolCall::Exec {
@@ -662,7 +671,12 @@ impl Normalizer {
                                 ))
                             })
                             .flatten();
-                        std::iter::once(call).chain(opening).chain(steer)
+                        let plan = plan_text(&b.name, &b.input)
+                            .map(|text| AgentEvent::TextDelta { text });
+                        plan.into_iter()
+                            .chain(std::iter::once(call))
+                            .chain(opening)
+                            .chain(steer)
                     })
                     .collect();
                 self.last_model = f.message.model.clone().or(self.last_model.take());
@@ -884,7 +898,7 @@ impl Normalizer {
                 out
             }
 
-            Frame::ControlRequest(_) | Frame::Other => Vec::new(),
+            Frame::ControlRequest(_) | Frame::ControlCancel(_) | Frame::Other => Vec::new(),
         }
     }
 }

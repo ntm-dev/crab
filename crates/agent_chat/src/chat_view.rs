@@ -1,5 +1,6 @@
 mod attachments;
 mod background_tasks;
+mod command_cards;
 mod completion;
 mod composer;
 mod dictation;
@@ -13,6 +14,7 @@ mod persistence;
 mod queue_panel;
 mod search;
 mod side_pane;
+mod side_questions;
 mod todo_panel;
 mod turn_changes;
 mod workflow_note;
@@ -25,7 +27,7 @@ use crate::{
     },
     model_picker::{ModelPicker, Selection, agent_icon},
     session::{AgentSession, AgentStore, Entry, PendingQuestion, Prompt, ToolEntry, ToolStatus},
-    slash_commands::{CommandToken, app_command_for_text},
+    slash_commands::{CommandToken, app_command_for_text, side_question_in},
     usage_rings::{ContextCard, UsageCard, load_context, usage_chip},
 };
 use agent_harness::{ToolCall, UserInputAnswer, UserInputQuestion, view};
@@ -218,6 +220,12 @@ pub struct ChatView {
     dismissed_command: Option<CommandToken>,
     command_scroll: ScrollHandle,
     model_picker: PopoverMenuHandle<ModelPicker>,
+    picker_opens_at_permissions: Rc<Cell<bool>>,
+    context_card: PopoverMenuHandle<ContextCard>,
+    usage_card: PopoverMenuHandle<UsageCard>,
+    tasks_card: PopoverMenuHandle<background_tasks::BackgroundTasksCard>,
+    side_questions_scroll: ScrollHandle,
+    command_card: Option<command_cards::CommandCard>,
     copied: Option<SharedString>,
     revealed_turn: Option<usize>,
     flavour_seed: u64,
@@ -412,6 +420,12 @@ impl ChatView {
             dismissed_command: None,
             command_scroll: ScrollHandle::new(),
             model_picker: PopoverMenuHandle::default(),
+            picker_opens_at_permissions: Default::default(),
+            context_card: PopoverMenuHandle::default(),
+            usage_card: PopoverMenuHandle::default(),
+            tasks_card: PopoverMenuHandle::default(),
+            side_questions_scroll: ScrollHandle::new(),
+            command_card: None,
             copied: None,
             revealed_turn: None,
             flavour_seed: flavour,
@@ -575,6 +589,25 @@ impl ChatView {
     #[cfg(test)]
     pub(crate) fn draft_for_test(&self, cx: &App) -> (String, Vec<std::path::PathBuf>) {
         (self.composer.read(cx).text(cx), self.attachments.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(&Send, window, cx);
+    }
+
+    /// The answers to what was asked beside the chat; empty for one still awaited.
+    #[cfg(test)]
+    pub(crate) fn side_answers_for_test(&self, cx: &App) -> Vec<String> {
+        use crate::session::SideAnswer;
+        let asked = self.session.read(cx).side_questions().iter();
+        asked
+            .map(|asked| match &asked.answer {
+                SideAnswer::Awaited => String::new(),
+                SideAnswer::Given(markdown) => markdown.read(cx).source().to_string(),
+                SideAnswer::Failed(reason) => format!("failed: {reason}"),
+            })
+            .collect()
     }
 
     pub(crate) fn set_docked(
@@ -805,6 +838,13 @@ impl ChatView {
             }
             return;
         }
+        // Before a session outside is taken over: a side question leaves it alone.
+        if self.editing_queued.is_none()
+            && let Some(question) = side_question_in(&text, &self.command_items(cx))
+        {
+            self.ask_beside(question.to_owned(), window, cx);
+            return;
+        }
         if self.is_outside(cx) {
             self.ask_to_take_over(window, cx);
             return;
@@ -829,7 +869,11 @@ impl ChatView {
             self.run_app_command(command, window, cx);
             return;
         }
-        if self.attachments.is_empty()
+        let plans_with_files = matches!(
+            agent_harness::leading_command(&text),
+            Some(("plan", arguments)) if !arguments.is_empty()
+        );
+        if (self.attachments.is_empty() || plans_with_files)
             && self.editing_queued.is_none()
             && self.redirect_hidden_command(&text, window, cx)
         {
@@ -2838,7 +2882,8 @@ impl ChatView {
             }))
     }
 
-    fn render_new_chat(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_new_chat(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let side_questions = self.render_side_questions(window, cx);
         v_flex()
             .size_full()
             .justify_center()
@@ -2850,6 +2895,9 @@ impl ChatView {
                     .max_w(px(COMPOSER_WIDTH))
                     .px(px(16.))
                     .gap(px(8.))
+                    .children(self.render_remote_control(cx))
+                    .children(self.render_command_card(cx))
+                    .children(side_questions)
                     .child(self.render_pill(COMPOSER_RADIUS, window, cx))
                     .child(
                         h_flex()
@@ -3502,6 +3550,7 @@ impl Render for ChatView {
         };
         let todo_panel = self.render_todo_panel(cx);
         let queue_panel = self.render_queue_panel(cx);
+        let side_questions = self.render_side_questions(window, cx);
         let trays = usize::from(todo_panel.is_some()) + usize::from(queue_panel.is_some());
         let chat = v_flex()
             .relative()
@@ -3518,6 +3567,9 @@ impl Render for ChatView {
                         .px(px(16.))
                         .pb(px(8.))
                         .child(self.render_status_strip(cx))
+                        .children(self.render_remote_control(cx))
+                        .children(self.render_command_card(cx))
+                        .children(side_questions)
                         .children(self.render_running_subagents(trays, cx))
                         .children(todo_panel)
                         .children(queue_panel)
@@ -4624,6 +4676,172 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn a_side_question_stays_out_of_the_chat(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        bind_composer_keys(cx);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(
+                session.clone(),
+                store.clone(),
+                project,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.composer.focus_handle(cx), cx)
+        });
+        let send = |text: &str, cx: &mut VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                view.set_draft(text.into(), window, cx);
+                view.send_for_test(window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let answered = |expected: &[&str], cx: &mut VisualTestContext| {
+            run_until(cx, |cx| {
+                view.read_with(cx, |view, cx| view.side_answers_for_test(cx) == expected)
+            })
+        };
+
+        cx.simulate_input("why /bt");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(composer_text(&view, cx), "/btw why");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| view.send_for_test(window, cx));
+        cx.run_until_parked();
+        assert_eq!(composer_text(&view, cx), "");
+        assert!(cx.debug_bounds("agent-side-questions").is_some(), "a new chat shows it too");
+        answered(&["chat none, unsaved, 0 earlier"], cx);
+        send("/btw scenario:side-error", cx);
+        run_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.side_answers_for_test(cx)
+                    .last()
+                    .is_some_and(|answer| answer.contains("no side questions here"))
+            })
+        });
+        session.read_with(cx, |session, _| assert!(session.entries().is_empty()));
+        let close = cx.debug_bounds("agent-side-questions-close").expect("a close button");
+        cx.simulate_click(close.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-side-questions").is_none());
+
+        send("scenario:interrupt", cx);
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| {
+                session.is_working() && session.metadata().native_session_id.is_some()
+            })
+        });
+        let said = session.read_with(cx, |session, _| session.entries().len());
+        let id = session
+            .read_with(cx, |session, _| session.metadata().native_session_id.clone())
+            .expect("the agent named its session");
+        send("/btw and now?", cx);
+        let first = format!("chat {id}, unsaved, 0 earlier");
+        answered(&[&first], cx);
+        send("/btw and then?", cx);
+        answered(&[&first, &format!("chat {id}, unsaved, 1 earlier")], cx);
+        session.read_with(cx, |session, _| {
+            assert!(session.is_working());
+            assert!(session.queue().is_empty());
+            assert_eq!(session.entries().len(), said);
+        });
+        send("/btw", cx);
+        assert_eq!(composer_text(&view, cx), "/btw", "it waits for a question");
+
+        send("/login keep these words", cx);
+        assert_eq!(composer_text(&view, cx), "/login keep these words");
+        send("/rename Better name", cx);
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.metadata().title, "Better name");
+            assert_eq!(session.entries().len(), said);
+        });
+        send("/permissions", cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.model_picker.is_deployed());
+            assert!(!view.picker_opens_at_permissions.get(), "the picker took it");
+        });
+        send("/context", cx);
+        view.read_with(cx, |view, _| assert!(view.context_card.is_deployed()));
+        session.update(cx, |session, cx| session.stop(cx));
+        run_until(cx, |cx| session.read_with(cx, |session, _| !session.is_working()));
+
+        send("scenario:happy", cx);
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, cx| {
+                !session.is_working() && session.last_reply(cx).is_some()
+            })
+        });
+        send("/copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            session.read_with(cx, |session, cx| session.last_reply(cx))
+        );
+
+        let click = |name: &'static str, cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        // Out of the way of the clicks.
+        view.update(cx, |view, cx| {
+            view.model_picker.hide(cx);
+            view.context_card.hide(cx);
+        });
+        send("/plan", cx);
+        assert!(session.read_with(cx, |session, _| session.is_planning()));
+        click("agent-planning", cx);
+        assert!(!session.read_with(cx, |session, _| session.is_planning()));
+
+        send("/memory", cx);
+        assert!(cx.debug_bounds("agent-memory").is_some());
+        click("agent-command-card-close", cx);
+        assert!(cx.debug_bounds("agent-memory").is_none());
+
+        let (newest, kept) = session.read_with(cx, |session, _| {
+            let points = session.rewind_points();
+            (points[0].0, session.entries().len())
+        });
+        assert!(kept > newest);
+        send("/rewind", cx);
+        view.update(cx, |view, cx| {
+            view.choose_rewind(newest, "scenario:happy".into(), cx)
+        });
+        run_until(cx, |cx| view.read_with(cx, |view, _| view.knows_files_to_rewind_for_test()));
+        click("agent-rewind-both", cx);
+        run_until(cx, |cx| view.read_with(cx, |view, _| view.command_card.is_none()));
+        assert_eq!(composer_text(&view, cx), "scenario:happy");
+        assert!(cx.debug_bounds("agent-rewind").is_none());
+        assert_eq!(session.read_with(cx, |session, _| session.entries().len()), newest);
+
+        send("/remote-control My name", cx);
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| session.remote_control().web_id().is_some())
+        });
+        assert!(cx.debug_bounds("agent-remote-control-open").is_some());
+        click("agent-remote-control-off", cx);
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| session.remote_control().web_id().is_none())
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-remote-control").is_none());
+        send("/rc off", cx);
+        assert_eq!(composer_text(&view, cx), "");
+    }
+
+    #[gpui::test]
     async fn slash_menu_inserts_agent_commands_and_runs_crab_commands(cx: &mut TestAppContext) {
         cx.update(|cx| {
             workspace::AppState::test(cx);
@@ -4659,8 +4877,11 @@ mod tests {
                     .is_some_and(|catalog| catalog.loaded)
             })
         });
-        assert_eq!(matches(&view, cx), ["review", "resume"]);
-        cx.simulate_keystrokes("down down enter");
+        assert_eq!(
+            matches(&view, cx),
+            ["review", "resume", "rename", "remote-control", "rewind"]
+        );
+        cx.simulate_keystrokes("down down down down down enter");
         assert_eq!(composer_text(&view, cx), "/review ");
         let shown = view.update(cx, |view, cx| {
             view.composer.update(cx, |editor, cx| editor.display_text(cx))
@@ -4682,8 +4903,9 @@ mod tests {
 
         cx.simulate_input("/");
         let names = matches(&view, cx);
-        assert!(!names.contains(&"usage".to_string()));
-        assert_eq!(names.iter().filter(|name| *name == "model").count(), 1);
+        for command in ["usage", "model"] {
+            assert_eq!(names.iter().filter(|name| *name == command).count(), 1, "{command}");
+        }
         cx.simulate_keystrokes("escape");
         cx.simulate_input("usage now");
         cx.simulate_keystrokes("enter");

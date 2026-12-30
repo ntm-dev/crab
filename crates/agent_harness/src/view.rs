@@ -318,6 +318,7 @@ pub fn permission_label(mode: crate::PermissionMode, harness: crate::HarnessId) 
         PermissionMode::DontAsk => t!("Don't ask"),
         PermissionMode::ReadOnly => t!("Read only"),
         PermissionMode::ApproveForMe => t!("Approve for me"),
+        PermissionMode::Plan => t!("Plan"),
         PermissionMode::FullAccess => match harness {
             crate::HarnessId::ClaudeCode => t!("Bypass"),
             crate::HarnessId::Codex | crate::HarnessId::Opencode => t!("Full access"),
@@ -345,6 +346,7 @@ pub fn permission_description(
         (PermissionMode::DontAsk, _) => t!("Never asks, denies anything not already allowed"),
         (PermissionMode::ReadOnly, _) => t!("Reads files, asks before changing anything"),
         (PermissionMode::ApproveForMe, _) => t!("An automatic reviewer answers approval requests"),
+        (PermissionMode::Plan, _) => t!("Plans first, and changes nothing until you approve the plan"),
         (PermissionMode::FullAccess, HarnessId::ClaudeCode) => t!("Skips every permission check"),
         (PermissionMode::FullAccess, HarnessId::Codex) => t!("No sandbox and no approval requests"),
         (PermissionMode::FullAccess, HarnessId::Opencode) => t!("Never asks for permission"),

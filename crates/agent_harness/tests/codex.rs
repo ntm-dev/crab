@@ -51,6 +51,7 @@ fn request(prompt: &str) -> RunRequest {
         chrome: false,
         drop_prompt: None,
         ephemeral: false,
+        prompt_id: None,
     }
 }
 
@@ -75,6 +76,7 @@ fn controls(
         steering: steer_rx,
         interrupt: token.clone(),
         permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
+        remote_control: tokio::sync::watch::channel(None).1,
     };
     (controls, steer_tx, token)
 }
@@ -401,6 +403,7 @@ async fn approvals_round_trip_as_input_requests() {
         steering: steer_rx,
         interrupt: token.clone(),
         permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
+        remote_control: tokio::sync::watch::channel(None).1,
     };
     let mut req = request("scenario:approve");
     req.permission = PermissionMode::Auto;

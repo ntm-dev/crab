@@ -548,7 +548,7 @@ impl ModelPicker {
         cx.notify();
     }
 
-    fn show_permissions(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_permissions(&mut self, cx: &mut Context<Self>) {
         self.page = Page::Permissions;
         cx.notify();
     }

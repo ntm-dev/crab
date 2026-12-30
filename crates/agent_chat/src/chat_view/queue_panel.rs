@@ -138,12 +138,21 @@ impl ChatView {
 
     pub(super) fn edit_last_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_queued_edit(window, cx);
-        let Some(mut prompt) = self
+        let prompt = self
             .session
-            .update(cx, |session, cx| session.edit_last_message(cx))
-        else {
-            return;
-        };
+            .update(cx, |session, cx| session.edit_last_message(cx));
+        if let Some(prompt) = prompt {
+            self.restore_prompt(prompt, window, cx);
+        }
+    }
+
+    /// Puts a message that was taken back before what is written already.
+    pub(super) fn restore_prompt(
+        &mut self,
+        mut prompt: Prompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         prompt.merge(Prompt {
             text: self.composer.read(cx).text(cx),
             attachments: std::mem::take(&mut self.attachments),

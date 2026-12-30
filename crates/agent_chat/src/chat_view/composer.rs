@@ -4,6 +4,7 @@ use crate::{
     chat_style::{composer_surface, icon, icon_size_px, tracked_upper},
     session::AgentUpdateStatus,
 };
+use agent_harness::claude::{PLAN_APPROVE, PLAN_HEADER, PLAN_KEEP};
 use i18n::t;
 use util::paths::PathExt as _;
 
@@ -91,6 +92,7 @@ impl ChatView {
         .size(icon_size_px(16., window));
         let session = self.session.clone();
         let store = self.store.clone();
+        let opens_at_permissions = self.picker_opens_at_permissions.clone();
         PopoverMenu::new(SharedString::from(format!(
             "agent-model-picker-{}",
             cx.entity_id()
@@ -133,7 +135,14 @@ impl ChatView {
         .menu(move |window, cx| {
             let session = session.clone();
             let store = store.clone();
-            Some(cx.new(|cx| ModelPicker::new(session, store, window, cx)))
+            let at_permissions = opens_at_permissions.take();
+            Some(cx.new(|cx| {
+                let mut picker = ModelPicker::new(session, store, window, cx);
+                if at_permissions {
+                    picker.show_permissions(cx);
+                }
+                picker
+            }))
         })
         .with_handle(self.model_picker.clone())
         .anchor(Anchor::BottomRight)
@@ -325,7 +334,8 @@ impl ChatView {
                             .min_w_0()
                             .gap(px(ACTION_PRIMARY_GAP))
                             .child(self.render_attach_button(dictating, cx))
-                            .children(model_picker),
+                            .children(model_picker)
+                            .children(self.render_planning(cx)),
                     )
                     .child(trailing),
             );
@@ -608,6 +618,7 @@ impl ChatView {
                                 let store = store.clone();
                                 Some(cx.new(|cx| UsageCard::new(store, kind, cx)))
                             })
+                            .with_handle(self.usage_card.clone())
                             .anchor(Anchor::BottomRight)
                             .attach(Anchor::TopRight)
                             .offset(point(px(0.), px(-6.))),
@@ -637,6 +648,7 @@ impl ChatView {
                                 )
                             }))
                         })
+                        .with_handle(self.context_card.clone())
                         .anchor(Anchor::BottomRight)
                         .attach(Anchor::TopRight)
                         .offset(point(px(0.), px(-6.))),
@@ -948,6 +960,7 @@ impl ChatView {
             return div().into_any_element();
         };
         let is_permission = pending.is_permission();
+        let is_about_plan = question.header == PLAN_HEADER;
         let selected = self
             .selected_options
             .get(&question.id)
@@ -992,10 +1005,15 @@ impl ChatView {
                     let question_id = question.id.clone();
                     let option = option.clone();
                     let multi_select = question.multi_select;
+                    let label: SharedString = match option.as_str() {
+                        PLAN_APPROVE if is_about_plan => i18n::translate(PLAN_APPROVE),
+                        PLAN_KEEP if is_about_plan => i18n::translate(PLAN_KEEP),
+                        _ => option.clone().into(),
+                    };
                     self.render_option_row(
                         format!("option-{}-{position}", question.id).into(),
                         position + 1,
-                        option.clone().into_any_element(),
+                        label.into_any_element(),
                         picked,
                         cx,
                     )
@@ -1038,6 +1056,8 @@ impl ChatView {
             t!("Permission").to_string()
         } else if question.header == agent_harness::claude::QUESTION_HEADER {
             i18n::translate(agent_harness::claude::QUESTION_HEADER).to_string()
+        } else if is_about_plan {
+            i18n::translate(PLAN_HEADER).to_string()
         } else {
             question.header.clone()
         };

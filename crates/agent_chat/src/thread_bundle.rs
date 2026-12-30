@@ -59,6 +59,7 @@ fn shareable(entries: Vec<SerializedEntry>) -> Vec<SerializedEntry> {
                 attachments: Vec::new(),
                 skills,
                 undelivered,
+                prompt_id: None,
             },
             SerializedEntry::Tool {
                 id,
@@ -375,6 +376,7 @@ mod tests {
             attachments: vec!["/Users/me/secret.png".into()],
             skills: Vec::new(),
             undelivered,
+            prompt_id: None,
         }
     }
 

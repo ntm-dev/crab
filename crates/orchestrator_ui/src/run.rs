@@ -1368,7 +1368,7 @@ pub(crate) mod tests {
             })
         };
         let moving: [Box<dyn workspace::ItemHandle>; 2] =
-            [Box::new(view.clone()), Box::new(live.clone())];
+            [Box::new(view.clone()), Box::new(live)];
         for item in moving {
             let item_id = item.item_id();
             workspace.update_in(cx, |workspace, window, cx| {

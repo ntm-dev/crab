@@ -2,7 +2,7 @@ use agent_harness::{
     AgentEvent, CancellationToken, ClaudeHarness, CloudSession, CodexHarness, DoneStatus,
     ExternalSession,
     Harness, HarnessId, Interruption, Model, OpencodeHarness, PermissionMode, ReasoningLevel,
-    RunControls, RunRequest, RunningSession, RunningState, SkillRef, SlashCommand, SteerMessage,
+    RemoteControl, RemoteControlState, RunControls, RunRequest, RunningSession, RunningState, SkillRef, SlashCommand, SteerMessage,
     TOOL_OUTPUT_MAX_CHARS, ToolCall, UserInputAnswer, UserInputQuestion, usage::PlanUsage,
 };
 use anyhow::{Context as _, Result};
@@ -255,6 +255,9 @@ pub struct SessionMetadata {
     /// The agent's id for a message taken back to edit, forgotten by the agent on the next run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_prompt: Option<String>,
+    /// Claude Code only plans until the user approves its plan, whatever else it may do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub planning: bool,
     /// Made to carry out a workflow's task: opened from its diagram, not listed among the chats.
     #[serde(default)]
     pub workflow: bool,
@@ -301,6 +304,7 @@ impl SessionMetadata {
             branch: None,
             base_commit: None,
             dropped_prompt: None,
+            planning: false,
             workflow: false,
             removed_worktree: None,
             holds_later_work: false,
@@ -401,6 +405,8 @@ pub enum Entry {
         attachments: Vec<PathBuf>,
         skills: Vec<SkillRef>,
         undelivered: bool,
+        /// What the agent saved it under, when Crab chose that. Messages sent as one share it.
+        prompt_id: Option<String>,
     },
     Assistant { markdown: Entity<Markdown>, at: i64 },
     Thinking(Entity<Markdown>),
@@ -422,6 +428,8 @@ pub(crate) enum SerializedEntry {
         skills: Vec<SkillRef>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         undelivered: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     Assistant {
         text: String,
@@ -632,6 +640,7 @@ impl Transcript {
             attachments,
             skills,
             undelivered: false,
+            prompt_id: None,
         });
     }
 
@@ -723,12 +732,14 @@ impl Transcript {
                     attachments,
                     skills,
                     undelivered,
+                    prompt_id,
                 } => SerializedEntry::User {
                     text: text.to_string(),
                     at: *at,
                     attachments: attachments.clone(),
                     skills: skills.clone(),
                     undelivered: *undelivered,
+                    prompt_id: prompt_id.clone(),
                 },
                 Entry::Assistant { markdown, at } => SerializedEntry::Assistant {
                     text: markdown.read(cx).source().to_string(),
@@ -785,12 +796,14 @@ fn deserialize_entry(
             attachments,
             skills,
             undelivered,
+            prompt_id,
         } => Entry::User {
             text: text.into(),
             at,
             attachments,
             skills,
             undelivered,
+            prompt_id,
         },
         SerializedEntry::Assistant { text, at } => Entry::Assistant {
             markdown: new_markdown(text, languages, cx),
@@ -946,6 +959,8 @@ struct ActiveRun {
     steering: tokio::sync::mpsc::Sender<SteerMessage>,
     interrupt: CancellationToken,
     permission: tokio::sync::watch::Sender<PermissionMode>,
+    /// The name Remote Control is on under, or `None` while it is off.
+    remote_control: Arc<tokio::sync::watch::Sender<Option<String>>>,
     _events: Task<()>,
 }
 
@@ -1014,6 +1029,31 @@ pub struct AgentSession {
     turn_history_task: Task<()>,
     turn_edits: Vec<turn_history::TurnRecord>,
     save_entries_task: Task<()>,
+    side_questions: Vec<SideQuestion>,
+    next_side_question_id: usize,
+    remote_control: RemoteControl,
+    /// The name to have Remote Control on under, also in the agent's next process.
+    remote_control_name: Option<String>,
+    /// The process before had Remote Control on. claude.ai ends the chat's page for good when
+    /// another one takes it over before that has ended.
+    remote_control_before: Option<Arc<tokio::sync::watch::Sender<Option<String>>>>,
+    /// The user stopped the agent, whose process ends with that.
+    stops_process: bool,
+    turning_on_remote_control: Task<()>,
+}
+
+/// A question asked beside the chat. It is no part of the chat, and is not saved.
+pub(crate) struct SideQuestion {
+    pub id: usize,
+    pub question: SharedString,
+    pub answer: SideAnswer,
+    _asking: Task<()>,
+}
+
+pub(crate) enum SideAnswer {
+    Awaited,
+    Given(Entity<Markdown>),
+    Failed(SharedString),
 }
 
 impl EventEmitter<SessionEvent> for AgentSession {}
@@ -1096,6 +1136,13 @@ impl AgentSession {
             turn_history_task: Task::ready(()),
             turn_edits: Vec::new(),
             save_entries_task: Task::ready(()),
+            side_questions: Vec::new(),
+            next_side_question_id: 0,
+            remote_control: RemoteControl::default(),
+            remote_control_name: None,
+            remote_control_before: None,
+            stops_process: false,
+            turning_on_remote_control: Task::ready(()),
         };
         session.reload_turn_edits(cx);
         session
@@ -1401,6 +1448,7 @@ impl AgentSession {
     /// Ends the agent's process, which waits for the next message; that one starts it again. The
     /// task is over once the last turn's changes are recorded.
     pub(crate) fn end_idle_agent(&mut self) -> Task<()> {
+        self.forget_remote_control();
         self.run = None;
         self.restart_on_next_send = false;
         std::mem::replace(&mut self.turn_history_task, Task::ready(()))
@@ -1415,6 +1463,7 @@ impl AgentSession {
     /// its next message starts the agent again.
     pub(crate) fn end_agent(&mut self, cx: &mut Context<Self>) {
         let was_working = self.working;
+        self.forget_remote_control();
         self.user_stopped = true;
         self.prompt_after_stop = None;
         self.native_fork_failed = false;
@@ -1481,19 +1530,107 @@ impl AgentSession {
     /// How the agent would go on with this chat, to ask it what is in its context; `None` while
     /// the agent has nothing saved of it.
     pub(crate) fn context_request(&self, cx: &App) -> Option<RunRequest> {
-        let outside = self.outside();
-        let id = self
-            .metadata
+        let id = self.saved_by_agent_as()?;
+        Some(self.request_beside(Some(id), None, cx))
+    }
+
+    fn saved_by_agent_as(&self) -> Option<String> {
+        self.metadata
             .native_session_id
             .clone()
-            .or_else(|| outside.map(|running| running.id.clone()))?;
+            .or_else(|| self.outside().map(|running| running.id.clone()))
+    }
+
+    pub(crate) fn side_questions(&self) -> &[SideQuestion] {
+        &self.side_questions
+    }
+
+    pub(crate) fn close_side_questions(&mut self, cx: &mut Context<Self>) {
+        self.side_questions.clear();
+        cx.notify();
+    }
+
+    /// Asks the agent something beside the chat. The questions answered before go along, so one
+    /// can be about them.
+    pub(crate) fn ask_beside(&mut self, question: String, cx: &mut Context<Self>) {
+        let resume = self.saved_by_agent_as();
+        let fork = resume
+            .is_none()
+            .then(|| self.metadata.fork_source.clone())
+            .flatten();
+        let knows_the_chat = resume.is_some() || fork.is_some() || self.entries().is_empty();
+        let id = self.next_side_question_id;
+        self.next_side_question_id += 1;
+        let (answer, asking) = if knows_the_chat {
+            let history = self
+                .side_questions
+                .iter()
+                .filter_map(|asked| match &asked.answer {
+                    SideAnswer::Given(answer) => Some(agent_harness::SideExchange {
+                        question: asked.question.to_string(),
+                        response: answer.read(cx).source().to_string(),
+                    }),
+                    SideAnswer::Awaited | SideAnswer::Failed(_) => None,
+                })
+                .collect();
+            let request = self.request_beside(resume, fork, cx);
+            let harness = self.harness.clone();
+            let asking = gpui_tokio::Tokio::spawn(cx, {
+                let question = question.clone();
+                async move { harness.side_question(request, question, history).await }
+            });
+            let asking = cx.spawn(async move |this, cx| {
+                let answer = asking
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|answer| answer.map_err(anyhow::Error::from));
+                this.update(cx, |this, cx| {
+                    let answer = match answer {
+                        Ok(answer) => {
+                            SideAnswer::Given(new_markdown(answer, &this.languages, cx))
+                        }
+                        Err(error) => SideAnswer::Failed(error.to_string().into()),
+                    };
+                    if let Some(asked) = this.side_questions.iter_mut().find(|asked| asked.id == id)
+                    {
+                        asked.answer = answer;
+                        cx.notify();
+                    }
+                })
+                .log_err();
+            });
+            (SideAnswer::Awaited, asking)
+        } else {
+            let reason = t!(
+                "The agent has not saved anything of this chat yet. Ask again once it has begun to answer."
+            );
+            (SideAnswer::Failed(reason), Task::ready(()))
+        };
+        self.side_questions.push(SideQuestion {
+            id,
+            question: question.into(),
+            answer,
+            _asking: asking,
+        });
+        cx.notify();
+    }
+
+    /// A request to go on with a chat the agent saved, for something that must not become a part
+    /// of it.
+    fn request_beside(
+        &self,
+        resume: Option<String>,
+        fork: Option<String>,
+        cx: &App,
+    ) -> RunRequest {
+        let outside = self.outside();
         // The settings here are those for new messages; a session outside Crab has its own.
         let settings = if outside.is_some() {
             RunSettings::default()
         } else {
             self.metadata.settings.clone()
         };
-        Some(RunRequest {
+        RunRequest {
             prompt: String::new(),
             attachments: Vec::new(),
             skills: Vec::new(),
@@ -1501,9 +1638,13 @@ impl AgentSession {
             reasoning: settings.reasoning,
             model_options: settings.options,
             cwd: self.metadata.cwd.to_string_lossy().into_owned(),
-            permission: settings.permission,
-            resume: Some(id),
-            fork: None,
+            permission: if outside.is_some() {
+                settings.permission
+            } else {
+                self.permission()
+            },
+            resume,
+            fork,
             auto_compact_tokens: outside
                 .is_none()
                 .then(|| self.auto_compact_tokens(cx))
@@ -1511,7 +1652,266 @@ impl AgentSession {
             chrome: outside.is_none() && AgentChatSettings::get_global(cx).claude_in_chrome,
             drop_prompt: None,
             ephemeral: true,
-        })
+            prompt_id: None,
+        }
+    }
+
+    pub(crate) fn remote_control(&self) -> &RemoteControl {
+        &self.remote_control
+    }
+
+    /// Lets the user go on with the chat on claude.ai and in the Claude app too, where it is
+    /// called `name`. That needs the agent's process, so one is started for it. Says why not when
+    /// it can't be.
+    pub(crate) fn turn_on_remote_control(
+        &mut self,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        if self.kind() != AgentKind::Claude {
+            return Err(t!("Remote Control is only for Claude Code chats."));
+        }
+        if self.deleted || self.in_terminal || self.outside.is_some() {
+            return Err(t!("This chat does not go on in Crab."));
+        }
+        let begins_as_copy = self.metadata.fork_context.is_some()
+            || (self.metadata.native_session_id.is_none() && self.metadata.fork_source.is_some());
+        if self.run.is_none() && begins_as_copy {
+            return Err(t!("Send a message first: this copy of a chat begins with it."));
+        }
+        let name = name.unwrap_or_else(|| display_title(&self.metadata.title).to_string());
+        self.remote_control_name = Some(name);
+        self.metadata.archived_at = None;
+        if self.run.is_some() {
+            self.apply_remote_control(cx);
+        } else {
+            self.start_idle_agent(cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn turn_off_remote_control(&mut self, cx: &mut Context<Self>) {
+        self.remote_control_name = None;
+        self.turning_on_remote_control = Task::ready(());
+        match &self.run {
+            Some(run) if run.remote_control.borrow().is_some() => {
+                run.remote_control.send_replace(None);
+            }
+            _ => self.remote_control = RemoteControl::default(),
+        }
+        cx.notify();
+    }
+
+    /// Forgets that Remote Control was on, as the agent's process ends for good.
+    fn forget_remote_control(&mut self) {
+        self.remote_control_name = None;
+        self.turning_on_remote_control = Task::ready(());
+        self.remote_control = RemoteControl::default();
+        self.keep_remote_control_of_run();
+    }
+
+    fn keep_remote_control_of_run(&mut self) {
+        if let Some(run) = &self.run
+            && run.remote_control.borrow().is_some()
+        {
+            self.remote_control_before = Some(run.remote_control.clone());
+        }
+    }
+
+    /// Ends the agent's process so that the next one takes its place.
+    fn leave_run(&mut self) {
+        self.keep_remote_control_of_run();
+        self.run = None;
+    }
+
+    /// Turns Remote Control on in the agent's process, once the one before has ended.
+    fn apply_remote_control(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.remote_control_name.clone() else {
+            return;
+        };
+        self.remote_control.state = RemoteControlState::Connecting;
+        self.remote_control.problem = None;
+        let before = self.remote_control_before.clone();
+        self.turning_on_remote_control = cx.spawn(async move |this, cx| {
+            if let Some(before) = before {
+                before.closed().await;
+            }
+            this.update(cx, |this, _| {
+                this.remote_control_before = None;
+                if let Some(run) = &this.run {
+                    run.remote_control.send_replace(Some(name));
+                }
+            })
+            .log_err();
+        });
+    }
+
+    /// Starts the agent with nothing to do yet.
+    fn start_idle_agent(&mut self, cx: &mut Context<Self>) {
+        let resume = self.metadata.native_session_id.clone();
+        let mut request = self.request_beside(resume, None, cx);
+        request.ephemeral = false;
+        // Still to be dropped after this: the agent only saves that with the next message.
+        request.drop_prompt = self.metadata.dropped_prompt.clone();
+        self.restart_on_next_send = false;
+        self.launch(request, cx);
+    }
+
+    /// After a message was taken back: what is written elsewhere must go to the chat as it is now.
+    fn take_back_elsewhere(&mut self, cx: &mut Context<Self>) {
+        if self.remote_control_name.is_some() {
+            self.leave_run();
+            self.start_idle_agent(cx);
+        }
+    }
+
+    /// Adds a message the user wrote on claude.ai or in the Claude app. The agent has it already.
+    fn hear_from_elsewhere(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.metadata.title.is_empty() {
+            self.metadata.title = title_from(&text);
+        }
+        if !self.working {
+            self.turn_prompts = 0;
+            self.turn_prompt_id = None;
+            self.begin_turn_snapshot(cx);
+        }
+        self.resume_working();
+        // It can't be taken back here: it is no message of Crab's.
+        self.turn_prompts += 1;
+        self.editable_prompt = None;
+        self.user_stopped = false;
+        self.run_failed = false;
+        self.metadata.outcome = None;
+        self.metadata.dropped_prompt = None;
+        self.transcript.push_user(text, Vec::new(), Vec::new());
+        self.touch(cx);
+        self.save_entries(cx);
+    }
+
+    pub(crate) fn is_planning(&self) -> bool {
+        self.metadata.planning
+    }
+
+    /// Has Claude Code only plan, or go to work again with the mode chosen for the chat.
+    pub(crate) fn set_planning(&mut self, planning: bool, cx: &mut Context<Self>) {
+        if self.kind() != AgentKind::Claude || self.metadata.planning == planning {
+            return;
+        }
+        self.metadata.planning = planning;
+        self.apply_permission_now(self.permission(), cx);
+        self.save_metadata(cx);
+        cx.notify();
+    }
+
+    /// What the agent may do now.
+    fn permission(&self) -> PermissionMode {
+        if self.metadata.planning {
+            PermissionMode::Plan
+        } else {
+            self.metadata.settings.permission
+        }
+    }
+
+    /// The messages the chat can be taken back to before, newest first, with their indexes.
+    pub(crate) fn rewind_points(&self) -> Vec<(usize, SharedString)> {
+        if self.kind() != AgentKind::Claude || self.saved_by_agent_as().is_none() {
+            return Vec::new();
+        }
+        self.transcript
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(index, entry)| match entry {
+                Entry::User {
+                    text,
+                    prompt_id: Some(_),
+                    undelivered: false,
+                    ..
+                } => Some((index, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Puts the files Claude edited since the message at `index` back, or with `dry_run` only
+    /// says which those are.
+    pub(crate) fn rewind_files(
+        &self,
+        index: usize,
+        dry_run: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<String>>> {
+        let (Some(Entry::User { prompt_id: Some(prompt_id), .. }), Some(resume)) =
+            (self.transcript.entries.get(index), self.saved_by_agent_as())
+        else {
+            return Task::ready(Err(anyhow::anyhow!(t!("Claude Code does not know this message."))));
+        };
+        let request = self.request_beside(Some(resume), None, cx);
+        let harness = self.harness.clone();
+        let prompt_id = prompt_id.clone();
+        let rewinding = gpui_tokio::Tokio::spawn(cx, async move {
+            harness.rewind_files(request, prompt_id, dry_run).await
+        });
+        cx.background_spawn(async move { Ok(rewinding.await??) })
+    }
+
+    /// Takes the chat back to before the message at `index`, which is returned to be sent again.
+    pub(crate) fn rewind_chat(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Prompt> {
+        if self.is_busy() {
+            return None;
+        }
+        let Some(Entry::User {
+            prompt_id: Some(prompt_id),
+            ..
+        }) = self.transcript.entries.get(index)
+        else {
+            return None;
+        };
+        // Messages that went to the agent as one can only be taken back together.
+        let mut sent_as_one = self
+            .transcript
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match entry {
+                Entry::User {
+                    text,
+                    attachments,
+                    skills,
+                    prompt_id: Some(id),
+                    ..
+                } if id == prompt_id => Some((
+                    index,
+                    Prompt {
+                        text: text.to_string(),
+                        attachments: attachments.clone(),
+                        skills: skills.clone(),
+                    },
+                )),
+                _ => None,
+            });
+        let (first, mut prompt) = sent_as_one.next()?;
+        for (_, more) in sent_as_one {
+            prompt.merge(more);
+        }
+        self.metadata.dropped_prompt = Some(prompt_id.clone());
+        self.transcript.entries.truncate(first);
+        self.transcript.text_block_open = false;
+        if self.last_user_index().is_none() && self.metadata.title == title_from(&prompt.text) {
+            self.metadata.title.clear();
+        }
+        self.editable_prompt = None;
+        self.interruption = None;
+        self.run_failed = false;
+        self.metadata.outcome = None;
+        self.metadata.context = None;
+        self.save_metadata(cx);
+        self.save_entries(cx);
+        self.take_back_elsewhere(cx);
+        cx.notify();
+        Some(prompt)
     }
 
     pub fn background_tasks(&self) -> &[BackgroundTask] {
@@ -1583,9 +1983,8 @@ impl AgentSession {
         if self.metadata.settings == before {
             return false;
         }
-        let permission = self.metadata.settings.permission;
-        if permission != before.permission {
-            self.apply_permission_now(permission, cx);
+        if self.metadata.settings.permission != before.permission {
+            self.apply_permission_now(self.permission(), cx);
         }
         self.restart_on_next_send = self.run.is_some();
         self.save_metadata(cx);
@@ -1764,6 +2163,7 @@ impl AgentSession {
         }
         self.save_metadata(cx);
         self.save_entries(cx);
+        self.take_back_elsewhere(cx);
         cx.notify();
         Some(prompt)
     }
@@ -1829,17 +2229,27 @@ impl AgentSession {
         self.editable_prompt = None;
         let new_turn = !self.working;
         if (self.restart_on_next_send || self.metadata.dropped_prompt.is_some()) && !self.working {
-            self.run = None;
+            self.leave_run();
             self.restart_on_next_send = false;
         }
         if self.metadata.title.is_empty() {
             self.metadata.title = title_from(&prompt.text);
         }
+        // What was written since the agent was stopped goes to it as one message.
+        let prompt_id = (self.kind() == AgentKind::Claude).then(|| {
+            self.prompt_after_stop
+                .as_ref()
+                .and_then(|_| self.last_prompt_id())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        });
         self.transcript.push_user(
             prompt.text.clone(),
             prompt.attachments.clone(),
             prompt.skills.clone(),
         );
+        if let Some(Entry::User { prompt_id: saved_as, .. }) = self.transcript.entries.last_mut() {
+            *saved_as = prompt_id.clone();
+        }
         if !self.working {
             self.working_since = Some(Instant::now());
         }
@@ -1860,7 +2270,7 @@ impl AgentSession {
             }
             let steer = SteerMessage {
                 prompt: prompt.text.clone(),
-                message_id: None,
+                message_id: prompt_id,
                 attachments: attachment_paths(&prompt.attachments),
                 skills: prompt.skills.clone(),
             };
@@ -1874,9 +2284,34 @@ impl AgentSession {
                 cx.notify();
                 return;
             }
-            self.run = None;
+            self.leave_run();
         }
         self.start_run(prompt, cx);
+    }
+
+    /// The agent begins a chat of its own from here, which knows none of the messages before this
+    /// one by their ids.
+    fn forget_earlier_prompt_ids(&mut self) {
+        let last = self.last_prompt_id();
+        for entry in &mut self.transcript.entries {
+            if let Entry::User { prompt_id, .. } = entry
+                && *prompt_id != last
+            {
+                *prompt_id = None;
+            }
+        }
+    }
+
+    fn last_prompt_id(&self) -> Option<String> {
+        self.transcript
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                Entry::User { prompt_id, .. } => Some(prompt_id.clone()),
+                _ => None,
+            })
+            .flatten()
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1885,6 +2320,7 @@ impl AgentSession {
         }
         self.prompt_after_stop = None;
         self.user_stopped = true;
+        self.stops_process = self.run.is_some();
         match &self.run {
             Some(run) => run.interrupt.cancel(),
             None => {
@@ -1936,9 +2372,7 @@ impl AgentSession {
     }
 
     fn skips_prompts(&self) -> bool {
-        self.metadata
-            .settings
-            .permission
+        self.permission()
             .for_harness(self.kind().harness_id())
             .skips_prompts()
     }
@@ -2022,7 +2456,6 @@ impl AgentSession {
         if drop_prompt.is_some() {
             self.save_metadata(cx);
         }
-        let harness = self.harness.clone();
         if self.metadata.native_session_id.is_none() {
             self.metadata.context = None;
         }
@@ -2034,6 +2467,9 @@ impl AgentSession {
             .flatten();
         self.native_fork_prompt = fork.is_some().then(|| prompt.clone());
         self.native_fork_errors.clear();
+        if fork.is_some() || self.metadata.fork_context.is_some() {
+            self.forget_earlier_prompt_ids();
+        }
         let text = match self.metadata.fork_context.take() {
             context if fork.is_some() => {
                 self.metadata.fork_context = context;
@@ -2060,17 +2496,24 @@ impl AgentSession {
             reasoning: settings.reasoning,
             model_options: settings.options,
             cwd: self.metadata.cwd.to_string_lossy().into_owned(),
-            permission: settings.permission,
+            permission: self.permission(),
             resume: self.metadata.native_session_id.clone(),
             fork,
             auto_compact_tokens: self.auto_compact_tokens(cx),
             chrome: AgentChatSettings::get_global(cx).claude_in_chrome,
             drop_prompt,
             ephemeral: false,
+            prompt_id: self.last_prompt_id(),
         };
+        self.launch(request, cx);
+    }
+
+    fn launch(&mut self, request: RunRequest, cx: &mut Context<Self>) {
+        let harness = self.harness.clone();
         let (steering_tx, steering_rx) = tokio::sync::mpsc::channel(32);
         let interrupt = CancellationToken::new();
-        let (permission_tx, permission_rx) = tokio::sync::watch::channel(settings.permission);
+        let (permission_tx, permission_rx) = tokio::sync::watch::channel(request.permission);
+        let (remote_control_tx, remote_control_rx) = tokio::sync::watch::channel(None);
         let (question_tx, question_rx) = futures::channel::mpsc::unbounded::<(
             Vec<UserInputQuestion>,
             tokio::sync::oneshot::Sender<Vec<UserInputAnswer>>,
@@ -2086,6 +2529,7 @@ impl AgentSession {
             steering: steering_rx,
             interrupt: interrupt.clone(),
             permission: permission_rx,
+            remote_control: remote_control_rx,
         };
 
         let run = spawn_agent_work(cx, async move { harness.run(request, controls).await });
@@ -2135,8 +2579,11 @@ impl AgentSession {
             steering: steering_tx,
             interrupt,
             permission: permission_tx,
+            remote_control: Arc::new(remote_control_tx),
             _events: events,
         });
+        self.stops_process = false;
+        self.apply_remote_control(cx);
         cx.notify();
     }
 
@@ -2146,6 +2593,13 @@ impl AgentSession {
                 "native fork failed, sending the conversation as context instead: {message}"
             );
             self.native_fork_failed = true;
+            self.run_ended(cx);
+            return;
+        }
+        if !self.working && self.remote_control_name.is_some() {
+            // It was only started for Remote Control: no message is lost, and no turn ends.
+            self.forget_remote_control();
+            self.push_notice(message, true, cx);
             self.run_ended(cx);
             return;
         }
@@ -2178,7 +2632,8 @@ impl AgentSession {
 
     fn run_ended(&mut self, cx: &mut Context<Self>) {
         self.end_turn_snapshot(cx);
-        self.run = None;
+        self.leave_run();
+        let was_stopped = std::mem::take(&mut self.stops_process);
         self.subagent_watch.cut_off |= self.has_background_subagents();
         self.background_tasks.clear();
         self.known_tasks.clear();
@@ -2216,6 +2671,19 @@ impl AgentSession {
                 }
             }
         }
+        if self.run.is_none() && self.remote_control_name.is_some() && !self.deleted {
+            if was_stopped {
+                self.start_idle_agent(cx);
+            } else {
+                // Not again by itself: it could end the same way for ever.
+                self.forget_remote_control();
+                self.push_notice(
+                    n!("Claude Code ended, and Remote Control with it.").into(),
+                    true,
+                    cx,
+                );
+            }
+        }
         cx.notify();
     }
 
@@ -2230,6 +2698,7 @@ impl AgentSession {
 
     fn close_for_deletion(&mut self, cx: &mut Context<Self>) -> Vec<Task<()>> {
         self.deleted = true;
+        self.forget_remote_control();
         self.run = None;
         self.prompt_after_stop = None;
         self.pending_questions.clear();
@@ -2251,6 +2720,10 @@ impl AgentSession {
             if responder.send(Vec::new()).is_err() {
                 log::debug!("agent stopped waiting for an answer");
             }
+            return;
+        }
+        // Answered elsewhere already: word of that can overtake the question.
+        if responder.is_closed() {
             return;
         }
         let pending = PendingQuestion {
@@ -2278,7 +2751,7 @@ impl AgentSession {
             }
             AgentEvent::PermissionModeReported { mode } => {
                 let asked_for_auto = self.metadata.kind == AgentKind::Claude
-                    && self.metadata.settings.permission == PermissionMode::Auto;
+                    && self.permission() == PermissionMode::Auto;
                 if asked_for_auto && mode != "auto" && !self.noticed_auto_unavailable {
                     self.noticed_auto_unavailable = true;
                     self.push_notice(
@@ -2320,7 +2793,26 @@ impl AgentSession {
             } => {
                 self.transcript.finish_tool(&id, is_error, output, diff);
                 self.save_entries(cx);
+                if !is_error {
+                    self.follow_plan_mode(&id, cx);
+                }
             }
+            AgentEvent::RemoteControlChanged(now) => {
+                // Until it is off, an answer to an earlier request may still come.
+                if self.remote_control_name.is_some() || now.state != RemoteControlState::Connecting {
+                    self.remote_control = now;
+                }
+                if self.remote_control.state == RemoteControlState::Failed {
+                    self.remote_control_name = None;
+                }
+            }
+            AgentEvent::UserMessage { text } => self.hear_from_elsewhere(text, cx),
+            AgentEvent::InputResolved { .. } => self.pending_questions.retain(|pending| {
+                pending
+                    .responder
+                    .as_ref()
+                    .is_some_and(|responder| !responder.is_closed())
+            }),
             AgentEvent::Error { message } if self.native_fork_pending() => {
                 self.native_fork_errors.push(message);
             }
@@ -2512,16 +3004,32 @@ impl AgentSession {
             }
             AgentEvent::AvailableCommands { .. }
             | AgentEvent::InputRequested { .. }
-            | AgentEvent::InputResolved { .. }
             | AgentEvent::HappenedAt { .. }
-            | AgentEvent::ModelReported { .. }
-            | AgentEvent::UserMessage { .. } => {}
+            | AgentEvent::ModelReported { .. } => {}
             AgentEvent::Subagent {
                 parent_tool_use_id,
                 event,
             } => self.apply_subagent_event(parent_tool_use_id, *event, cx),
         }
         cx.notify();
+    }
+
+    /// Planning ends with the approval of a plan, wherever the user gave it, and Claude can begin
+    /// to plan by itself.
+    fn follow_plan_mode(&mut self, tool_id: &str, cx: &mut Context<Self>) {
+        let Some(ToolCall::Unknown { name, .. }) = self.tool_entry(tool_id).map(|tool| &tool.call)
+        else {
+            return;
+        };
+        let planning = match name.as_str() {
+            agent_harness::claude::ENTER_PLAN_TOOL => true,
+            agent_harness::claude::PLAN_TOOL => false,
+            _ => return,
+        };
+        self.metadata.planning = planning;
+        // Claude Code goes back to a mode of its own choice after a plan.
+        self.apply_permission_now(self.permission(), cx);
+        self.save_metadata(cx);
     }
 
     /// The agent can start a turn on its own after a background command or subagent finishes.
@@ -2843,7 +3351,7 @@ pub struct SessionSummary {
     /// The agent's process is there, at work or waiting for the next message.
     pub has_agent: bool,
     pub in_terminal: bool,
-    /// The chat's id on the web while Remote Control is on for it, in a terminal.
+    /// The chat's id on the web while Remote Control is on for it, here or in a terminal.
     pub web_id: Option<String>,
 }
 
@@ -4116,7 +4624,11 @@ impl AgentStore {
                         .running_outside(cx)
                         .iter()
                         .find(|running| metadata.native_session_id.as_ref() == Some(&running.id))
-                        .and_then(|running| running.web_id.clone()),
+                        .and_then(|running| running.web_id.clone())
+                        .or_else(|| {
+                            live.and_then(|session| session.remote_control.web_id())
+                                .map(str::to_owned)
+                        }),
                 }
             })
             .collect();
@@ -4322,8 +4834,10 @@ impl AgentStore {
                 metadata.base_commit = parent_metadata.base_commit.clone();
                 metadata.fork_context = fork_context(&entries);
                 // The agent keeps its saved chats per directory, so a fork in another directory
-                // cannot copy the parent natively: it continues from the transcript instead.
-                if !parent_working && worktree.is_none() {
+                // cannot copy the parent natively: it continues from the transcript instead. So does
+                // one of a chat whose agent still knows messages that were taken back.
+                if !parent_working && worktree.is_none() && parent_metadata.dropped_prompt.is_none()
+                {
                     metadata.fork_source = parent_metadata.native_session_id.clone();
                 }
                 if let Some(worktree) = worktree {
@@ -5367,6 +5881,182 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the agent never reached the expected state");
+    }
+
+    #[gpui::test]
+    async fn remote_control_shows_what_is_said_elsewhere_and_outlives_a_stop(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(directory.path().join(".remote-control-fixture"), "").expect("a fixture");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let is_on = |session: &AgentSession| {
+            session.remote_control().state == RemoteControlState::Connected
+        };
+        session
+            .update(cx, |session, cx| session.turn_on_remote_control(None, cx))
+            .expect("turned on");
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| {
+                is_on(session)
+                    && !session.is_working()
+                    && session.metadata().native_session_id.is_some()
+            })
+        });
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.remote_control().web_id(), Some("session_fake"));
+            let said: Vec<&str> = session
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::User { text, .. } => Some(text.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(said, ["from my phone"]);
+            assert_eq!(session.metadata().title, "from my phone");
+            assert!(session.pending_questions().is_empty(), "answered elsewhere");
+            assert!(session.rewind_points().is_empty(), "not a message of Crab's");
+        });
+
+        session.update(cx, |session, cx| session.stop(cx));
+        run_until(cx, |cx| session.read_with(cx, |session, _| !is_on(session)));
+        run_until(cx, |cx| session.read_with(cx, |session, _| is_on(session)));
+
+        session.update(cx, |session, cx| session.turn_off_remote_control(cx));
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| {
+                session.remote_control().state == RemoteControlState::Off
+            })
+        });
+        session.update(cx, |session, cx| {
+            assert!(session.run.is_some(), "the agent goes on");
+            session.end_agent(cx);
+            assert!(session.run.is_none());
+        });
+        cx.run_until_parked();
+        session.read_with(cx, |session, _| assert!(session.run.is_none()));
+    }
+
+    #[gpui::test]
+    async fn an_approved_plan_gives_the_chosen_mode_back(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        for (answer, still_plans) in [
+            (agent_harness::claude::PLAN_KEEP, true),
+            (agent_harness::claude::PLAN_APPROVE, false),
+        ] {
+            session.update(cx, |session, cx| {
+                session.update_settings(
+                    |settings| settings.permission = PermissionMode::FullAccess,
+                    cx,
+                );
+                session.set_planning(true, cx);
+                assert!(!session.skips_prompts());
+                session.send_message("scenario:plan".to_string(), cx);
+            });
+            run_until(cx, |cx| {
+                session.read_with(cx, |session, _| !session.pending_questions().is_empty())
+            });
+            session.update(cx, |session, cx| {
+                let question = session.pending_questions()[0].questions[0].clone();
+                session.answer(
+                    &question.id,
+                    vec![UserInputAnswer {
+                        question_id: question.id.clone(),
+                        labels: vec![answer.to_string()],
+                    }],
+                    cx,
+                );
+            });
+            run_until(cx, |cx| session.read_with(cx, |session, _| !session.is_working()));
+            session.read_with(cx, |session, cx| {
+                assert_eq!(session.is_planning(), still_plans, "{answer}");
+                assert_eq!(session.permission() == PermissionMode::Plan, still_plans);
+                assert!(!still_plans == session.skips_prompts());
+                let shows_plan = session.entries().iter().any(|entry| {
+                    matches!(entry, Entry::Assistant { markdown, .. }
+                        if markdown.read(cx).source().contains("The plan"))
+                });
+                assert!(shows_plan);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn a_chat_goes_back_to_before_a_message(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        for _ in 0..2 {
+            session.update(cx, |session, cx| {
+                session.send_message("scenario:happy".to_string(), cx)
+            });
+            run_until(cx, |cx| {
+                session.read_with(cx, |session, cx| {
+                    !session.is_working() && session.last_reply(cx).is_some()
+                })
+            });
+        }
+        let points = session.read_with(cx, |session, _| session.rewind_points());
+        assert_eq!(points.len(), 2);
+        let (second, _) = points[0].clone();
+        assert!(second > points[1].0, "the newest comes first");
+
+        for dry_run in [true, false] {
+            let rewinding =
+                session.update(cx, |session, cx| session.rewind_files(second, dry_run, cx));
+            let files = rewinding.await.expect("the files go back");
+            assert_eq!(files.is_empty(), !dry_run);
+        }
+        session.update(cx, |session, cx| {
+            let Some(Entry::User { prompt_id, .. }) = session.entries().get(second) else {
+                panic!("a message");
+            };
+            let prompt_id = prompt_id.clone();
+            let prompt = session.rewind_chat(second, cx).expect("it goes back");
+            assert_eq!(prompt.text, "scenario:happy");
+            assert_eq!(session.entries().len(), second);
+            assert_eq!(session.metadata().dropped_prompt, prompt_id);
+            assert_eq!(session.rewind_points().len(), 1);
+            assert!(session.rewind_chat(second, cx).is_none(), "it is gone");
+        });
+
+        let id = session.read_with(cx, |session, _| session.metadata().id.clone());
+        let forking = store.update(cx, |store, cx| store.fork_session(&id, false, cx));
+        let fork = forking.await.expect("a fork");
+        fork.update(cx, |fork, cx| {
+            assert!(fork.metadata().fork_source.is_none(), "the agent still knows more");
+            assert!(fork.rewind_points().is_empty(), "its agent knows no message yet");
+            assert!(fork.turn_on_remote_control(None, cx).is_err());
+            fork.send_message("scenario:happy".to_string(), cx);
+        });
+        run_until(cx, |cx| {
+            fork.read_with(cx, |fork, _| {
+                !fork.is_working() && fork.metadata().native_session_id.is_some()
+            })
+        });
+        let points = fork.read_with(cx, |fork, _| fork.rewind_points());
+        assert_eq!(points.len(), 1, "only the message sent to its own agent");
+
+        // An agent that only waits for Remote Control saves nothing of what was taken back.
+        session.update(cx, |session, cx| {
+            let dropped = session.metadata().dropped_prompt.clone();
+            assert!(dropped.is_some());
+            session.turn_on_remote_control(None, cx).expect("turned on");
+            assert_eq!(session.metadata().dropped_prompt, dropped);
+            session.hear_from_elsewhere("from my phone".into(), cx);
+            assert_eq!(session.metadata().dropped_prompt, None);
+            session.end_agent(cx);
+        });
     }
 
     #[gpui::test]
@@ -6791,6 +7481,7 @@ done
                 steering,
                 interrupt: CancellationToken::new(),
                 permission: tokio::sync::watch::channel(PermissionMode::Ask).0,
+                remote_control: Arc::new(tokio::sync::watch::channel(None).0),
                 _events: Task::ready(()),
             });
             for event in [

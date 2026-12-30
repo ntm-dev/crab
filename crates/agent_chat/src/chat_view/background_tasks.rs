@@ -211,6 +211,7 @@ impl ChatView {
                 let chat = chat.clone();
                 Some(cx.new(|cx| BackgroundTasksCard::new(session, chat, cx)))
             })
+            .with_handle(self.tasks_card.clone())
             .anchor(Anchor::BottomLeft)
             .attach(Anchor::TopLeft)
             .offset(point(px(0.), px(-6.)))
@@ -253,7 +254,7 @@ fn background_rows(session: &AgentSession) -> Vec<TaskRow> {
         .collect()
 }
 
-struct BackgroundTasksCard {
+pub(super) struct BackgroundTasksCard {
     session: Entity<AgentSession>,
     chat: WeakEntity<ChatView>,
     focus_handle: FocusHandle,
