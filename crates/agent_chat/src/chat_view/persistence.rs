@@ -102,6 +102,7 @@ impl ChatView {
                 editor.set_text(draft, window, cx);
                 editor.move_to_end(&Default::default(), window, cx);
             });
+            view.details_width = self.details_width;
             view.composer_skills = std::mem::take(&mut self.composer_skills);
             view.attachments = std::mem::take(&mut self.attachments);
             view.attachment_error = self.attachment_error.take();
@@ -131,6 +132,7 @@ impl ChatView {
                 Some(SidePaneContent::File { target, .. }) => {
                     view.open_file_in_side_pane(target.clone(), window, cx)
                 }
+                Some(SidePaneContent::Details { .. }) => view.toggle_details(window, cx),
                 None => {}
             }
         });
@@ -142,7 +144,11 @@ impl ChatView {
         if let Some(SidePaneContent::Subagent { view, .. }) = self.side_pane_content() {
             view.update(cx, |view, _| view.workspace = workspace.clone());
         }
+        let moved = self.workspace != workspace;
         self.workspace = workspace;
+        if moved {
+            self.remake_details(cx);
+        }
     }
 }
 

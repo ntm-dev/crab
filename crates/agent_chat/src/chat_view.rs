@@ -155,6 +155,8 @@ pub struct ChatView {
     docked: bool,
     side_pane: Option<side_pane::SidePane>,
     side_pane_openings: usize,
+    /// The width the details of the chat were dragged to.
+    details_width: Option<f32>,
     _side_pane_load: Task<()>,
     workspace: WeakEntity<Workspace>,
     nav_history: Option<workspace::ItemNavHistory>,
@@ -357,6 +359,7 @@ impl ChatView {
             docked: false,
             side_pane: None,
             side_pane_openings: 0,
+            details_width: None,
             _side_pane_load: Task::ready(()),
             workspace,
             nav_history: None,
@@ -3528,6 +3531,9 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::dismiss_commands))
             .on_action(cx.listener(Self::toggle_dictation))
             .on_action(cx.listener(Self::rename_chat))
+            .on_action(cx.listener(|this, _: &crate::ToggleChatDetails, window, cx| {
+                this.toggle_details(window, cx)
+            }))
             .on_action(cx.listener(Self::move_to_panel))
             .on_action(cx.listener(Self::move_to_tab))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
@@ -3886,6 +3892,71 @@ mod tests {
         view.read_with(cx, |view, cx| {
             view.completion_names(cx)
         })
+    }
+
+    #[gpui::test]
+    async fn the_details_of_a_chat_open_beside_it(cx: &mut TestAppContext) {
+        struct Shown;
+        impl Render for Shown {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().debug_selector(|| "shown-details".into()).size_full()
+            }
+        }
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+            cx.set_global(crate::ChatDetails(|_, _, _, cx| Some(cx.new(|_| Shown).into())));
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        crate::session::tests::feed_subagent(&session, cx);
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(session, store, project, WeakEntity::new_invalid(), window, cx)
+        });
+        let resize = |width: f32, cx: &mut VisualTestContext| {
+            cx.simulate_resize(gpui::size(px(width), px(800.)));
+            cx.run_until_parked();
+            // The chat is laid out at the width measured in the frame before.
+            chat.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let button = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(button, gpui::Modifiers::none());
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+        resize(1200., cx);
+        click("agent-chat-details-button", cx);
+        assert!(cx.debug_bounds("shown-details").is_some());
+        let width = |chat: &Entity<ChatView>, cx: &mut VisualTestContext| {
+            chat.read_with(cx, |chat, _| chat.details_width_for_test())
+        };
+        let before = width(&chat, cx);
+        let grip = cx
+            .debug_bounds("agent-chat-details-resize")
+            .expect("its edge")
+            .center();
+        let left = grip - gpui::point(px(100.), px(0.));
+        cx.simulate_mouse_down(grip, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(left, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(left, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(grip, None, gpui::Modifiers::none());
+        assert_eq!(width(&chat, cx), before + 100.);
+
+        resize(500., cx);
+        assert_eq!(width(&chat, cx), 500., "no room for both");
+        assert!(cx.debug_bounds("agent-chat-details-resize").is_none());
+        resize(1200., cx);
+        assert_eq!(width(&chat, cx), before + 100.);
+
+        click("agent-chat-details-button", cx);
+        assert!(cx.debug_bounds("shown-details").is_none());
     }
 
     #[gpui::test]

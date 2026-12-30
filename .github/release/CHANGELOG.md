@@ -39,6 +39,9 @@ All notable user-facing changes to Crab are listed here, newest first.
 - The model picker lists the newest Claude models first, by their names, and each one once. Its reasoning slider is half as high.
 - The chat list has a new icon in the activity bar. Pointing at an icon there always shows the name of its panel, also while the panel is open.
 - The steps, MCP calls and subagents listed for a workflow node or a live chat show how they went by the color of their icon, without a mark in front. The node picked has a tinted background instead of a second border around it.
+- The button beside **Watch live** under a chat's message box opens the details of the chat beside it: the steps its agent took with their input and output, the MCP calls, the files and artifacts, and its subagents. Drag its edge to resize it.
+- The details in a live view can be resized by dragging their edge, as in a workflow.
+- The subagents of OpenCode say which model they work with.
 - The live view of a chat has **Fit view**, **Follow live** and a mini map, as a workflow has, and its details no longer run under the scrollbar.
 - The chat list uses the text sizes and colors of the Git and Search panels, and shows as much of a chat's title as there is room for. Titles were cut after 20 characters before; those of your older chats are restored.
 - The spinner of a working chat, the Crab keymap button in the welcome page and the badge show the Crab logo instead of the one of another app.

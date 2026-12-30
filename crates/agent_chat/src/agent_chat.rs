@@ -56,14 +56,16 @@ pub use workflow_run::{pause_label, watch_paused_workflows};
 use command_palette_hooks::CommandPaletteFilter;
 use futures::FutureExt as _;
 use gpui::{
-    App, AppContext as _, Entity, EntityId, PromptButton, PromptLevel, TaskExt as _, Window,
-    WindowHandle, actions,
+    AnyView, App, AppContext as _, Entity, EntityId, Global, PromptButton, PromptLevel,
+    TaskExt as _, WeakEntity, Window, WindowHandle, actions,
 };
 use i18n::t;
+use language::LanguageRegistry;
 use serde::{Deserialize, Serialize};
 use settings::{Settings as _, SettingsStore};
+use std::sync::Arc;
 use util::ResultExt as _;
-use workspace::{MultiWorkspace, Pane, SaveIntent};
+use workspace::{MultiWorkspace, Pane, SaveIntent, Workspace};
 
 actions!(
     agent_chat,
@@ -122,6 +124,8 @@ actions!(
         ToggleDictation,
         /// Renames the chat from its tab.
         RenameChat,
+        /// Shows or hides what the agent of the chat did, beside the chat.
+        ToggleChatDetails,
         /// Shows or hides the chat panel.
         ToggleChatPanel,
         /// Moves the chat out of its tab and into the chat panel.
@@ -138,6 +142,14 @@ actions!(
 pub struct OpenChatLive {
     pub chat: String,
 }
+
+/// Makes the view of what chat `chat` did that opens beside it. Set by the crate that draws
+/// diagrams, for the same reason.
+pub struct ChatDetails(
+    pub fn(Arc<LanguageRegistry>, &str, WeakEntity<Workspace>, &mut App) -> Option<AnyView>,
+);
+
+impl Global for ChatDetails {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

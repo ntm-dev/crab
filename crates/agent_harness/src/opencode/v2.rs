@@ -118,14 +118,16 @@ pub(super) fn normalize_v2_frame_with_session_models(
             vec![warning]
         }
         "session.step.started" => {
+            let mut info =
+                json!({ "sessionID": session(), "id": message(), "role": "assistant" });
             if let Some(model) = data.get("model").and_then(model_identity) {
+                info["providerID"] = json!(model.provider_id);
+                info["modelID"] = json!(model.model_id);
                 session_models.insert(session_id.to_owned(), model);
             }
             vec![json!({
                 "type": "message.updated",
-                "properties": {
-                    "info": { "sessionID": session(), "id": message(), "role": "assistant" }
-                }
+                "properties": { "info": info }
             })]
         }
         "session.text.started" | "session.text.ended" => vec![stream_part(

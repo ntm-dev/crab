@@ -1,10 +1,7 @@
 //! Parts the results drawer and the sidebar share: rounded tabs, count badges, scrollbars that
 //! stay in sight, and following the pointer while an edge is dragged.
 
-use crate::{
-    style::{CONTROL_SEPARATOR_WIDTH, Palette},
-    view::DiagramView,
-};
+use crate::style::{CONTROL_SEPARATOR_WIDTH, Palette};
 use gpui::{
     Context, DispatchPhase, ElementId, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
     ScrollHandle, Stateful, WeakEntity, Window, canvas,
@@ -151,10 +148,10 @@ pub(crate) fn scrolled(
 
 /// Follows the pointer anywhere in the window while an edge is dragged, until the button is
 /// released.
-pub(crate) fn follow_drag(
-    view: WeakEntity<DiagramView>,
-    moved: fn(&mut DiagramView, gpui::Point<Pixels>, &mut Context<DiagramView>),
-    ended: fn(&mut DiagramView, &mut Context<DiagramView>),
+pub(crate) fn follow_drag<View: 'static>(
+    view: WeakEntity<View>,
+    moved: fn(&mut View, gpui::Point<Pixels>, &mut Context<View>),
+    ended: fn(&mut View, &mut Context<View>),
 ) -> impl IntoElement {
     canvas(
         |_, _, _| {},

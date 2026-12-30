@@ -107,6 +107,10 @@
     "name": "Gửi câu trả lời",
     "description": "Trả lời câu hỏi của tác tử và chuyển sang câu hỏi tiếp theo, hoặc gửi luôn nếu là câu hỏi cuối."
   },
+  "agent_chat::ToggleChatDetails": {
+    "name": "Bật/tắt chi tiết cuộc trò chuyện",
+    "description": "Hiện hoặc ẩn những gì tác tử của cuộc trò chuyện đã làm, bên cạnh cuộc trò chuyện."
+  },
   "agent_chat::ToggleChatPanel": {
     "name": "Bật/tắt bảng trò chuyện",
     "description": "Hiện hoặc ẩn bảng trò chuyện."

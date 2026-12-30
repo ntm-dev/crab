@@ -42,7 +42,7 @@ pub(crate) struct Sidebar {
     width: Option<f32>,
     /// While its left edge is dragged: where the pointer was at the press, and the width then.
     resizing: Option<(f32, f32)>,
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
     /// What it showed when last drawn, to start at the top of something else.
     shown: Option<SidebarContent>,
 }
@@ -56,9 +56,51 @@ enum SidebarContent {
 }
 
 impl Sidebar {
-    fn width(&self) -> f32 {
+    pub(crate) fn width(&self) -> f32 {
         self.width.unwrap_or(SIDEBAR_WIDTH)
     }
+
+    pub(crate) fn is_resizing(&self) -> bool {
+        self.resizing.is_some()
+    }
+
+    pub(crate) fn start_resize(&mut self, pointer: gpui::Point<Pixels>) {
+        self.resizing = Some((f32::from(pointer.x), self.width()));
+    }
+
+    /// Follows the pointer dragging the left edge, leaving the diagram beside it, `canvas` wide
+    /// now, at least [`CANVAS_MIN_WIDTH`]. Returns whether the width changed.
+    pub(crate) fn resize_to(&mut self, pointer: gpui::Point<Pixels>, canvas: Pixels) -> bool {
+        let Some((from, width)) = self.resizing else {
+            return false;
+        };
+        let current = self.width();
+        let most = (f32::from(canvas) + current - CANVAS_MIN_WIDTH)
+            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        let width = (width + from - f32::from(pointer.x)).clamp(SIDEBAR_MIN_WIDTH, most);
+        if width == current {
+            return false;
+        }
+        self.width = Some(width);
+        true
+    }
+
+    /// Returns whether it was being resized.
+    pub(crate) fn end_resize(&mut self) -> bool {
+        self.resizing.take().is_some()
+    }
+}
+
+/// The left edge of a sidebar, where a press starts resizing it.
+pub(crate) fn sidebar_grip(selector: &'static str) -> Div {
+    div()
+        .debug_selector(move || selector.into())
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(-RESIZE_GRIP / 2.))
+        .w(px(RESIZE_GRIP))
+        .cursor(CursorStyle::ResizeColumn)
 }
 
 /// The box the buttons over a diagram are in.
@@ -353,30 +395,20 @@ impl DiagramView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sidebar = &mut self.editing.sidebar;
-        sidebar.resizing = Some((f32::from(event.position.x), sidebar.width()));
+        self.editing.sidebar.start_resize(event.position);
         cx.stop_propagation();
         cx.notify();
     }
 
-    /// Follows the pointer dragging the sidebar's left edge, leaving the diagram at least
-    /// [`CANVAS_MIN_WIDTH`].
     fn resize_sidebar(&mut self, pointer: gpui::Point<Pixels>, cx: &mut Context<Self>) {
-        let Some((from, width)) = self.editing.sidebar.resizing else {
-            return;
-        };
-        let current = self.editing.sidebar.width();
-        let canvas = f32::from(self.bounds.get().size.width);
-        let most = (canvas + current - CANVAS_MIN_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-        let width = (width + from - f32::from(pointer.x)).clamp(SIDEBAR_MIN_WIDTH, most);
-        if width != current {
-            self.editing.sidebar.width = Some(width);
+        let canvas = self.bounds.get().size.width;
+        if self.editing.sidebar.resize_to(pointer, canvas) {
             cx.notify();
         }
     }
 
     fn end_sidebar_resize(&mut self, cx: &mut Context<Self>) {
-        if self.editing.sidebar.resizing.take().is_some() {
+        if self.editing.sidebar.end_resize() {
             cx.notify();
         }
     }
@@ -440,16 +472,9 @@ impl DiagramView {
             window,
             cx,
         );
-        let grip = div()
-            .debug_selector(|| "diagram-sidebar-resize".into())
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(-RESIZE_GRIP / 2.))
-            .w(px(RESIZE_GRIP))
-            .cursor(CursorStyle::ResizeColumn)
+        let grip = sidebar_grip("diagram-sidebar-resize")
             .on_mouse_down(MouseButton::Left, cx.listener(Self::start_sidebar_resize));
-        let resizing = sidebar.resizing.is_some().then(|| {
+        let resizing = sidebar.is_resizing().then(|| {
             chrome::follow_drag(
                 cx.entity().downgrade(),
                 Self::resize_sidebar,

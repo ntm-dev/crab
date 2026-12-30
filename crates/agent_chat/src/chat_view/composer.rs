@@ -557,6 +557,39 @@ impl ChatView {
             })
     }
 
+    fn render_details_button(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        cx.try_global::<crate::ChatDetails>()?;
+        let is_open = self.shows_details();
+        let color = if is_open {
+            cx.theme().colors().text
+        } else {
+            cx.theme().colors().text_muted.opacity(0.8)
+        };
+        let button = Chip::new(
+            "agent-chat-details-button",
+            6.,
+            div()
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(IconName::ListTree, px(14.), color)),
+        )
+        .hover_background(ink(0.05, cx))
+        .toggle_state(is_open)
+        .tooltip(if is_open {
+            t!("Hide Details")
+        } else {
+            t!("Show what the agent did: its steps, MCP calls, files and subagents")
+        })
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_details(window, cx)));
+        Some(
+            div()
+                .debug_selector(|| "agent-chat-details-button".into())
+                .child(button),
+        )
+    }
+
     /// The left side of the row under the message box.
     pub(super) fn render_footer_start(&self, cx: &Context<Self>) -> impl IntoElement {
         h_flex()
@@ -654,6 +687,7 @@ impl ChatView {
                         .offset(point(px(0.), px(-6.))),
                     )
                     .child(self.render_watch_live(cx))
+                    .children(self.render_details_button(cx))
                     .children(self.render_move_to_panel(cx)),
             )
     }

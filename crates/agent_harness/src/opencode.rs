@@ -2264,7 +2264,18 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
                 if role == "user" && child.done {
                     child.done = false;
                 }
-                let events = replay_pending(&mut child.feed, message, false, turn);
+                let model = info
+                    .get("modelID")
+                    .and_then(Value::as_str)
+                    .filter(|model| role == "assistant" && !model.is_empty())
+                    .filter(|model| child.model.as_deref() != Some(*model))
+                    .map(ToOwned::to_owned);
+                let mut events = Vec::new();
+                if let Some(model) = model {
+                    child.model = Some(model.clone());
+                    events.push(AgentEvent::ModelReported { model });
+                }
+                events.extend(replay_pending(&mut child.feed, message, false, turn));
                 let parent = child.parent_tool_use_id.clone();
                 let tagged = events.into_iter().map(|ev| tag(&parent, ev)).collect();
                 return forward(event_tx, server, tagged).await;

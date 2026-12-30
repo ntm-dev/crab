@@ -3013,11 +3013,16 @@ async fn v2_spawn_names_bind_child_traffic_to_the_parent_chip() {
         );
         wire.v2(
             "session.step.started",
-            json!({"sessionID":"child","assistantMessageID":"child-message"}),
+            json!({"sessionID":"child","assistantMessageID":"child-message",
+                "model":{"id":"muse","providerID":"opencode"}}),
         );
         wire.v2(
             "session.text.delta",
             json!({"sessionID":"child","assistantMessageID":"child-message","ordinal":0,"delta":"child answer"}),
+        );
+        wire.v2(
+            "session.step.ended",
+            json!({"sessionID":"child","assistantMessageID":"child-message","tokens":{"input":1,"output":2}}),
         );
         wire.v2("session.execution.succeeded", json!({"sessionID":"child"}));
         wire.v2(
@@ -3055,6 +3060,15 @@ async fn v2_spawn_names_bind_child_traffic_to_the_parent_chip() {
             child_events.iter().any(|(id, event)| id == &calls[0].0
                 && matches!(event.as_ref(), AgentEvent::TextDelta { text } if text == "child answer")),
             "{name}: {child_events:?}"
+        );
+        let models: Vec<_> = child_events
+            .iter()
+            .filter(|(_, event)| matches!(event.as_ref(), AgentEvent::ModelReported { .. }))
+            .collect();
+        assert!(
+            matches!(models.as_slice(), [(id, event)] if id == &calls[0].0
+                && matches!(event.as_ref(), AgentEvent::ModelReported { model } if model == "muse")),
+            "{name}: said once: {models:?}"
         );
     }
 }

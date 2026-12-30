@@ -99,6 +99,8 @@
   "Delete \"{title}\"?": "Xóa \"{title}\"?",
   "Delete…": "Xóa…",
   "Deny": "Từ chối",
+  "Details": "Chi tiết",
+  "Show what the agent did: its steps, MCP calls, files and subagents": "Hiện những gì agent đã làm: các bước, lệnh gọi MCP, tệp và sub agent",
   "Dictate (hold Cmd-D). Right-click to choose a microphone.": "Nhập bằng giọng nói (giữ Cmd-D). Nhấp chuột phải để chọn micrô.",
   "Dictation stopped": "Đã dừng nhập bằng giọng nói",
   "Diff truncated – showing first {shown} of {total} lines": "Diff đã bị cắt bớt – hiển thị {shown} trên tổng {total} dòng đầu",

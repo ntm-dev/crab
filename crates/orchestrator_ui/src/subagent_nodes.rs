@@ -774,7 +774,7 @@ impl DiagramView {
         Some(
             render_agent(
                 agent,
-                open_chat,
+                Some(open_chat),
                 &picked.panel,
                 &picked.task_scroll,
                 palette,
