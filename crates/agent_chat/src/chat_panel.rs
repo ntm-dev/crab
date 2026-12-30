@@ -8,7 +8,7 @@ use anyhow::Result;
 use db::kvp::KeyValueStore;
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, Global, IntoElement, ParentElement, Pixels, Render, Styled, WeakEntity, Window, div,
+    Focusable, IntoElement, ParentElement, Pixels, Render, Styled, WeakEntity, Window, div,
     px,
 };
 use i18n::{n, t};
@@ -25,31 +25,6 @@ use workspace::{
 };
 
 const CHAT_PANEL_KEY: &str = "AgentChatPanel";
-const OPENS_IN_PANEL_KEY: &str = "agent_chat_opens_in_panel";
-
-struct OpensInPanel(bool);
-
-impl Global for OpensInPanel {}
-
-fn opens_in_panel(cx: &App) -> bool {
-    cx.try_global::<OpensInPanel>()
-        .is_some_and(|opens_in_panel| opens_in_panel.0)
-}
-
-fn remember_where_chats_open(in_panel: bool, cx: &mut App) {
-    if opens_in_panel(cx) == in_panel {
-        return;
-    }
-    cx.set_global(OpensInPanel(in_panel));
-    let db = KeyValueStore::global(cx);
-    db::write_and_log(cx, move || async move {
-        if in_panel {
-            db.write_kvp(OPENS_IN_PANEL_KEY.into(), "1".into()).await
-        } else {
-            db.delete_kvp(OPENS_IN_PANEL_KEY.into()).await
-        }
-    });
-}
 
 pub(crate) fn visible_chat(workspace: &Workspace, cx: &App) -> Option<Entity<ChatView>> {
     if !panel_is_visible(workspace, cx) {
@@ -77,17 +52,7 @@ fn chat_in_pane(
         .find(|view| view.read(cx).session() == session)
 }
 
-pub(crate) fn should_open_in_panel(workspace: &Workspace, cx: &App) -> bool {
-    opens_in_panel(cx) && workspace.panel::<ChatPanel>(cx).is_some()
-}
-
 pub fn init(cx: &mut App) {
-    let saved = KeyValueStore::global(cx)
-        .read_kvp(OPENS_IN_PANEL_KEY)
-        .log_err()
-        .flatten()
-        .is_some();
-    cx.set_global(OpensInPanel(saved));
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(|workspace, _: &ToggleChatPanel, window, cx| {
@@ -154,10 +119,31 @@ pub(crate) fn move_chat_to_panel(
     if !agent_chat_enabled(cx) || view.read(cx).is_subagent() {
         return;
     }
+    if workspace.is_auxiliary() {
+        workspace.in_main_window(window, cx, move |workspace, window, cx| {
+            move_chat_to_panel(workspace, view, window, cx)
+        });
+        return;
+    }
     let Some(panel) = workspace.panel::<ChatPanel>(cx) else {
         return;
     };
-    remember_where_chats_open(true, cx);
+    let pane = panel.read(cx).pane.clone();
+    if workspace.pane_for_item_id(view.entity_id()).is_none()
+        && let Some(moving) =
+            workspace.bring_item_from_other_window(Box::new(view.clone()), pane, window, cx)
+    {
+        cx.spawn_in(window, async move |workspace, cx| {
+            if moving.await? {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.focus_panel::<ChatPanel>(window, cx);
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+        return;
+    }
     for pane in workspace.panes().to_vec() {
         pane.update(cx, |pane, cx| {
             if pane.index_for_item(&view).is_some() {
@@ -206,7 +192,6 @@ pub(crate) fn move_chat_to_tab(
     if pane.read(cx).index_for_item(&view).is_none() {
         return;
     }
-    remember_where_chats_open(false, cx);
     pane.update(cx, |pane, cx| {
         pane.remove_item(view.entity_id(), false, false, window, cx)
     });
@@ -499,11 +484,12 @@ impl ChatPanel {
                         let Some(session) = session else {
                             continue;
                         };
-                        let shown_in_tab =
-                            center.read(cx).items_of_type::<ChatView>(cx).any(|view| {
-                                let view = view.read(cx);
+                        let shown_in_tab = center
+                            .read(cx)
+                            .find_item_in_windows::<ChatView>(cx, |view, _| {
                                 view.session() == &session && !view.is_subagent()
-                            });
+                            })
+                            .is_some();
                         if shown_in_tab || chat_in_pane(&this.pane, &session, cx).is_some() {
                             continue;
                         }
@@ -543,6 +529,16 @@ impl ChatPanel {
         .detach();
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let project = workspace.read(cx).project().clone();
+        Self::new(workspace.downgrade(), project, window, cx)
+    }
+
     pub(crate) fn pane(&self) -> &Entity<Pane> {
         &self.pane
     }
@@ -556,13 +552,23 @@ impl ChatPanel {
     }
 
     fn saved_chats(&self, cx: &App) -> SavedChats {
-        let pane = self.pane.read(cx);
+        // A chat that only shows a session outside Crab is not saved, so it can't be opened again.
+        let kept: Vec<_> = self
+            .pane
+            .read(cx)
+            .items_of_type::<ChatView>()
+            .filter(|view| !view.read(cx).is_outside(cx))
+            .collect();
+        let active = self.active_chat(cx);
         SavedChats {
-            chats: pane
-                .items_of_type::<ChatView>()
+            active: kept
+                .iter()
+                .position(|view| Some(view) == active.as_ref())
+                .unwrap_or_default(),
+            chats: kept
+                .iter()
                 .map(|view| view.read(cx).session().read(cx).metadata().id.clone())
                 .collect(),
-            active: pane.active_item_index(),
         }
     }
 
@@ -837,6 +843,103 @@ mod tests {
         assert!(docked(&setup, cx).is_empty());
     }
 
+    fn move_to_new_window(setup: &Setup, view: &Entity<ChatView>, cx: &mut VisualTestContext) {
+        setup.workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace
+                .pane_for_item_id(view.entity_id())
+                .expect("the chat is open");
+            workspace.open_item_in_auxiliary_window(Box::new(view.clone()), pane, true, window, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    fn other_windows(
+        setup: &Setup,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(gpui::AnyWindowHandle, Entity<Workspace>)> {
+        setup
+            .workspace
+            .read_with(cx, |workspace, cx| workspace.auxiliary_workspaces(cx))
+    }
+
+    #[gpui::test]
+    async fn a_chat_moves_to_a_window_of_its_own_with_its_draft(cx: &mut TestAppContext) {
+        let (setup, cx) = setup(cx).await;
+        let chat = open_tab(&setup, cx);
+        let session = chat.read_with(cx, |chat, _| chat.session().clone());
+        let image = setup.directory.path().join("image.png");
+        chat.update_in(cx, |chat, window, cx| {
+            chat.set_draft("half a thought".into(), window, cx);
+            chat.attach_for_test(image.clone());
+        });
+        let assert_has_draft = |chat: &Entity<ChatView>, cx: &mut VisualTestContext| {
+            chat.read_with(cx, |chat, cx| {
+                assert_eq!(chat.draft_for_test(cx), ("half a thought".into(), vec![image.clone()]))
+            })
+        };
+        let shown = |cx: &mut VisualTestContext| {
+            setup
+                .workspace
+                .read_with(cx, |workspace, cx| chat_view_for(workspace, &session, cx))
+                .expect("the chat is open")
+        };
+
+        move_to_new_window(&setup, &chat, cx);
+        assert!(tabs(&setup, cx).is_empty());
+        let (window, other) = other_windows(&setup, cx).remove(0);
+        let moved = shown(cx);
+        assert_has_draft(&moved, cx);
+        assert_eq!(
+            other.read_with(cx, |workspace, cx| workspace
+                .items_of_type::<ChatView>(cx)
+                .collect::<Vec<_>>()),
+            [moved]
+        );
+
+        setup.workspace.update_in(cx, |workspace, window, cx| {
+            crate::agent_panel::open_chat(workspace, session.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            tabs(&setup, cx).is_empty(),
+            "opening it goes to its window instead of opening it twice"
+        );
+
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(workspace::CloseWindow), cx)
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        assert!(other_windows(&setup, cx).is_empty());
+        let back = tabs(&setup, cx).remove(0);
+        assert_has_draft(&back, cx);
+
+        move_to_new_window(&setup, &back, cx);
+        let (window, other) = other_windows(&setup, cx).remove(0);
+        let moved = shown(cx);
+        window
+            .update(cx, |_, window, cx| {
+                other.update(cx, |workspace, cx| {
+                    move_chat_to_panel(workspace, moved, window, cx)
+                })
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        assert!(other_windows(&setup, cx).is_empty());
+        assert!(tabs(&setup, cx).is_empty());
+        let in_panel = docked(&setup, cx).remove(0);
+        assert_has_draft(&in_panel, cx);
+        assert!(is_docked(&in_panel, cx));
+        assert!(panel_open(&setup, cx));
+
+        move_to_new_window(&setup, &in_panel, cx);
+        assert!(docked(&setup, cx).is_empty());
+        let moved = shown(cx);
+        assert_has_draft(&moved, cx);
+        assert!(!is_docked(&moved, cx));
+    }
+
     #[gpui::test]
     async fn the_docked_flag_follows_the_pane_a_chat_is_dragged_into(cx: &mut TestAppContext) {
         let (setup, cx) = setup(cx).await;
@@ -983,26 +1086,22 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn chats_open_where_the_last_one_was(cx: &mut TestAppContext) {
+    async fn chats_open_in_tabs_even_after_one_was_moved_to_the_panel(cx: &mut TestAppContext) {
         let (setup, cx) = setup(cx).await;
-        let opens_in_panel = |cx: &mut VisualTestContext| {
-            setup
-                .workspace
-                .read_with(cx, |workspace, cx| should_open_in_panel(workspace, cx))
-        };
-        assert!(!opens_in_panel(cx));
-
-        let chat = open_tab(&setup, cx);
-        dock(&setup, &chat, cx);
-        assert!(opens_in_panel(cx));
-
-        setup.workspace.update_in(cx, |workspace, window, cx| {
-            workspace.close_panel::<ChatPanel>(window, cx)
-        });
-        assert!(opens_in_panel(cx));
-
-        undock(&setup, &chat, cx);
-        assert!(!opens_in_panel(cx));
+        let moved = open_tab(&setup, cx);
+        dock(&setup, &moved, cx);
+        let session = new_session(&setup, cx);
+        let moved_session = moved.read_with(cx, |view, _| view.session().clone());
+        for session in [session.clone(), moved_session] {
+            setup.workspace.update_in(cx, |workspace, window, cx| {
+                crate::agent_panel::open_chat(workspace, session, window, cx)
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(docked(&setup, cx), vec![moved], "one open there stays there");
+        let tabs = tabs(&setup, cx);
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].read_with(cx, |view, _| *view.session() == session));
     }
 
     #[gpui::test]

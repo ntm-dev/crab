@@ -6,7 +6,7 @@
 
 use crate::{
     activity::{ActivityPanel, AgentPicked, Scope},
-    chat_live::{activity_line, node_run, picked_ring, render_agent},
+    chat_live::{activity_line, node_run, picked_background, render_agent},
     edge_paths::{
         EdgePath, EdgePathCache, EdgeShape, OriginDirection, edge_shapes, segment_enters,
     },
@@ -746,11 +746,10 @@ impl DiagramView {
                 layer.running.push((card.bounds, None));
             }
             let is_picked = self.picked_subagent() == Some(card.id.as_str());
-            if is_picked {
-                layer.cards.push(picked_ring(&card.bounds, palette));
-            }
             layer.cards.push(
-                render_card(&card, view.zoom, is_picked, run.as_ref(), palette, cx).cursor(cursor),
+                render_card(&card, view.zoom, is_picked, run.as_ref(), palette, cx)
+                    .when(is_picked, |card| card.bg(picked_background(palette)))
+                    .cursor(cursor),
             );
             layer
                 .badges

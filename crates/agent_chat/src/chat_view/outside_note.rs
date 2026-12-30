@@ -1,11 +1,12 @@
 //! A chat that shows a session running outside Crab: the note over its composer that says so, and
 //! what sending a message to it does (see [`crate::outside_sessions`]).
 
-use super::{ChatView, composer::TRAY_SIDE_INSET};
+use super::{ChatView, composer::note_surface};
 use crate::{
-    agent_panel::{chat_roots, open_chat},
+    agent_panel::{chat_roots, mini_spinner, open_chat},
     outside_sessions::{place, refresh, root_of, what_it_does},
     session::Prompt,
+    terminal_chats::{show_terminal, terminal_of},
     workflow_run::show,
 };
 use agent_harness::{RunningSession, RunningState, SessionProcess};
@@ -215,38 +216,58 @@ impl ChatView {
             RunningState::Idle => t!("Idle"),
         };
         let text = if session.outside_ended() && !window_stays(running) {
-            t!("This session ran outside Crab and has ended. Send a message to continue it here.")
+            t!("This session ran outside and has ended. Send a message to continue it here.")
         } else {
             t!(
-                "This session runs outside Crab, and you are reading along. Sending a message ends it there and continues it here; Crab asks first."
+                "This session runs outside, and you are reading along. Sending a message ends it there and continues it here; Crab asks first."
             )
         };
-        let status = cx.theme().status();
+        let at_work = session.is_working() && self.taking_over != TakingOver::Ending;
+        let shown_in = (!session.outside_ended())
+            .then(|| terminal_of(&self.workspace, running, cx))
+            .flatten()
+            .map(|terminal| terminal.downgrade());
         Some(
-            v_flex()
+            note_surface(true, cx)
                 .debug_selector(|| "agent-outside-note".into())
-                .mx(px(TRAY_SIDE_INSET))
-                .mb(px(8.))
-                .px(px(10.))
-                .py(px(8.))
                 .gap(px(2.))
-                .rounded_md()
-                .border_1()
-                .border_dashed()
-                .border_color(status.warning_border)
-                .bg(cx.theme().colors().elevated_surface_background)
                 .child(
                     h_flex()
-                        .gap(px(6.))
+                        .flex_wrap()
+                        .gap_x(px(6.))
                         .child(
                             Icon::new(IconName::Terminal)
                                 .size(IconSize::Small)
                                 .color(Color::Warning),
                         )
                         .child(
-                            Label::new(format!("{} · {state}", place(running)))
-                                .size(LabelSize::Small),
-                        ),
+                            Label::new(format!("{} ·", place(running))).size(LabelSize::Small),
+                        )
+                        .when(at_work, |this| {
+                            this.child(mini_spinner(
+                                format!("agent-outside-note-working-{}", running.id).into(),
+                                cx,
+                            ))
+                        })
+                        .child(Label::new(state).size(LabelSize::Small))
+                        .when_some(shown_in, |this, terminal| {
+                            let workspace = self.workspace.clone();
+                            this.child(
+                                div()
+                                    .debug_selector(|| "agent-outside-show-terminal".into())
+                                    .ml_auto()
+                                    .child(
+                                        Button::new(
+                                            "agent-outside-show-terminal",
+                                            t!("Show Terminal"),
+                                        )
+                                        .label_size(LabelSize::Small)
+                                        .on_click(move |_, window, cx| {
+                                            show_terminal(&workspace, &terminal, window, cx)
+                                        }),
+                                    ),
+                            )
+                        }),
                 )
                 .child(
                     Label::new(text)
@@ -306,6 +327,7 @@ mod tests {
             state: RunningState::Working,
             process,
             started_at: 1,
+            web_id: None,
         };
         let events = vec![
             AgentEvent::UserMessage {

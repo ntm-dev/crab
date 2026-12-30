@@ -3,7 +3,7 @@ use crate::chat_style::{hairline, icon};
 use anyhow::{Context as _, Result, bail};
 use gpui::{
     ClipboardEntry, Context, ExternalPaths, Image, ImageFormat, IntoElement, ObjectFit,
-    ParentElement, PathPromptOptions, SharedString, Styled, Window, div, img, px,
+    ParentElement, PathPromptOptions, Pixels, Point, SharedString, Styled, Window, div, img, px,
 };
 use i18n::t;
 use std::path::{Path, PathBuf};
@@ -249,13 +249,22 @@ impl ChatView {
         true
     }
 
-    pub(super) fn drop_external_paths(
-        &mut self,
-        paths: &ExternalPaths,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.drop_paths(paths.paths().to_vec(), window, cx);
+    pub(super) fn is_over_composer(&self, position: Point<Pixels>) -> bool {
+        self.composer_bounds
+            .get()
+            .is_some_and(|bounds| bounds.contains(&position))
+    }
+
+    pub(super) fn is_in_chat_panel(&self, cx: &App) -> bool {
+        let (Some(workspace), Some(chat)) = (self.workspace.upgrade(), self.this.upgrade()) else {
+            return false;
+        };
+        let workspace = workspace.read(cx);
+        workspace
+            .panel::<crate::chat_panel::ChatPanel>(cx)
+            .is_some_and(|panel| {
+                workspace.pane_for_item_id(chat.entity_id()).as_ref() == Some(panel.read(cx).pane())
+            })
     }
 
     pub(super) fn drop_paths(
@@ -404,7 +413,7 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    async fn files_dropped_on_the_chat_tab_attach_instead_of_opening(
+    async fn files_dropped_on_the_message_box_attach_and_elsewhere_open(
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::{AgentKind, session::tests::new_store};
@@ -437,52 +446,46 @@ mod tests {
             workspace.add_item_to_active_pane(Box::new(chat.clone()), None, true, window, cx);
             chat
         });
-        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
-        let dropped = ExternalPaths(
-            [image.clone(), notes.clone(), diagram]
-                .into_iter()
-                .collect(),
-        );
-        let text_only = ExternalPaths([notes].into_iter().collect());
-        let drop = |paths: &ExternalPaths, cx: &mut gpui::VisualTestContext| {
-            pane.update_in(cx, |pane, window, cx| {
-                let item = pane.active_item().expect("chat tab");
-                item.handle_drop(pane, paths, window, cx)
-            })
-        };
-        let claims = |paths: &ExternalPaths, cx: &mut gpui::VisualTestContext| {
-            pane.read_with(cx, |pane, cx| {
-                pane.active_item().expect("chat tab").claims_drop(paths, cx)
-            })
-        };
-        assert!(
-            claims(&dropped, cx),
-            "a drag with an image never splits the chat"
-        );
-        assert!(!claims(&text_only, cx));
-        assert!(drop(&dropped, cx), "the chat takes the drop");
         cx.run_until_parked();
-        chat.read_with(cx, |chat, cx| {
-            assert_eq!(chat.attachments, vec![image.clone()]);
-            let text = chat.composer.read(cx).text(cx);
-            assert!(text.contains("notes.txt"));
-            assert!(
-                text.contains("diagram.svg"),
-                "unsupported images become file references"
-            );
-        });
+        let dropped = ExternalPaths([image.clone(), notes, diagram].into_iter().collect());
+        let composer = cx.debug_bounds("agent-composer").expect("message box");
+        let drop_at = |position: Point<Pixels>, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(gpui::FileDropEvent::Entered {
+                position,
+                paths: dropped.clone(),
+            });
+            cx.simulate_event(gpui::FileDropEvent::Pending { position });
+            cx.simulate_event(gpui::FileDropEvent::Submit { position });
+            cx.run_until_parked();
+        };
+        let taken = |cx: &mut gpui::VisualTestContext| {
+            chat.read_with(cx, |chat, cx| {
+                (chat.attachments.clone(), chat.composer.read(cx).text(cx))
+            })
+        };
 
-        pane.update(cx, |pane, _| {
-            pane.drag_split_direction = Some(workspace::SplitDirection::Right)
-        });
+        let shows_chat = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                let shown = workspace.active_item(cx).map(|item| item.item_id());
+                shown == Some(chat.entity_id())
+            })
+        };
+
+        drop_at(composer.center(), cx);
+        assert!(shows_chat(cx));
+        let (attachments, text) = taken(cx);
+        assert_eq!(attachments, vec![image]);
+        assert_eq!(text.matches("notes.txt").count(), 1, "{text}");
         assert!(
-            drop(&dropped, cx),
-            "an image dropped on an edge still attaches"
+            text.contains("diagram.svg"),
+            "unsupported images become file references"
         );
-        assert!(
-            !drop(&text_only, cx),
-            "edge drops without an image still split the pane"
-        );
+
+        let composer = cx.debug_bounds("agent-composer").expect("message box");
+        let before = taken(cx);
+        drop_at(composer.origin - gpui::point(px(0.), px(20.)), cx);
+        assert_eq!(taken(cx), before, "the message takes nothing");
+        assert!(!shows_chat(cx), "the files are open instead");
     }
 
     #[test]

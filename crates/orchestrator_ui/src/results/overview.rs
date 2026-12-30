@@ -102,6 +102,28 @@ impl DiagramView {
         });
     }
 
+    /// Makes the drawer's fields again for `window`, with what is typed in them.
+    pub(crate) fn remake_drawer_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(typed) = self.running.drawer.message.take() {
+            self.sync_broadcast_field(window, cx);
+            let text = typed.read(cx).text(cx);
+            if let Some(editor) = &self.running.drawer.message {
+                editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+            }
+        }
+        // The next frame makes the note's field again from the run, so a note still waiting to
+        // be saved has to be in it by then.
+        if let Some(NoteField {
+            editor,
+            _saving: Some(_),
+            ..
+        }) = self.running.drawer.note.take()
+        {
+            let note = editor.read(cx).text(cx).trim().to_string();
+            self.set_run_note(Some(note).filter(|note| !note.is_empty()), cx);
+        }
+    }
+
     pub(super) fn render_overview(
         &self,
         handle: &RunHandle,

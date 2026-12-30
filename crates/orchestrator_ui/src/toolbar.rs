@@ -61,6 +61,34 @@ impl Sidebar {
     }
 }
 
+/// The box the buttons over a diagram are in.
+pub(crate) fn toolbar_box(palette: &Palette) -> Div {
+    h_flex()
+        // Beside a wide sidebar the buttons take a second row.
+        .flex_wrap()
+        .justify_end()
+        .occlude()
+        .p(px(TOOLBAR_PADDING))
+        .gap(px(TOOLBAR_PADDING))
+        .bg(palette.controls_background)
+        .border(px(CONTROL_SEPARATOR_WIDTH))
+        .border_color(palette.controls_separator)
+}
+
+pub(crate) fn follow_button(following: bool, tooltip: SharedString) -> Button {
+    Button::new("diagram-follow", t!("Follow live"))
+        .label_size(LabelSize::Small)
+        .start_icon(Icon::new(IconName::Crosshair).size(IconSize::Small))
+        .toggle_state(following)
+        .tooltip(Tooltip::text(tooltip))
+}
+
+pub(crate) fn fit_view_button() -> Button {
+    Button::new("diagram-fit-view", t!("Fit view"))
+        .label_size(LabelSize::Small)
+        .start_icon(Icon::new(IconName::Maximize).size(IconSize::Small))
+}
+
 /// `viewing`: a past run is looked at, so the buttons that edit or run the diagram are left
 /// out. `has_nodes`: there is something for "Fit view" to fit. `results`: whether the results
 /// drawer is open, or `None` for a diagram that never ran. `schedule`: when the diagram runs by
@@ -95,11 +123,7 @@ fn render_toolbar(
             .on_click(cx.listener(|view, _, _, cx| view.toggle_drawer(cx)))
     });
     // On while the view follows runs; it can be turned on before a run starts.
-    let follow = Button::new("diagram-follow", t!("Follow live"))
-        .label_size(LabelSize::Small)
-        .start_icon(Icon::new(IconName::Crosshair).size(IconSize::Small))
-        .toggle_state(following)
-        .tooltip(Tooltip::text(t!("Keep the running tasks in view")))
+    let follow = follow_button(following, t!("Keep the running tasks in view"))
         .on_click(cx.listener(|view, _, _, cx| view.toggle_follow(cx)));
     let undo = Button::new("diagram-undo", t!("Undo"))
         .label_size(LabelSize::Small)
@@ -143,10 +167,8 @@ fn render_toolbar(
         .label_size(LabelSize::Small)
         .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
         .on_click(cx.listener(|view, _, _, cx| view.add_node(cx)));
-    let fit_view = Button::new("diagram-fit-view", t!("Fit view"))
-        .label_size(LabelSize::Small)
-        .start_icon(Icon::new(IconName::Maximize).size(IconSize::Small))
-        .on_click(cx.listener(|view, _, _, cx| view.fit_to_window(cx)));
+    let fit_view =
+        fit_view_button().on_click(cx.listener(|view, _, _, cx| view.fit_to_window(cx)));
     let auto_layout = Button::new("diagram-auto-layout", t!("Auto layout"))
         .label_size(LabelSize::Small)
         .start_icon(Icon::new(IconName::Layout).size(IconSize::Small))
@@ -182,17 +204,8 @@ fn render_toolbar(
             view.toggle_settings(cx)
         }));
     let editing = !viewing;
-    h_flex()
-        // Beside a wide sidebar the buttons take a second row.
-        .flex_wrap()
-        .justify_end()
+    toolbar_box(palette)
         .debug_selector(|| "diagram-toolbar".into())
-        .occlude()
-        .p(px(TOOLBAR_PADDING))
-        .gap(px(TOOLBAR_PADDING))
-        .bg(palette.controls_background)
-        .border(px(CONTROL_SEPARATOR_WIDTH))
-        .border_color(palette.controls_separator)
         .when(editing, |toolbar| {
             toolbar
                 .child(div().debug_selector(|| "diagram-undo".into()).child(undo))

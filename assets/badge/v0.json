@@ -1,7 +1,7 @@
 {
   "label": "",
   "message": "Crab",
-  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><path fill=\"#181a21\" d=\"M292 64C160 64 64 160 64 292v440c0 132 96 228 228 228h440c132 0 228-96 228-228V292C960 160 864 64 732 64H292Z\"/><g transform=\"translate(0 38)\" fill=\"#F0EEF4\"><path d=\"m470 476-92-82-66-40-72-86-42-92 54-24 48 104 34 30 10-112 58 4-18 166 116 82-30 50Z\"/><path d=\"m554 476 92-82 66-40 72-86 42-92-54-24-48 104-34 30-10-112-58 4 18 166-116 82 30 50Z\"/><path d=\"m438 412-118-54 28 114 92 38 20-56-22-42Z\"/><path d=\"m586 412 118-54-28 114-92 38-20-56 22-42Z\"/><path fill-rule=\"evenodd\" d=\"m512 300-92 94 22 252 70 150 70-150 22-252-92-94ZM500 342h24v214l-12 24-12-24V342Z\"/></g></svg>",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"64 64 896 896\"><rect x=\"64\" y=\"64\" width=\"896\" height=\"896\" rx=\"204\" fill=\"#20232c\"/><g transform=\"translate(128 291) scale(4.8)\" fill=\"none\" stroke=\"#F4F1EC\" stroke-width=\"14\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M14 14 Q16 32 30 38 Q40 32 40 18\"/><path d=\"M146 14 Q144 32 130 38 Q120 32 120 18\"/><path d=\"M58 46 Q52 46 52 52 L52 58 Q52 62 47 62 Q52 62 52 66 L52 72 Q52 78 58 78\"/><path d=\"M102 46 Q108 46 108 52 L108 58 Q108 62 113 62 Q108 62 108 66 L108 72 Q108 78 102 78\"/></g></svg>",
   "logoWidth": 16,
   "labelColor": "#181a21",
   "color": "#F0EEF4"

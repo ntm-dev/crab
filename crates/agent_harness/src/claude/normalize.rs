@@ -125,6 +125,22 @@ fn opt_str_field(input: &Value, key: &str) -> Option<String> {
     input.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// `None` for a message the CLI made up itself, such as for an error.
+pub(crate) fn model_reported(model: &str) -> Option<AgentEvent> {
+    (!model.is_empty() && model != "<synthetic>").then(|| AgentEvent::ModelReported {
+        model: model.to_owned(),
+    })
+}
+
+/// What a subagent answers. Newer versions of the CLI have it call a tool for that instead of
+/// just writing it.
+pub(crate) fn handed_back(name: &str, input: &Value) -> Option<String> {
+    (name == "SubagentHandback")
+        .then(|| opt_str_field(input, "message"))
+        .flatten()
+        .filter(|message| !message.trim().is_empty())
+}
+
 pub(crate) fn decode_tool_use(name: &str, input: &Value) -> ToolCall {
     match name {
         "Bash" => ToolCall::Exec {
@@ -562,10 +578,11 @@ impl Normalizer {
                 if let Some(parent) = &f.parent_tool_use_id {
                     let parent = self.spawn_by_tool_id.get(parent).unwrap_or(parent);
                     // Subagent text arrives only as full blocks here, never as tagged deltas.
-                    let mut out: Vec<AgentEvent> = f
-                        .message
-                        .blocks()
-                        .filter_map(|b: ContentBlock| match b.kind.as_str() {
+                    let model = f.message.model.as_deref().and_then(model_reported);
+                    let mut out: Vec<AgentEvent> = model
+                        .map(|event| tag(parent, event))
+                        .into_iter()
+                        .chain(f.message.blocks().filter_map(|b: ContentBlock| match b.kind.as_str() {
                             "text" if !b.text.is_empty() => Some(tag(
                                 parent,
                                 AgentEvent::TextDelta {
@@ -574,13 +591,16 @@ impl Normalizer {
                             )),
                             "tool_use" => Some(tag(
                                 parent,
-                                AgentEvent::ToolCall {
-                                    id: b.id.clone(),
-                                    call: decode_tool_use(&b.name, &b.input),
+                                match handed_back(&b.name, &b.input) {
+                                    Some(text) => AgentEvent::TextDelta { text },
+                                    None => AgentEvent::ToolCall {
+                                        id: b.id.clone(),
+                                        call: decode_tool_use(&b.name, &b.input),
+                                    },
                                 },
                             )),
                             _ => None,
-                        })
+                        }))
                         .collect();
                     if let Some(code) = &f.error {
                         out.push(tag(
@@ -1570,6 +1590,22 @@ mod tests {
     }
 
     #[test]
+    fn what_a_subagent_hands_back_is_text() {
+        let events = normalize_one(
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_sub","message":{"content":[{"type":"tool_use","id":"t1","name":"SubagentHandback","input":{"message":"4 entries"}}]}}"#,
+        );
+        assert_eq!(
+            events,
+            [AgentEvent::Subagent {
+                parent_tool_use_id: "toolu_sub".into(),
+                event: Box::new(AgentEvent::TextDelta {
+                    text: "4 entries".into()
+                }),
+            }]
+        );
+    }
+
+    #[test]
     fn api_retries_show_one_notice_per_stretch_of_failures() {
         let mut norm = Normalizer::new();
         let mut feed = |raw: &str| {
@@ -1830,10 +1866,15 @@ mod context_tests {
             window: None
         }));
         let events = normalizer.normalize(super::super::wire::parse_frame(r#"{"type":"assistant","parent_tool_use_id":"child","message":{"model":"child","content":[],"usage":{"input_tokens":999999}}}"#).unwrap(), false);
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, AgentEvent::ContextUsage { .. }))
+        assert_eq!(
+            events,
+            [tag(
+                "child",
+                AgentEvent::ModelReported {
+                    model: "child".into()
+                }
+            )],
+            "what a subagent holds is not in the chat's own context"
         );
         let events = normalizer.normalize(super::super::wire::parse_frame(r#"{"type":"result","subtype":"success","usage":{"input_tokens":999999},"modelUsage":{"primary":{"contextWindow":200000},"child":{"contextWindow":1000000}}}"#).unwrap(), false);
         assert!(events.contains(&AgentEvent::ContextUsage {

@@ -1575,6 +1575,54 @@ pub fn prepare_task_for_spawn(
     }
 }
 
+/// The terminal of `workspace`, in its panel or in a tab, that `process_id` runs in.
+pub fn terminal_running(
+    workspace: &Workspace,
+    process_id: u32,
+    cx: &App,
+) -> Option<Entity<TerminalView>> {
+    let in_panel = workspace
+        .panel::<TerminalPanel>(cx)
+        .into_iter()
+        .flat_map(|panel| panel.read(cx).panes().into_iter().cloned().collect::<Vec<_>>());
+    workspace
+        .panes()
+        .iter()
+        .cloned()
+        .chain(in_panel)
+        .flat_map(|pane| {
+            pane.read(cx)
+                .items_of_type::<TerminalView>()
+                .collect::<Vec<_>>()
+        })
+        .find(|view| view.read(cx).terminal().read(cx).runs(process_id))
+}
+
+/// Brings `terminal` to the front and focuses it, wherever in `workspace` it is.
+pub fn show_terminal(
+    workspace: &mut Workspace,
+    terminal: &Entity<TerminalView>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if workspace.activate_item(terminal, true, true, window, cx) {
+        return;
+    }
+    let Some(panel) = workspace.panel::<TerminalPanel>(cx) else {
+        return;
+    };
+    let place = panel.read(cx).panes().into_iter().find_map(|pane| {
+        let index = pane.read(cx).index_for_item(terminal)?;
+        Some((pane.clone(), index))
+    });
+    if let Some((pane, index)) = place {
+        workspace.reveal_panel::<TerminalPanel>(window, cx);
+        pane.update(cx, |pane, cx| {
+            pane.activate_item(index, true, true, window, cx)
+        });
+    }
+}
+
 fn is_enabled_in_workspace(workspace: &Workspace, cx: &App) -> bool {
     workspace.project().read(cx).supports_terminal(cx)
 }
@@ -4017,6 +4065,78 @@ mod tests {
             item_count, 5,
             "Terminal panel should bypass max_tabs limit and have all 5 terminals"
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn the_terminal_a_process_runs_in_is_found_and_shown(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["first", "second"] {
+            let task = SpawnInTerminal {
+                id: TaskId(name.into()),
+                command: Some("sh".into()),
+                // The shell stays, so the one to find is a child of what the terminal started.
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "sleep 30 & echo $! > {0}.new; mv {0}.new {0}; wait",
+                        directory.path().join(name).display()
+                    ),
+                ],
+                use_new_terminal: true,
+                allow_concurrent_runs: true,
+                ..SpawnInTerminal::default()
+            };
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    panel.add_terminal_task(task, RevealStrategy::Never, window, cx)
+                })
+                .await
+                .unwrap();
+        }
+        let process_of = |name: &str| {
+            for _ in 0..500 {
+                if let Ok(written) = std::fs::read_to_string(directory.path().join(name)) {
+                    return written.trim().parse::<u32>().unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the {name} terminal did not start");
+        };
+        let (first, second) = (process_of("first"), process_of("second"));
+        cx.run_until_parked();
+
+        let find = |process_id: u32, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                terminal_running(workspace, process_id, cx)
+            })
+        };
+        assert_eq!(find(std::process::id(), cx), None);
+        let (first, second) = (find(first, cx).unwrap(), find(second, cx).unwrap());
+        assert_ne!(first, second);
+        for terminal in [&first, &second, &first] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.close_panel::<TerminalPanel>(window, cx);
+                show_terminal(workspace, terminal, window, cx);
+                assert!(workspace.bottom_dock().read(cx).is_open());
+            });
+            cx.run_until_parked();
+            let shown = panel.read_with(cx, |panel, cx| panel.active_pane.read(cx).active_item());
+            assert_eq!(shown.unwrap().item_id(), terminal.entity_id());
+        }
     }
 
     #[cfg(unix)]

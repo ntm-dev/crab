@@ -1,12 +1,16 @@
-use super::{ChatView, icon};
-use crate::chat_style::{Chip, format_elapsed, ink, popover_card, text_faint, ui};
+use super::{
+    ChatView,
+    composer::{TRAY_COMPOSER_OVERLAP, TRAY_SIDE_INSET, tray_surface},
+    icon, subagent_spinner, subagent_title,
+};
+use crate::chat_style::{Chip, accent, format_elapsed, ink, popover_card, text_faint, ui};
 use crate::session::AgentSession;
 use crate::usage_rings::menu_heading;
 use agent_harness::{BackgroundTaskKind, ToolCall};
 use gpui::{
     Anchor, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, ParentElement, Render, SharedString, Styled, Task, WeakEntity, Window, div, point,
-    px,
+    px, relative,
 };
 use i18n::t;
 use std::time::Duration;
@@ -16,6 +20,9 @@ use util::ResultExt as _;
 
 const TICK: Duration = Duration::from_secs(1);
 const CARD_WIDTH: f32 = 360.;
+const SUBAGENT_ROW_HEIGHT: f32 = 26.;
+/// Half a row more says that there is more to scroll to.
+const SUBAGENT_ROWS_SHOWN: f32 = 4.5;
 
 struct TaskRow {
     kind: BackgroundTaskKind,
@@ -42,6 +49,85 @@ fn untitled_task(kind: BackgroundTaskKind) -> SharedString {
 }
 
 impl ChatView {
+    /// The subagents at work, each to be opened beside the chat with a click. `trays_below` are
+    /// drawn between them and the composer.
+    pub(super) fn render_running_subagents(
+        &self,
+        trays_below: usize,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let running = self.session.read(cx).running_subagents();
+        if running.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        let muted = colors.text_muted;
+        let faint = text_faint(cx);
+        let hover = ink(0.05, cx);
+        let is_light = cx.theme().appearance.is_light();
+        let rows = running.into_iter().map(|(tool, subagent)| {
+            let id = tool.id.clone();
+            let call = tool.call.clone();
+            let activity = self.subagent_activity(&id, cx);
+            let tokens = subagent.tokens().map(|tokens| {
+                t!("{amount} context", amount = format!("{:.1}k", tokens as f64 / 1_000.))
+            });
+            h_flex()
+                .id(SharedString::from(format!("running-subagent-{id}")))
+                .debug_selector(|| format!("running-subagent-{id}"))
+                .h(px(SUBAGENT_ROW_HEIGHT))
+                .flex_none()
+                .px(px(8.))
+                .gap(px(8.))
+                .rounded(px(8.))
+                .text_size(ui(12.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .tooltip(Tooltip::text(t!("Open subagent")))
+                .child(div().flex_none().child(subagent_spinner(
+                    format!("running-subagent-spinner-{id}").into(),
+                    accent(cx),
+                    is_light,
+                )))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(relative(0.45))
+                        .truncate()
+                        .text_color(colors.text)
+                        .child(subagent_title(&call)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(muted)
+                        .children(activity),
+                )
+                .children(tokens.map(|tokens| div().flex_none().text_color(faint).child(tokens)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_subagent(id.clone(), &call, window, cx)
+                }))
+        });
+        Some(
+            div()
+                .debug_selector(|| "agent-running-subagents".into())
+                .mx(px(TRAY_SIDE_INSET * (trays_below + 1) as f32))
+                .mb(px(-TRAY_COMPOSER_OVERLAP))
+                .child(
+                    tray_surface(cx).child(
+                        v_flex()
+                            .id("agent-running-subagents")
+                            .max_h(px(SUBAGENT_ROW_HEIGHT * SUBAGENT_ROWS_SHOWN))
+                            .overflow_y_scroll()
+                            .children(rows),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn ensure_background_tick(&mut self, cx: &mut Context<Self>) {
         if self.session.read(cx).background_tasks().is_empty() || self.background_ticking {
             return;

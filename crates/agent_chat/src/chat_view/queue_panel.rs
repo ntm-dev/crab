@@ -89,6 +89,24 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Goes on with the `edit` of the view this one replaces.
+    pub(super) fn take_over_queued_edit(
+        &mut self,
+        edit: Option<QueuedEdit>,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_queued = edit.map(|edit| {
+            let (id, session) = (edit.id, self.session.clone());
+            QueuedEdit {
+                id,
+                draft: edit.draft,
+                _end_on_close: cx.on_release(move |_, cx| {
+                    session.update(cx, |session, cx| session.finish_queued_edit(id, None, cx))
+                }),
+            }
+        });
+    }
+
     pub(super) fn cancel_queued_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = self.editing_queued.take() else {
             return;

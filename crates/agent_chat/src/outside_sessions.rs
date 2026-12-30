@@ -10,7 +10,7 @@ use crate::{
 };
 use agent_harness::{RunningSession, RunningState, SessionProcess, view};
 use anyhow::Result;
-use gpui::{App, Entity, SharedString, Task};
+use gpui::{App, Entity, SharedString, Task, TaskExt as _};
 use i18n::t;
 use settings::Settings as _;
 use std::{collections::HashSet, path::PathBuf, time::Duration};
@@ -77,6 +77,34 @@ pub(crate) fn refresh(
     cx.spawn(async move |cx| {
         let sessions = listing.await?;
         store.update(cx, |store, cx| store.set_running(kind, sessions, cx))
+    })
+}
+
+/// Asks every agent now, so that sessions the user just chose to see do not wait for [`watch`].
+pub(crate) fn refresh_all(store: &Entity<AgentStore>, cx: &mut App) {
+    for kind in KINDS {
+        if AgentChatSettings::get_global(cx).agents().contains(&kind) {
+            refresh(store, kind, cx).detach_and_log_err(cx);
+        }
+    }
+}
+
+/// Ends `session`, or stops what it does if [`SessionProcess::Service`] runs it, and asks again
+/// which there are.
+pub(crate) fn end(
+    store: &Entity<AgentStore>,
+    session: &RunningSession,
+    cx: &mut App,
+) -> Task<Result<()>> {
+    let kind = AgentKind::of(session.agent);
+    let harness = store.update(cx, |store, _| store.harness(kind));
+    let id = session.id.clone();
+    let ending =
+        gpui_tokio::Tokio::spawn(cx, async move { harness.end_running_session(&id).await });
+    let store = store.clone();
+    cx.spawn(async move |cx| {
+        ending.await??;
+        cx.update(|cx| refresh(&store, kind, cx)).await
     })
 }
 
@@ -218,8 +246,8 @@ pub(crate) fn what_it_does(session: &AgentSession) -> Option<String> {
 mod tests {
     use super::*;
     use crate::session::tests::new_store;
-    use agent_harness::{AgentEvent, ToolCall};
-    use gpui::TestAppContext;
+    use agent_harness::{AgentEvent, DoneStatus, ToolCall};
+    use gpui::{AppContext as _, TestAppContext};
     use std::path::Path;
 
     const KIND: AgentKind = AgentKind::Claude;
@@ -269,6 +297,7 @@ mod tests {
             state,
             process: SessionProcess::Foreground(77),
             started_at: 1,
+            web_id: None,
         }
     }
 
@@ -346,6 +375,83 @@ mod tests {
         session.read_with(cx, |session, _| {
             assert!(session.outside_ended() && !session.is_working());
         });
+    }
+
+    #[gpui::test]
+    async fn the_subagents_of_a_session_outside_are_shown_while_they_work(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let spawns = |id: &str| AgentEvent::ToolCall {
+            id: id.into(),
+            call: ToolCall::Unknown {
+                name: format!("Agent: {id}"),
+                input: None,
+            },
+        };
+        let within = |parent: &str, event: AgentEvent| AgentEvent::Subagent {
+            parent_tool_use_id: parent.into(),
+            event: Box::new(event),
+        };
+        let done = AgentEvent::Done {
+            status: DoneStatus::Completed,
+            result: None,
+            error: None,
+            session_id: None,
+        };
+        let own = [
+            AgentEvent::HappenedAt { at_ms: 5_000 },
+            AgentEvent::UserMessage { text: "Hi".into() },
+            spawns("first"),
+            spawns("second"),
+        ];
+        let first = [
+            within("first", AgentEvent::HappenedAt { at_ms: 7_000 }),
+            within("first", runs("one", "ls")),
+        ];
+        let second = [within("second", runs("two", "pwd"))];
+        let all = |first: &[AgentEvent]| [&own[..], first, &second[..]].concat();
+        let (store, session) = read_along(directory.path(), all(&first), cx);
+        let working = |cx: &mut TestAppContext| -> Vec<String> {
+            session.read_with(cx, |session, _| {
+                let running = session.running_subagents();
+                running.into_iter().map(|(tool, _)| tool.id.clone()).collect()
+            })
+        };
+        assert_eq!(working(cx), ["first", "second"]);
+        session.read_with(cx, |session, _| {
+            let Some(crate::session::Entry::User { at, .. }) = session.entries().first() else {
+                panic!("the message is shown");
+            };
+            assert_eq!(*at, 5);
+        });
+
+        let chat = session.read_with(cx, |session, _| session.metadata().id.clone());
+        let feed = cx.new(|cx| crate::activity::ActivityFeed::new(chat, store.clone(), cx));
+        cx.run_until_parked();
+        feed.read_with(cx, |feed, _| {
+            let titles: Vec<_> = feed.agents().iter().skip(1).map(|agent| &agent.title).collect();
+            assert_eq!(titles, ["first", "second"], "it can be watched live");
+        });
+
+        let ended = [
+            &first[..],
+            &[
+                within("first", AgentEvent::HappenedAt { at_ms: 9_000 }),
+                within("first", done),
+            ],
+        ]
+        .concat();
+        session.update(cx, |session, cx| session.show_outside(all(&ended), cx));
+        assert_eq!(working(cx), ["second"]);
+        session.read_with(cx, |session, _| {
+            let (_, first) = session.subagents().find(|(id, _)| *id == "first").unwrap();
+            assert_eq!(first.entries().len(), 1, "what was shown is not added again");
+            assert_eq!(first.ended_at(), Some(9_000));
+        });
+
+        store.update(cx, |store, cx| store.set_running(KIND, Vec::new(), cx));
+        assert!(working(cx).is_empty());
     }
 
     #[gpui::test]
@@ -442,6 +548,23 @@ mod tests {
         let again = vec![running(RunningState::Idle), ended("/app")];
         store.update(cx, |store, cx| store.set_running(KIND, again, cx));
         assert_eq!(listed(cx), ["native"], "it is a chat of Crab now");
+    }
+
+    /// The test agent lists the session `stays` and fails to stop it.
+    #[gpui::test]
+    async fn a_session_that_could_not_be_ended_says_so(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = new_store(directory.path(), cx);
+        let named = |id: &str| RunningSession {
+            id: id.into(),
+            ..running(RunningState::Idle)
+        };
+        let error = cx.update(|cx| end(&store, &named("stays"), cx)).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("stop stays"), "{error}");
+        cx.update(|cx| end(&store, &named("gone"), cx))
+            .await
+            .expect("already gone");
     }
 
     /// The test agent lists the session `stays` and fails to stop it.

@@ -1,4 +1,6 @@
 pub mod catalog;
+pub mod cloud;
+mod context;
 mod discovery;
 mod history;
 mod normalize;
@@ -241,6 +243,17 @@ impl ClaudeHarness {
     }
 
     async fn probe_initialize(&self, cwd: Option<&std::path::Path>) -> Result<Value, HarnessError> {
+        self.ask(serde_json::json!({ "subtype": "initialize" }), cwd)
+            .await
+    }
+
+    /// Starts Claude Code only to have it answer `request`, a control request, which takes no
+    /// turn and no tokens.
+    async fn ask(
+        &self,
+        request: Value,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Value, HarnessError> {
         let exe = self.resolve_executable()?;
         let mut cmd = Command::new(&exe);
         cmd.current_dir(cwd.map_or_else(crate::executable::scratch_dir, std::path::Path::to_path_buf));
@@ -254,66 +267,109 @@ impl ClaudeHarness {
             // The CLI rejects stream-json output without --verbose.
             "--verbose",
         ]);
+        let (mut child, mut control) = self.start_control(cmd, &exe).await?;
+        let answer = tokio::time::timeout(Duration::from_secs(10), control.ask(request)).await;
+        shutdown_child(&mut child, self.kill_grace).await;
+        answer.unwrap_or_else(|_| Err(no_answer_in_time()))
+    }
+
+    async fn start_control(
+        &self,
+        mut cmd: Command,
+        exe: &std::path::Path,
+    ) -> Result<(Child, ControlChannel), HarnessError> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                HarnessError::NotInstalled(crate::executable::binary_hint(&exe))
+                HarnessError::NotInstalled(crate::executable::binary_hint(exe))
             } else {
                 HarnessError::Io(e)
             }
         })?;
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             shutdown_child(&mut child, self.kill_grace).await;
             return Err(HarnessError::Protocol("claude child has no stdio".into()));
         };
-        const PROBE_ID: &str = "crab-initialize-probe";
-        let discovery = async {
-            let request = serde_json::json!({
-                "type": "control_request",
-                "request_id": PROBE_ID,
-                "request": { "subtype": "initialize" },
-            });
-            stdin
-                .write_all(format!("{request}\n").as_bytes())
-                .await
-                .map_err(HarnessError::Io)?;
-            stdin.flush().await.map_err(HarnessError::Io)?;
-            let mut lines = BufReader::new(stdout).lines();
-            while let Some(line) = lines.next_line().await.map_err(HarnessError::Io)? {
-                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if frame.get("type").and_then(Value::as_str) != Some("control_response") {
-                    continue;
-                }
-                let response = frame.get("response").cloned().unwrap_or(Value::Null);
-                if response.get("request_id").and_then(Value::as_str) != Some(PROBE_ID) {
-                    continue;
-                }
-                if response.get("subtype").and_then(Value::as_str) == Some("error") {
-                    let msg = response
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("initialize control request failed");
-                    return Err(HarnessError::Protocol(msg.into()));
-                }
-                return Ok(response);
-            }
-            Err(HarnessError::Protocol(
-                "claude exited before answering the initialize control request".into(),
-            ))
+        let control = ControlChannel {
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            asked: 0,
         };
-        let result = tokio::time::timeout(Duration::from_secs(10), discovery).await;
-        shutdown_child(&mut child, self.kill_grace).await;
-        match result {
-            Ok(inner) => inner,
-            Err(_) => Err(HarnessError::Protocol(
-                n!("Claude initialize timed out").into(),
-            )),
+        Ok((child, control))
+    }
+}
+
+fn no_answer_in_time() -> HarnessError {
+    HarnessError::Protocol(n!("Claude did not answer in time").into())
+}
+
+/// A Claude Code that is only asked control requests, one at a time.
+struct ControlChannel {
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<crate::process::ChildStdout>>,
+    asked: usize,
+}
+
+impl ControlChannel {
+    async fn ask(&mut self, request: Value) -> Result<Value, HarnessError> {
+        self.asked += 1;
+        let id = format!("crab-probe-{}", self.asked);
+        let request = serde_json::json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": request,
+        });
+        self.stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .map_err(HarnessError::Io)?;
+        self.stdin.flush().await.map_err(HarnessError::Io)?;
+        while let Some(line) = self.lines.next_line().await.map_err(HarnessError::Io)? {
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame.get("type").and_then(Value::as_str) != Some("control_response") {
+                continue;
+            }
+            let response = frame.get("response").cloned().unwrap_or(Value::Null);
+            if response.get("request_id").and_then(Value::as_str) != Some(id.as_str()) {
+                continue;
+            }
+            if response.get("subtype").and_then(Value::as_str) == Some("error") {
+                let msg = response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("control request failed");
+                return Err(HarnessError::Protocol(msg.into()));
+            }
+            return Ok(response);
         }
+        Err(HarnessError::Protocol(
+            "claude exited before answering the control request".into(),
+        ))
+    }
+
+    /// Waits until the MCP servers are connected, as their tools are not counted before, but not
+    /// for one that takes long.
+    async fn context_usage(&mut self) -> Result<Value, HarnessError> {
+        const SERVERS_WAIT: Duration = Duration::from_secs(6);
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < SERVERS_WAIT {
+            match self.ask(context::servers_request()).await {
+                Ok(servers) if context::is_connecting(&servers) => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Ok(_) => break,
+                Err(error) => {
+                    log::debug!("claude did not say how its MCP servers are: {error}");
+                    break;
+                }
+            }
+        }
+        self.ask(context::usage_request()).await
     }
 }
 
@@ -644,8 +700,9 @@ impl Harness for ClaudeHarness {
         session_id: &str,
     ) -> Option<(std::time::SystemTime, u64)> {
         let path = history::session_file(&self.config_dir(), cwd, session_id)?;
-        let metadata = tokio::fs::metadata(path).await.ok()?;
-        Some((metadata.modified().ok()?, metadata.len()))
+        tokio::task::spawn_blocking(move || history::stamp(&path))
+            .await
+            .ok()?
     }
 
     async fn running_sessions(&self) -> Result<Vec<crate::RunningSession>, HarnessError> {
@@ -655,12 +712,18 @@ impl Harness for ClaudeHarness {
         // One nobody wrote to yet has no title, and nothing to read. So do the ones other tools
         // start for a moment without keeping a chat.
         tokio::task::spawn_blocking(move || {
+            let mut web_ids = running::web_ids(&config_dir);
             sessions
                 .into_iter()
                 .filter_map(|session| {
                     let path = history::session_file(&config_dir, &session.cwd, &session.id)?;
                     let title = titles.title(&path)?;
-                    Some(crate::RunningSession { title, ..session })
+                    let web_id = web_ids.remove(&session.id);
+                    Some(crate::RunningSession {
+                        title,
+                        web_id,
+                        ..session
+                    })
                 })
                 .collect()
         })
@@ -670,6 +733,50 @@ impl Harness for ClaudeHarness {
 
     async fn end_running_session(&self, session_id: &str) -> Result<(), HarnessError> {
         running::end(&self.resolve_executable()?, session_id).await
+    }
+
+    async fn cloud_sessions(&self) -> Result<Vec<crate::CloudSession>, HarnessError> {
+        cloud::parse(&self.ask(cloud::list_request(), None).await?)
+    }
+
+    async fn archive_cloud_session(
+        &self,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<(), HarnessError> {
+        let request = cloud::archive_request(session_id, archived);
+        cloud::answer(&self.ask(request, None).await?).map(|_| ())
+    }
+
+    async fn context_breakdown(
+        &self,
+        mut request: RunRequest,
+    ) -> Result<Option<crate::ContextBreakdown>, HarnessError> {
+        let exe = self.resolve_executable()?;
+        request.ephemeral = true;
+        let discovered = self.models_cache.peek();
+        let cmd = self.build_command(&exe, &request, discovered.as_deref());
+        let (mut child, mut control) = self.start_control(cmd, &exe).await?;
+        let answer = tokio::time::timeout(Duration::from_secs(30), control.context_usage()).await;
+        shutdown_child(&mut child, self.kill_grace).await;
+        let answer = answer.unwrap_or_else(|_| Err(no_answer_in_time()))?;
+        context::breakdown(&answer).map(Some)
+    }
+
+    fn terminal_command(&self, chat: crate::TerminalChat) -> Option<(PathBuf, Vec<String>)> {
+        let arguments = match chat {
+            crate::TerminalChat::Saved(id) => ["--resume", id],
+            crate::TerminalChat::Background(id) => ["attach", id],
+            crate::TerminalChat::Cloud(id) => ["--cloud", id],
+        };
+        // A shell reads the command.
+        let is_plain = |character: char| character.is_ascii_alphanumeric() || "-_".contains(character);
+        let [_, id] = arguments;
+        if id.is_empty() || id.starts_with('-') || !id.chars().all(is_plain) {
+            return None;
+        }
+        let executable = self.resolve_executable().ok()?;
+        Some((executable, arguments.map(str::to_owned).to_vec()))
     }
 
     fn deletes_saved_sessions(&self) -> bool {

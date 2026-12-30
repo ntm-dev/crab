@@ -347,7 +347,7 @@ impl DiagramView {
             cx.theme().status().success,
         );
         // Centered, so it keeps clear of the mini map in the corner on both sides.
-        let corner = if self.editing.minimap_hidden {
+        let corner = if self.editing.minimap.hidden {
             CONTROLS_MARGIN
         } else {
             crate::minimap::MINIMAP_WIDTH + 2. * CONTROLS_MARGIN

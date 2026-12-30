@@ -25,7 +25,10 @@ pub(crate) struct ModelFile {
 }
 
 const REPOSITORY: &str = "istupakov/parakeet-tdt-0.6b-v3-onnx";
-const REVISION: &str = "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce";
+const REVISION: &str = "96a516af41686ac16739edcdf3f3292d8cab5789";
+/// Names the set of files in [`MODEL_FILES`]. It is the revision they were first downloaded from,
+/// which is gone: only change it with the files, or everyone downloads the same ones again.
+const MODEL_VERSION: &str = "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce";
 const MODEL_DIRECTORY_NAME: &str = "parakeet-tdt-0.6b-v3-int8";
 const MODEL_FILES: &[ModelFile] = &[
     ModelFile {
@@ -231,7 +234,7 @@ fn unsupported_platform_message() -> SharedString {
 }
 
 fn installed_marker() -> String {
-    format!("{REVISION}\nonnxruntime {ONNX_RUNTIME_VERSION}")
+    format!("{MODEL_VERSION}\nonnxruntime {ONNX_RUNTIME_VERSION}")
 }
 
 fn total_size(files: &[ModelFile]) -> u64 {

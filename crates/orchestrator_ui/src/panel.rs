@@ -205,11 +205,10 @@ pub fn open_diagram(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
-    let open = workspace
-        .items_of_type::<DiagramView>(cx)
-        .find(|view| view.read(cx).diagram_id() == id);
+    let open =
+        workspace.find_item_in_windows::<DiagramView>(cx, |view, _| view.diagram_id() == id);
     if let Some(view) = open {
-        workspace.activate_item(&view, true, true, window, cx);
+        workspace.activate_item_in_windows(&view, window, cx);
         return Ok(());
     }
     let diagram = store.load(id)?;

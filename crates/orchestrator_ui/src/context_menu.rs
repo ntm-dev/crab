@@ -5,6 +5,7 @@
 use crate::{
     edit::{NodeRole, Selection},
     geometry::{NODE_SIZE, Point, handle_at, node_at, to_world},
+    minimap::MinimapView as _,
     node_chat::NodeChat,
     view::DiagramView,
 };
@@ -170,7 +171,7 @@ impl DiagramView {
         let has_coordinator = self.coordinator_id().is_some();
         let has_integrator = self.diagram.nodes.iter().any(|node| node.integrator);
         let animation = self.diagram.settings.animation;
-        let minimap = !self.minimap_hidden();
+        let minimap = !self.minimap().hidden;
         let add_view = view.clone();
         let add_here = move |role: NodeRole| {
             let view = add_view.clone();
@@ -244,7 +245,7 @@ impl DiagramView {
                     minimap,
                     IconPosition::Start,
                     None,
-                    on(|view, _, cx| view.set_minimap_hidden(!view.minimap_hidden(), cx)),
+                    on(|view, _, cx| view.set_minimap_hidden(!view.minimap().hidden, cx)),
                 )
                 .separator()
                 .entry(

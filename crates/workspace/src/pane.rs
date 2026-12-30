@@ -415,6 +415,8 @@ pub struct Pane {
     pub(crate) workspace: WeakEntity<Workspace>,
     project: WeakEntity<Project>,
     pub drag_split_direction: Option<SplitDirection>,
+    /// Whether the active item takes what is dragged, where it is now.
+    item_claims_drop: bool,
     can_drop_predicate: Option<Arc<dyn Fn(&dyn Any, &mut Window, &mut App) -> bool>>,
     can_split_predicate:
         Option<Arc<dyn Fn(&mut Self, &dyn Any, &mut Window, &mut Context<Self>) -> bool>>,
@@ -604,6 +606,7 @@ impl Pane {
             tab_bar_scroll_handle: ScrollHandle::new(),
             suppress_scroll: false,
             drag_split_direction: None,
+            item_claims_drop: false,
             workspace,
             project: project.downgrade(),
             can_drop_predicate,
@@ -3664,11 +3667,12 @@ impl Pane {
                                 )
                             }
                         };
-                        let can_open_in_new_window = pane
+                        let (can_move_to_window, can_copy_to_window) = pane
                             .read(cx)
                             .items()
                             .find(|item| item.item_id() == item_id)
-                            .is_some_and(|item| item.can_split(cx));
+                            .map(|item| (item.can_move_to_window(cx), item.can_split(cx)))
+                            .unwrap_or_default();
 
                         menu = split_entry(
                             menu.separator(),
@@ -3734,14 +3738,14 @@ impl Pane {
                         .separator()
                         .item(ContextMenuItem::Entry(
                             ContextMenuEntry::new(t!("Move into New Window"))
-                                .disabled(!can_open_in_new_window)
+                                .disabled(!can_move_to_window)
                                 .handler(window.handler_for(&pane, move |pane, window, cx| {
                                     pane.open_item_in_new_window(item_id, true, window, cx);
                                 })),
                         ))
                         .item(ContextMenuItem::Entry(
                             ContextMenuEntry::new(t!("Copy into New Window"))
-                                .disabled(!can_open_in_new_window)
+                                .disabled(!can_copy_to_window)
                                 .handler(window.handler_for(&pane, move |pane, window, cx| {
                                     pane.open_item_in_new_window(item_id, false, window, cx);
                                 })),
@@ -4123,6 +4127,13 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.item_claims_drop = self.active_item().is_some_and(|item| {
+            item.claims_drop(event.dragged_item(), event.event.position, cx)
+        });
+        if self.item_claims_drop {
+            self.drag_split_direction = None;
+            return;
+        }
         let can_split_predicate = self.can_split_predicate.take();
         let can_split = match &can_split_predicate {
             Some(can_split_predicate) => {
@@ -4132,13 +4143,6 @@ impl Pane {
         };
         self.can_split_predicate = can_split_predicate;
         if !can_split {
-            return;
-        }
-        if self
-            .active_item()
-            .is_some_and(|item| item.claims_drop(event.dragged_item(), cx))
-        {
-            self.drag_split_direction = None;
             return;
         }
 
@@ -4943,7 +4947,9 @@ impl Render for Pane {
                         div()
                             .invisible()
                             .absolute()
-                            .bg(cx.theme().colors().drop_target_background)
+                            .when(!self.item_claims_drop, |div| {
+                                div.bg(cx.theme().colors().drop_target_background)
+                            })
                             .group_drag_over::<DraggedTab>("", |style| style.visible())
                             .group_drag_over::<DraggedSelection>("", |style| style.visible())
                             .when(accepts_external_paths, |div| {

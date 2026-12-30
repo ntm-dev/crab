@@ -238,12 +238,7 @@ pub(crate) struct Editing {
     /// What a node can choose for each enabled agent: its permissions, models, efforts and
     /// options, for the chips under the inspector's prompt.
     pub(crate) catalog: Vec<agent_chat::WorkflowAgent>,
-    /// Whether the mini map is hidden, leaving the button that shows it (see [`crate::minimap`]).
-    pub(crate) minimap_hidden: bool,
-    /// Where the mini map was last drawn, to read a press in it.
-    pub(crate) minimap_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// While the mini map is dragged: how it drew the diagram when the drag began.
-    pub(crate) minimap_drag: Option<crate::minimap::MapScale>,
+    pub(crate) minimap: crate::minimap::MinimapState,
     pub(crate) inspector: Option<Inspector>,
     /// The stop words field of the selected loop arrow (see [`crate::edge_inspector`]).
     pub(crate) loop_field: Option<crate::edge_inspector::EdgeField>,

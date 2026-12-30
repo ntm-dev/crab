@@ -14,7 +14,7 @@ use crate::{
         SessionMetadata, ToolStatus, display_title, read_transcript,
     },
 };
-use agent_harness::{DoneStatus, ToolCall, view};
+use agent_harness::{DoneStatus, RunningState, ToolCall, view};
 use collections::HashMap;
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task};
 use language::LanguageRegistry;
@@ -171,7 +171,7 @@ impl ActivityFeed {
 
     pub(crate) fn new(chat: String, store: Entity<AgentStore>, cx: &mut Context<Self>) -> Self {
         let watching = cx.observe(&store, |feed, store, cx| {
-            let live = store.read(cx).live_session(&feed.chat);
+            let live = open_session(&store, &feed.chat, cx);
             match (&feed.source, live) {
                 (Source::Live(followed), Some(session)) if *followed == session => {}
                 (_, Some(session)) => feed.follow(session, cx),
@@ -179,7 +179,7 @@ impl ActivityFeed {
                 (_, None) => feed.schedule_refresh(cx),
             }
         });
-        let live = store.read(cx).live_session(&chat);
+        let live = open_session(&store, &chat, cx);
         let directory = store.read(cx).directory();
         let mut feed = Self {
             chat,
@@ -280,6 +280,13 @@ impl ActivityFeed {
                     AgentState::Waiting
                 } else if session.is_working() {
                     AgentState::Working
+                } else if let Some(running) = session.outside() {
+                    match running.state {
+                        RunningState::Waiting { .. } if !session.outside_ended() => {
+                            AgentState::Waiting
+                        }
+                        _ => AgentState::Done,
+                    }
                 } else {
                     ended_state(metadata.outcome)
                 };
@@ -292,6 +299,7 @@ impl ActivityFeed {
                         running: session.subagent_running(id),
                         ended_at: subagent.ended_at(),
                         tokens: subagent.tokens(),
+                        model: subagent.model(),
                     })
                     .collect();
                 agents_of(&metadata, state, pieces(session.entries()), subagents)
@@ -307,6 +315,7 @@ impl ActivityFeed {
                         running: false,
                         ended_at: subagent.ended_at,
                         tokens: subagent.tokens,
+                        model: subagent.model.as_deref(),
                     })
                     .collect();
                 agents_of(
@@ -354,6 +363,14 @@ impl ActivityFeed {
     }
 }
 
+/// Chat `chat` if it is open, whether it is one of Crab or shows a session outside.
+fn open_session(store: &Entity<AgentStore>, chat: &str, cx: &App) -> Option<Entity<AgentSession>> {
+    let store = store.read(cx);
+    store
+        .live_session(chat)
+        .or_else(|| store.outside_session(chat, cx))
+}
+
 fn parts(saved: &SavedTranscript) -> (&[SerializedEntry], &[crate::session::SavedSubagent]) {
     match saved {
         SavedTranscript::EntriesOnly(entries) => (entries, &[]),
@@ -394,6 +411,7 @@ struct Thread<'a> {
     running: bool,
     ended_at: Option<u64>,
     tokens: Option<u64>,
+    model: Option<&'a str>,
 }
 
 fn pieces(entries: &[Entry]) -> Vec<Piece<'_>> {
@@ -464,7 +482,11 @@ fn agents_of(
         title: display_title(&metadata.title),
         task: SharedString::default(),
         icon: agent_icon_name(metadata.kind),
-        model: metadata.settings.model.clone().map(Into::into),
+        model: metadata
+            .settings
+            .model
+            .as_deref()
+            .map(|model| view::model_name(model).into()),
         state,
         tokens: None,
         started_at: None,
@@ -528,9 +550,11 @@ fn subagent(call: Option<&ToolPiece>, thread: Option<&Thread>, kind: AgentKind) 
         title,
         task: SharedString::default(),
         icon: agent_icon_name(kind),
-        model: call
-            .and_then(|call| call.call.subagent_model())
-            .map(|model| SharedString::from(model.to_string())),
+        // What it was started with can be a short name without a version, or nothing.
+        model: thread
+            .and_then(|thread| thread.model)
+            .or(call.and_then(|call| call.call.subagent_model()))
+            .map(|model| view::model_name(model).into()),
         state,
         tokens: thread.and_then(|thread| thread.tokens),
         started_at: call.and_then(|call| call.started_at),
@@ -831,6 +855,12 @@ mod tests {
             ),
             within(
                 "inner",
+                AgentEvent::ModelReported {
+                    model: "claude-haiku-5-5".into(),
+                },
+            ),
+            within(
+                "inner",
                 AgentEvent::Done {
                     status: DoneStatus::Completed,
                     result: None,
@@ -900,6 +930,7 @@ mod tests {
             assert_eq!(agents[1].title, "scan");
             assert_eq!(agents[1].task, "Scan it");
             assert_eq!(agents[1].model.as_deref(), Some("haiku"));
+            assert_eq!(agents[2].model.as_deref(), Some("Haiku 5.5"));
             assert_eq!((agents[1].tokens, agents[2].tokens), (None, Some(20_886)));
             assert_eq!(agents[0].steps[2].spawned, Some(1));
             assert!(agents[0].steps[0].ended_at >= agents[0].steps[0].started_at);
@@ -936,6 +967,7 @@ mod tests {
         );
         saved.read_with(cx, |feed, cx| {
             assert_eq!(feed.agents()[2].tokens, Some(20_886));
+            assert_eq!(feed.agents()[2].model.as_deref(), Some("Haiku 5.5"));
             assert_eq!(
                 feed.step_detail("count", cx).unwrap().output.as_deref(),
                 Some("The file has been updated successfully.")

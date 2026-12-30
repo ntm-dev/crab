@@ -5,7 +5,13 @@ use crate::{
     session::AgentUpdateStatus,
 };
 use i18n::t;
+use util::paths::PathExt as _;
 
+/// The branch, mostly the longest, gives way to the folder and the worktree in a narrow chat.
+const BRANCH_MAX_WIDTH: f32 = 180.;
+const PLACE_NAME_MAX_WIDTH: f32 = 100.;
+const FOOTER_START_MIN_WIDTH: f32 = 200.;
+const SHORT_COMMIT_LENGTH: usize = 8;
 const NEW_CHAT_TEXTAREA_MIN: f32 = 76.;
 const TEXTAREA_MAX: f32 = 260.;
 const ACTIONS_ROW_HEIGHT: f32 = 42.;
@@ -17,12 +23,20 @@ const MODEL_CHIP_MAX_FRACTION: f32 = 0.45;
 const TRAY_RADIUS: f32 = 16.;
 pub(super) const TRAY_SIDE_INSET: f32 = 16.;
 pub(super) const TRAY_COMPOSER_OVERLAP: f32 = 18.;
+const NOTE_SIDE_PADDING: f32 = 16.;
 const QUESTION_LINE_HEIGHT: f32 = 20.;
 const QUESTION_COLLAPSED_LINES: usize = 4;
 const QUESTION_COLLAPSE_CHARS: usize = 160;
 const QUESTION_EXPANDED_FRACTION: f32 = 0.4;
 const QUESTION_EXPANDED_FALLBACK: f32 = 280.;
 const QUESTION_OPTIONS_FRACTION: f32 = 0.3;
+
+/// Where a chat works.
+pub(super) struct ChatPlace {
+    pub(super) folder: std::path::PathBuf,
+    pub(super) worktree: Option<(SharedString, std::path::PathBuf)>,
+    pub(super) branch: Option<SharedString>,
+}
 
 pub(super) fn tray_surface(cx: &App) -> gpui::Div {
     div()
@@ -36,6 +50,28 @@ pub(super) fn tray_surface(cx: &App) -> gpui::Div {
         .pb(px(TRAY_COMPOSER_OVERLAP))
         .flex()
         .flex_col()
+}
+
+/// A note that holds the top of the composer, which must come right after it. One that warns has
+/// a dashed border in the color of a warning.
+pub(super) fn note_surface(warns: bool, cx: &App) -> gpui::Div {
+    let colors = cx.theme().colors();
+    v_flex()
+        .rounded_t(px(DOCKED_COMPOSER_RADIUS))
+        .bg(colors.elevated_surface_background)
+        .border_1()
+        .map(|this| {
+            if warns {
+                this.border_dashed()
+                    .border_color(cx.theme().status().warning_border)
+            } else {
+                this.border_color(colors.border_variant)
+            }
+        })
+        .px(px(NOTE_SIDE_PADDING))
+        .pt(px(10.))
+        .pb(px(DOCKED_COMPOSER_RADIUS + 10.))
+        .mb(px(-DOCKED_COMPOSER_RADIUS))
 }
 
 impl ChatView {
@@ -228,9 +264,29 @@ impl ChatView {
             .children(microphone)
             .child(self.render_send_button(cx));
         let textarea_min = if new_chat { NEW_CHAT_TEXTAREA_MIN } else { 0. };
+        let drop_highlight = composer_surface(cx).blend(colors.drop_target_background);
+        let composer_bounds = self.composer_bounds.clone();
         let pill = div()
+            .debug_selector(|| "agent-composer".into())
             .key_context(key_context)
             .relative()
+            .child(
+                canvas(
+                    move |bounds, _, _| composer_bounds.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_highlight))
+            .drag_over::<DraggedSelection>(move |style, _, _, _| style.bg(drop_highlight))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths().to_vec(), window, cx)
+            }))
+            .on_drop(cx.listener(|this, selection: &DraggedSelection, window, cx| {
+                let paths = this.selection_paths(selection, cx);
+                this.drop_paths(paths, window, cx)
+            }))
             .capture_action(cx.listener(|this, _: &editor::actions::Paste, _, cx| {
                 if this.paste_images(cx) {
                     cx.stop_propagation();
@@ -351,6 +407,158 @@ impl ChatView {
         )
     }
 
+    pub(super) fn place(&self, cx: &App) -> ChatPlace {
+        let metadata = self.session.read(cx).metadata();
+        let repository = self
+            .project
+            .read(cx)
+            .repositories(cx)
+            .values()
+            .map(|repository| repository.read(cx))
+            .filter(|repository| {
+                let directory = &repository.work_directory_abs_path;
+                // The chat's own worktree can be inside the main one, which is not where it works.
+                metadata.cwd.starts_with(directory)
+                    && (metadata.project_root() == metadata.cwd
+                        || !metadata.project_root().starts_with(directory))
+            })
+            .max_by_key(|repository| repository.work_directory_abs_path.as_os_str().len());
+        let main_worktree = repository
+            .filter(|repository| repository.is_linked_worktree())
+            .and_then(|repository| repository.main_worktree_abs_path());
+        let folder = main_worktree
+            .filter(|_| metadata.project_root() == metadata.cwd)
+            .unwrap_or(metadata.project_root())
+            .to_path_buf();
+        let worktree = if metadata.project_root() != metadata.cwd {
+            Some((folder.as_path(), metadata.cwd.as_path()))
+        } else {
+            main_worktree
+                .zip(repository)
+                .map(|(main, linked)| (main, linked.work_directory_abs_path.as_ref()))
+        }
+        .and_then(|(main, linked)| {
+            Some((
+                project::linked_worktree_short_name(main, linked)?,
+                linked.to_path_buf(),
+            ))
+        })
+        .or_else(|| {
+            // The name the status bar has for it.
+            repository.map(|repository| {
+                (
+                    "main".into(),
+                    repository.work_directory_abs_path.to_path_buf(),
+                )
+            })
+        });
+        let branch = match repository {
+            Some(repository) => repository
+                .branch
+                .as_ref()
+                .map(|branch| branch.name().to_string())
+                .or_else(|| {
+                    let commit = repository.head_commit.as_ref()?;
+                    Some(commit.sha.chars().take(SHORT_COMMIT_LENGTH).collect())
+                }),
+            // The chat's own worktree is not open in the project.
+            None => metadata.branch.clone(),
+        };
+        ChatPlace {
+            folder,
+            worktree,
+            branch: branch.map(Into::into),
+        }
+    }
+
+    /// Where the chat works: its folder, its worktree and the branch checked out there.
+    fn render_place(&self, cx: &Context<Self>) -> impl IntoElement {
+        let place = self.place(cx);
+        let label = |id: &'static str, icon_name, text: SharedString, tooltip: SharedString| {
+            Self::footer_label_shell(icon_name, cx)
+                .id(id)
+                .debug_selector(move || id.into())
+                .px(px(4.))
+                .child(div().min_w_0().truncate().child(text))
+                .tooltip(Tooltip::text(tooltip))
+        };
+        let path = |path: &std::path::Path| path.compact().to_string_lossy().into_owned();
+        let folder_name = place
+            .folder
+            .file_name()
+            .unwrap_or(place.folder.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        h_flex()
+            .min_w_0()
+            .gap(px(4.))
+            .child(label(
+                "agent-place-folder",
+                IconName::AgentFolder,
+                folder_name.into(),
+                t!("Folder: {path}", path = path(&place.folder)),
+            )
+            .flex_none()
+            .max_w(px(PLACE_NAME_MAX_WIDTH)))
+            .children(place.worktree.map(|(name, directory)| {
+                label(
+                    "agent-place-worktree",
+                    IconName::GitWorktree,
+                    name,
+                    t!("Worktree: {path}", path = path(&directory)),
+                )
+                .flex_none()
+                .max_w(px(PLACE_NAME_MAX_WIDTH))
+            }))
+            .children(place.branch.map(|branch| {
+                let tooltip = t!("Branch: {branch}", branch = &branch);
+                label("agent-place-branch", IconName::GitBranch, branch, tooltip)
+                    .max_w(px(BRANCH_MAX_WIDTH))
+            }))
+    }
+
+    fn render_watch_live(&self, cx: &Context<Self>) -> impl IntoElement {
+        let chat = self.session.read(cx).metadata().id.clone();
+        let muted = cx.theme().colors().text_muted;
+        let lit = cx.theme().colors().text;
+        h_flex()
+            .id("agent-watch-live")
+            .debug_selector(|| "agent-watch-live".into())
+            .flex_none()
+            .h(px(24.))
+            .px(px(6.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(ui(11.))
+            .text_color(muted)
+            .hover(move |style| style.text_color(lit).bg(ink(0.05, cx)))
+            .tooltip(Tooltip::text(t!(
+                "Show this chat as a diagram: its agent, the subagents it starts and what each of them does"
+            )))
+            .child(
+                Icon::new(IconName::Eye)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(t!("Watch live"))
+            .on_click(move |_, window, cx| {
+                window.dispatch_action(Box::new(crate::OpenChatLive { chat: chat.clone() }), cx)
+            })
+    }
+
+    /// The left side of the row under the message box.
+    pub(super) fn render_footer_start(&self, cx: &Context<Self>) -> impl IntoElement {
+        h_flex()
+            .flex_1()
+            // In a narrow side panel the rest of the row goes under it.
+            .min_w(px(FOOTER_START_MIN_WIDTH))
+            .overflow_hidden()
+            .gap(px(4.))
+            .child(self.render_place(cx))
+            .children(self.render_agent_update(cx))
+    }
+
     pub(super) fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
         let kind = session.kind();
@@ -364,21 +572,21 @@ impl ChatView {
             .plan_usage(kind)
             .and_then(|state| state.usage.as_ref())
             .and_then(|usage| usage.used_fraction());
+        let has_limit =
+            matches!(kind, AgentKind::Claude | AgentKind::Codex) && session.outside().is_none();
         let store = self.store.clone();
+        let (chat, context_store) = (self.session.clone(), self.store.clone());
         let ring_hover = ink(0.05, cx);
         h_flex()
-            .h(px(24.))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .pl(px(10.))
-                    .children(self.render_agent_update(cx)),
-            )
+            .min_h(px(24.))
+            .flex_wrap()
+            .pl(px(10.))
+            .child(self.render_footer_start(cx))
             .children(self.render_background_indicator(cx))
             .child(
                 h_flex()
                     .flex_none()
+                    .ml_auto()
                     .pl(px(4.))
                     .pr(px(10.))
                     .gap(px(4.))
@@ -414,58 +622,41 @@ impl ChatView {
                             Chip::new(
                                 "agent-context-chip",
                                 6.,
-                                context_chip(context_fraction, cx),
+                                usage_chip(context_fraction, cx),
                             )
                             .hover_background(ring_hover),
                         )
-                        .menu(move |_, cx| Some(cx.new(|cx| ContextCard::new(context, cx))))
+                        .menu(move |_, cx| {
+                            let (session, store) = (chat.clone(), context_store.clone());
+                            Some(cx.new(|cx| {
+                                ContextCard::new(
+                                    context,
+                                    has_limit,
+                                    move |cx| load_context(&session, &store, cx),
+                                    cx,
+                                )
+                            }))
+                        })
                         .anchor(Anchor::BottomRight)
                         .attach(Anchor::TopRight)
                         .offset(point(px(0.), px(-6.))),
                     )
+                    .child(self.render_watch_live(cx))
                     .children(self.render_move_to_panel(cx)),
             )
     }
 
+    /// The room between what was said and the message box, with a word on a run that failed.
     pub(super) fn render_status_strip(&self, cx: &Context<Self>) -> impl IntoElement {
-        let session = self.session.read(cx);
-        let failed = session.run_failed();
-        let chat = session.metadata().id.clone();
-        let faint = text_faint(cx);
-        let lit = cx.theme().colors().text;
+        let failed = self.session.read(cx).run_failed();
         h_flex()
-            .h(px(24.))
+            .h(px(if failed { 24. } else { 8. }))
             .px(px(24.))
             .text_size(ui(11.))
-            .justify_between()
-            .child(div().when(failed, |this| {
+            .when(failed, |this| {
                 this.text_color(cx.theme().status().error)
                     .child(t!("Run failed"))
-            }))
-            .child(
-                h_flex()
-                    .id("agent-watch-live")
-                    .debug_selector(|| "agent-watch-live".into())
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .text_color(faint)
-                    .hover(move |style| style.text_color(lit))
-                    .tooltip(Tooltip::text(t!(
-                        "Show this chat as a diagram: its agent, the subagents it starts and what each of them does"
-                    )))
-                    .child(
-                        Icon::new(IconName::Eye)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(t!("Watch live"))
-                    .on_click(move |_, window, cx| {
-                        window.dispatch_action(
-                            Box::new(crate::OpenChatLive { chat: chat.clone() }),
-                            cx,
-                        )
-                    }),
-            )
+            })
     }
 
     pub(super) fn render_scroll_button(&self, cx: &Context<Self>) -> impl IntoElement {

@@ -152,6 +152,36 @@ pub trait Harness: Send + Sync {
         ))
     }
 
+    /// The chats of the user's account that have a page on the web, archived ones too.
+    async fn cloud_sessions(&self) -> Result<Vec<CloudSession>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    /// Archives one of [`Self::cloud_sessions`], or takes it out of the archive.
+    async fn archive_cloud_session(
+        &self,
+        _session_id: &str,
+        _archived: bool,
+    ) -> Result<(), HarnessError> {
+        Err(HarnessError::Protocol(
+            "this agent has no chats in the cloud".into(),
+        ))
+    }
+
+    /// What fills the context window of the chat `request` would go on with. Takes no turn and
+    /// changes nothing in the chat. `None` when the agent does not say.
+    async fn context_breakdown(
+        &self,
+        _request: RunRequest,
+    ) -> Result<Option<ContextBreakdown>, HarnessError> {
+        Ok(None)
+    }
+
+    /// The program and arguments that open `chat` in a terminal; `None` when it can't be.
+    fn terminal_command(&self, _chat: TerminalChat) -> Option<(std::path::PathBuf, Vec<String>)> {
+        None
+    }
+
     /// Whether [`Self::delete_saved_session`] works for this agent.
     fn deletes_saved_sessions(&self) -> bool {
         false

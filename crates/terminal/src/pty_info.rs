@@ -120,6 +120,25 @@ impl PtyProcessInfo {
         &self.pid_getter
     }
 
+    /// Every job of a terminal is in the terminal's session, also one that is not in the foreground
+    /// or was started by a script.
+    #[cfg(unix)]
+    pub(crate) fn runs(&self, process_id: u32) -> bool {
+        let session_of = |process_id: u32| {
+            let process_id = libc::pid_t::try_from(process_id).ok()?;
+            let session = unsafe { libc::getsid(process_id) };
+            (session > 0).then_some(session)
+        };
+        self.pid()
+            .and_then(|pid| session_of(pid.as_u32()))
+            .is_some_and(|session| session_of(process_id) == Some(session))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn runs(&self, process_id: u32) -> bool {
+        self.pid() == Some(Pid::from_u32(process_id))
+    }
+
     fn refresh(&self) -> Option<MappedRwLockReadGuard<'_, Process>> {
         let pid = self.pid_getter.pid()?;
         let fallback_pid = self.pid_getter.fallback_pid();

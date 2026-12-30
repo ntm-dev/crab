@@ -198,7 +198,13 @@ pub(super) fn with_discovered_models(
     let mut default = None;
     let mut valid = false;
     let mut sizes: Vec<(String, Vec<String>)> = Vec::new();
-    for entry in entries {
+    let mut order: Vec<String> = Vec::new();
+    // The default has no name of its own: the model it stands for is mostly listed as well.
+    let is_default = |entry: &&serde_json::Value| {
+        entry.get("value").and_then(serde_json::Value::as_str) == Some("default")
+    };
+    let named = entries.iter().filter(|entry| !is_default(entry));
+    for entry in named.chain(entries.iter().filter(is_default)) {
         let text = |key: &str| {
             entry
                 .get(key)
@@ -215,7 +221,12 @@ pub(super) fn with_discovered_models(
         if matches!(id, "default" | "opus" | "sonnet" | "haiku" | "fable") {
             continue;
         }
+        let known = models.iter().find(|model| undated(&model.id) == undated(id));
+        let id = &known.map_or_else(|| id.to_owned(), |model| model.id.clone());
         valid = true;
+        if !order.contains(id) {
+            order.push(id.clone());
+        }
         if text("value") == Some("default") {
             default = Some(id.to_owned());
         }
@@ -226,7 +237,15 @@ pub(super) fn with_discovered_models(
                 None => sizes.push((id.to_owned(), vec![size])),
             }
         }
-        if models.iter().any(|model| model.id == id) {
+        if let Some(model) = models.iter_mut().find(|model| model.id == *id) {
+            // One that only the settings name is known by its id alone.
+            if model.label == model.id
+                && !is_default(&entry)
+                && let Some(name) = text("displayName")
+            {
+                model.label = name.into();
+                model.description = text("description").map(str::to_owned);
+            }
             continue;
         }
         let mut ladder = Vec::new();
@@ -273,6 +292,13 @@ pub(super) fn with_discovered_models(
             model.options.insert(0, discovered_context_window(found));
         }
     }
+    // Claude lists the newest models first; those only Crab knows about are older.
+    models.sort_by_key(|model| {
+        order
+            .iter()
+            .position(|id| *id == model.id)
+            .unwrap_or(order.len())
+    });
     if let Some(default) = default
         && let Some(index) = models.iter().position(|m| m.id == default)
     {
@@ -280,6 +306,13 @@ pub(super) fn with_discovered_models(
         models.insert(0, model);
     }
     Ok(models)
+}
+
+/// A model's id without the date of its release, which Claude leaves out in some places.
+pub(crate) fn undated(id: &str) -> &str {
+    id.rsplit_once('-')
+        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(id, |(base, _)| base)
 }
 
 pub(crate) const CONTEXT_WINDOW_OPTION: &str = "contextWindow";
@@ -556,6 +589,20 @@ mod tests {
                 format!("{ULTRATHINK_PREFIX}{literal}")
             );
         }
+    }
+
+    #[test]
+    fn a_model_from_the_settings_gets_the_name_claude_has_for_it() {
+        let from_settings = |id: &str| model(id, id, "", FULL_LADDER, vec![]);
+        let response = serde_json::json!({"response": {"models": [
+            {"value": "default", "resolvedModel": "claude-b-9", "displayName": "Default"},
+            {"value": "a", "resolvedModel": "claude-a-9", "displayName": "A 9", "description": "New"}
+        ]}});
+        let known = vec![from_settings("claude-a-9"), from_settings("claude-b-9")];
+        let models = with_discovered_models(known, &response).unwrap();
+        let labels: Vec<&str> = models.iter().map(|model| model.label.as_str()).collect();
+        assert_eq!(labels, ["claude-b-9", "A 9"]);
+        assert_eq!(models[1].description.as_deref(), Some("New"));
     }
 
     #[test]

@@ -171,6 +171,76 @@ pub struct RunningSession {
     pub process: SessionProcess,
     /// Unix seconds.
     pub started_at: i64,
+    /// What [`CloudSession::id`] it has while Remote Control is on.
+    pub web_id: Option<String>,
+}
+
+/// A chat of the user's account that has a page on the web.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudSession {
+    pub id: String,
+    pub title: String,
+    pub state: RunningState,
+    /// It runs on a computer of the user, with Remote Control on, and not in the cloud.
+    pub is_remote_control: bool,
+    /// Whether what runs it can be reached now.
+    pub is_connected: bool,
+    /// Whose repository it works in, and its name.
+    pub repository: Option<(String, String)>,
+    pub branch: Option<String>,
+    /// What came of it so far, in the agent's own words.
+    pub detail: Option<String>,
+    pub archived: bool,
+    /// Unix seconds.
+    pub updated_at: i64,
+}
+
+/// What fills a chat's context window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextBreakdown {
+    pub tokens: u64,
+    /// The size the agent works with, which can be smaller than what the model could hold.
+    pub window: u64,
+    pub parts: Vec<ContextPart>,
+    pub mcp_tools: Vec<ContextItem>,
+    pub skills: Vec<ContextItem>,
+    pub memory_files: Vec<ContextItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextPart {
+    /// The agent's id for it, such as `system_prompt`; empty when it gave none.
+    pub id: String,
+    pub name: String,
+    pub kind: ContextPartKind,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextPartKind {
+    Used,
+    /// Not in the context: loaded into it when the agent needs it.
+    Deferred,
+    /// Kept free for compacting.
+    Buffer,
+    Free,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextItem {
+    pub name: String,
+    pub tokens: u64,
+}
+
+/// A chat to go on with in a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalChat<'a> {
+    /// One the agent saved and nobody runs, by the agent's id for it.
+    Saved(&'a str),
+    /// See [`SessionProcess::Background`].
+    Background(&'a str),
+    /// See [`CloudSession::id`].
+    Cloud(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -594,6 +664,16 @@ pub enum AgentEvent {
     #[serde(rename_all = "camelCase")]
     UserMessage {
         text: String,
+    },
+    /// Only in a saved chat: when what follows happened, in milliseconds since the Unix epoch.
+    #[serde(rename_all = "camelCase")]
+    HappenedAt {
+        at_ms: u64,
+    },
+    /// Only about a subagent: the model it answers with, which the call that started it need not
+    /// name.
+    ModelReported {
+        model: String,
     },
     /// The agent saved a prompt the chat sent, under this id of its own.
     PromptRecorded {

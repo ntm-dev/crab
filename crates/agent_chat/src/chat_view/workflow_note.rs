@@ -2,7 +2,7 @@
 //! done the chat can still be talked to, but the workflow took what the node left at that moment:
 //! the note says so, and lets the user hand over what is there now and run what comes after again.
 
-use super::{ChatView, composer::TRAY_SIDE_INSET};
+use super::{ChatView, composer::note_surface};
 use crate::workflow_api::continue_run_at;
 use crate::workflow_run::{Drivers, pause_label, runs_directory, show, use_new_result};
 use crate::workflow_worktrees::workflow_of;
@@ -313,20 +313,11 @@ impl ChatView {
             }
             _ => None,
         };
-        let colors = cx.theme().colors();
         Some(
-            v_flex()
+            note_surface(is_paused, cx)
                 .debug_selector(|| "agent-workflow-note".into())
-                .mx(px(TRAY_SIDE_INSET))
-                .mb(px(8.))
-                .px(px(10.))
-                .py(px(8.))
                 .gap(px(6.))
                 .items_start()
-                .rounded_md()
-                .border_1()
-                .border_color(colors.border_variant)
-                .bg(colors.elevated_surface_background)
                 .child(
                     h_flex()
                         .w_full()

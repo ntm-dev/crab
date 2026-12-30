@@ -225,6 +225,51 @@ pub fn tool_call_text(call: &crate::ToolCall) -> String {
     }
 }
 
+/// The name people know a model by: "Fable 5.2" for "claude-fable-5-2". An id that does not say
+/// it is given back as it is.
+pub fn model_name(id: &str) -> String {
+    use crate::claude::catalog::{split_context_size, undated};
+    let id = undated(split_context_size(id).0);
+    let named = id.strip_prefix("claude-").and_then(|name| {
+        let (family, version) = name.split_once('-')?;
+        let is_version = version
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+        let mut letters = family.chars();
+        let first = letters.next().filter(|first| first.is_ascii_alphabetic())?;
+        is_version.then(|| {
+            format!(
+                "{}{} {}",
+                first.to_ascii_uppercase(),
+                letters.as_str(),
+                version.replace('-', ".")
+            )
+        })
+    });
+    named.unwrap_or_else(|| id.to_owned())
+}
+
+#[cfg(test)]
+mod model_name_tests {
+    use super::model_name;
+
+    #[test]
+    fn a_claude_model_goes_by_its_name_and_version() {
+        for (id, name) in [
+            ("claude-fable-5-2", "Fable 5.2"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("claude-opus-5-6[1m]", "Opus 5.6"),
+            ("claude-sonnet-5", "Sonnet 5"),
+            ("claude-3-5-sonnet-20241022", "claude-3-5-sonnet"),
+            ("haiku", "haiku"),
+            ("gpt-5.5", "gpt-5.5"),
+            ("opencode/muse", "opencode/muse"),
+        ] {
+            assert_eq!(model_name(id), name);
+        }
+    }
+}
+
 pub fn default_model(models: &[crate::Model]) -> Option<&crate::Model> {
     models.first()
 }
@@ -236,8 +281,9 @@ pub fn selected_catalog_model<'a>(
 ) -> Option<&'a crate::Model> {
     match selected {
         Some(id) => models.iter().find(|model| model.id == id).or_else(|| {
-            let (base, size) = crate::claude::catalog::split_context_size(id);
-            size.and_then(|_| models.iter().find(|model| model.id == base))
+            use crate::claude::catalog::{split_context_size, undated};
+            let base = undated(split_context_size(id).0);
+            models.iter().find(|model| undated(&model.id) == base)
         }),
         None => default_model(models),
     }

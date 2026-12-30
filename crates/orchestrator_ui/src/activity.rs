@@ -7,14 +7,19 @@ use crate::{
     history::text_box,
     results::{clock_time, format_duration},
     run::context_label,
-    run_status::running_icon,
     style::{INSPECTOR_PADDING, Palette},
 };
 use agent_chat::{ActivityFeed, ActivityStep, AgentActivity, AgentState, StepKind, ToolStatus};
 use collections::HashMap;
-use gpui::{ElementId, Entity, EventEmitter, ScrollHandle, Subscription, WeakEntity};
+use gpui::{
+    Animation, AnimationExt as _, ElementId, Entity, EventEmitter, ScrollHandle, Stateful,
+    Subscription, WeakEntity, pulsating_between,
+};
 use i18n::t;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use ui::{Tooltip, prelude::*};
 use workspace::{Toast, Workspace, notifications::NotificationId};
 
@@ -23,6 +28,8 @@ use workspace::{Toast, Workspace, notifications::NotificationId};
 const STEPS_SHOWN: usize = 60;
 /// How far each level of subagents is moved in, in pixels.
 const LEVEL_INDENT: f32 = 12.;
+/// How long the icon of something at work takes to fade and come back.
+const PULSE: Duration = Duration::from_millis(1400);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ActivityTab {
@@ -193,19 +200,42 @@ pub(crate) fn state_label(state: AgentState) -> SharedString {
     }
 }
 
-/// The mark of how an agent is doing, as beside the tries of a task.
-pub(crate) fn state_mark(state: AgentState, id: impl Into<ElementId>, cx: &App) -> AnyElement {
-    let (icon, color) = match state {
-        AgentState::Working => return running_icon(id, IconSize::XSmall, true, cx),
-        AgentState::Waiting => (IconName::Clock, Color::Warning),
-        AgentState::Done => (IconName::NodeDone, Color::Success),
-        AgentState::Failed => (IconName::NodeFailed, Color::Error),
-        AgentState::Stopped => (IconName::NodeStopped, Color::Warning),
-    };
-    Icon::new(icon)
-        .size(IconSize::XSmall)
-        .color(color)
+fn state_color(state: AgentState) -> Color {
+    match state {
+        AgentState::Working => Color::Accent,
+        AgentState::Waiting | AgentState::Stopped => Color::Warning,
+        AgentState::Done => Color::Success,
+        AgentState::Failed => Color::Error,
+    }
+}
+
+/// `icon` in the color of `state`, which its tooltip names; it pulses while something is at work.
+pub(crate) fn state_icon(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    state: AgentState,
+    cx: &App,
+) -> Stateful<Div> {
+    let color = state_color(state);
+    let icon = Icon::new(icon).size(IconSize::XSmall).color(color);
+    let icon = if state == AgentState::Working && !cx.reduce_motion() {
+        let color = color.color(cx);
+        icon.with_animation(
+            "pulse",
+            Animation::new(PULSE)
+                .repeat()
+                .with_easing(pulsating_between(0.35, 1.)),
+            move |icon, opacity| icon.color(Color::Custom(color.opacity(opacity))),
+        )
         .into_any_element()
+    } else {
+        icon.into_any_element()
+    };
+    div()
+        .id(id)
+        .flex_none()
+        .tooltip(Tooltip::text(state_label(state)))
+        .child(icon)
 }
 
 fn step_state(status: ToolStatus) -> AgentState {
@@ -249,6 +279,11 @@ impl ActivityPanel {
             input_scroll: ScrollHandle::new(),
             output_scroll: ScrollHandle::new(),
         }
+    }
+
+    /// The workspace files open in, once the view is in another window.
+    pub(crate) fn set_workspace(&mut self, workspace: WeakEntity<Workspace>) {
+        self.workspace = workspace;
     }
 
     pub(crate) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
@@ -329,16 +364,12 @@ impl ActivityPanel {
                 h_flex()
                     .w_full()
                     .gap_1p5()
-                    .child(state_mark(
+                    .child(state_icon(
+                        SharedString::from(format!("activity-state-{id}")),
+                        step.icon,
                         step_state(step.status),
-                        SharedString::from(format!("activity-running-{id}")),
                         cx,
                     ))
-                    .child(
-                        Icon::new(step.icon)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
                     .child(
                         div()
                             .flex_1()
@@ -572,9 +603,10 @@ impl ActivityPanel {
                             h_flex()
                                 .w_full()
                                 .gap_1p5()
-                                .child(state_mark(
+                                .child(state_icon(
+                                    SharedString::from(format!("activity-agent-state-{id}")),
+                                    agent.icon,
                                     agent.state,
-                                    SharedString::from(format!("activity-agent-running-{id}")),
                                     cx,
                                 ))
                                 .child(

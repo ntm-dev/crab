@@ -231,7 +231,7 @@ impl ChatView {
                     Ok(()) => DictationState::Idle,
                     Err(error) => DictationState::Failed(t!(
                         "Couldn't download the speech model: {error}",
-                        error = error
+                        error = format!("{error:#}")
                     )),
                 };
                 cx.notify();
@@ -312,7 +312,7 @@ impl ChatView {
             DictationState::Transcribing(_) | DictationState::Downloading(_) => {
                 glass_accent(content, 0., cx).child(mono_spinner(
                     "agent-dictation-progress".into(),
-                    11.,
+                    9.,
                     ON_ACCENT,
                 ))
             }

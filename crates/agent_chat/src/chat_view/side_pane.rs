@@ -2,16 +2,14 @@ use super::{ChatView, SubagentRef, attachments, links::FileTarget};
 use crate::chat_style::hairline;
 use editor::Editor;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Context, Entity, ExternalPaths, FocusHandle,
-    Focusable, IntoElement, ParentElement, SharedString, Styled, Task, Window, canvas,
-    ease_out_quint, px,
+    Animation, AnimationExt as _, AnyElement, App, Context, Entity, FocusHandle, Focusable,
+    IntoElement, ParentElement, SharedString, Styled, Task, Window, canvas, ease_out_quint, px,
 };
 use i18n::t;
 use std::time::Duration;
 use theme::ActiveTheme as _;
 use ui::{Icon, IconButton, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*};
 use util::ResultExt as _;
-use workspace::DraggedSelection;
 
 const SLIDE_IN: Duration = Duration::from_millis(220);
 const WIDTH_FRACTION: f32 = 0.5;
@@ -235,12 +233,13 @@ impl ChatView {
                 f32::from(bounds.size.width)
             });
         let width = (available * WIDTH_FRACTION).max(MIN_WIDTH).min(available);
-        let (icon, title, folder, body): (_, SharedString, Option<SharedString>, AnyElement) =
+        // A file's folder, or a subagent's model.
+        let (icon, title, detail, body): (_, SharedString, Option<SharedString>, AnyElement) =
             match &pane.content {
                 SidePaneContent::Subagent { subagent, view } => (
                     IconName::AgentBot,
                     subagent.title.clone(),
-                    None,
+                    self.subagent_model(&subagent.id, subagent.asked_model.as_deref(), cx),
                     view.clone().into_any_element(),
                 ),
                 SidePaneContent::File { target, editor } => {
@@ -282,8 +281,8 @@ impl ChatView {
                             .single_line()
                             .truncate(),
                     )
-                    .children(folder.map(|folder| {
-                        Label::new(folder)
+                    .children(detail.map(|detail| {
+                        Label::new(detail)
                             .size(LabelSize::Small)
                             .color(Color::Muted)
                             .single_line()
@@ -327,7 +326,6 @@ impl ChatView {
                 Animation::new(SLIDE_IN).with_easing(ease_out_quint()),
                 move |this, delta| this.w(px(width * delta)),
             );
-        let drop_highlight = cx.theme().colors().drop_target_background;
         // The chat takes its final width at once, so the slide doesn't rewrap it every frame.
         h_flex()
             .size_full()
@@ -338,8 +336,6 @@ impl ChatView {
                     .h_full()
                     .overflow_hidden()
                     .bg(background)
-                    .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_highlight))
-                    .drag_over::<DraggedSelection>(move |style, _, _, _| style.bg(drop_highlight))
                     .child(
                         v_flex()
                             .h_full()

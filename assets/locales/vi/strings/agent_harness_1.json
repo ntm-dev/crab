@@ -30,7 +30,7 @@
   "Claude error: {code}": "Lỗi Claude: {code}",
   "Claude had a server error. Try again.": "Máy chủ Claude gặp lỗi. Hãy thử lại.",
   "Claude hit a rate limit": "Claude đã chạm giới hạn tốc độ",
-  "Claude initialize timed out": "Khởi tạo Claude đã hết thời gian chờ",
+  "Claude did not answer in time": "Claude không trả lời kịp thời",
   "Claude is overloaded right now. Try again shortly.": "Claude đang quá tải. Hãy thử lại sau ít phút.",
   "Claude overage limit reached and the turn was blocked. Try again after it resets.": "Đã đạt giới hạn dùng vượt mức của Claude và lượt này bị chặn. Hãy thử lại sau khi giới hạn được đặt lại.",
   "Claude returned an unspecified error.": "Claude trả về một lỗi không xác định.",
