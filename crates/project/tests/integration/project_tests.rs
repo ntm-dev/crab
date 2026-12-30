@@ -15984,16 +15984,28 @@ async fn test_repository_pending_ops_stage_all(
                 StatusEntry {
                     repo_path: repo_path("a.txt"),
                     status: FileStatus::Untracked,
-                    diff_stat: None,
+                    diff_stat: Some(DiffStat {
+                        added: 1,
+                        deleted: 0,
+                    }),
                     staged_diff_stat: None,
-                    unstaged_diff_stat: None,
+                    unstaged_diff_stat: Some(DiffStat {
+                        added: 1,
+                        deleted: 0,
+                    }),
                 },
                 StatusEntry {
                     repo_path: repo_path("b.txt"),
                     status: FileStatus::Untracked,
-                    diff_stat: None,
+                    diff_stat: Some(DiffStat {
+                        added: 1,
+                        deleted: 0,
+                    }),
                     staged_diff_stat: None,
-                    unstaged_diff_stat: None,
+                    unstaged_diff_stat: Some(DiffStat {
+                        added: 1,
+                        deleted: 0,
+                    }),
                 },
             ]
         );
@@ -19150,7 +19162,7 @@ async fn test_staging_hunks_with_ambiguous_placement(cx: &mut gpui::TestAppConte
         hunk_states(&uncommitted_diff, &snapshot, cx),
         vec![
             (row(0, 0), HasSecondaryHunk),
-            (row(4, 4), HasSecondaryHunk),
+            (row(3, 3), HasSecondaryHunk),
             (row(12, 13), HasSecondaryHunk),
         ]
     );
@@ -19179,7 +19191,7 @@ async fn test_staging_hunks_with_ambiguous_placement(cx: &mut gpui::TestAppConte
         hunk_states(&uncommitted_diff, &snapshot, cx),
         vec![
             (row(0, 0), NoSecondaryHunk),
-            (row(4, 4), HasSecondaryHunk),
+            (row(3, 3), HasSecondaryHunk),
             (row(12, 13), HasSecondaryHunk),
         ]
     );
@@ -19213,7 +19225,7 @@ async fn test_staging_hunks_with_ambiguous_placement(cx: &mut gpui::TestAppConte
         hunk_states(&uncommitted_diff, &snapshot, cx),
         vec![
             (row(0, 0), NoSecondaryHunk),
-            (row(4, 4), HasSecondaryHunk),
+            (row(3, 3), HasSecondaryHunk),
             (row(12, 13), HasSecondaryHunk),
         ]
     );

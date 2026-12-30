@@ -116,5 +116,9 @@
   "Controls line number display in the editor's gutter. \"disabled\" shows absolute line numbers, \"enabled\" shows relative line numbers for each absolute line, and \"wrapped\" shows relative line numbers for every line, absolute or wrapped.": "Điều khiển cách hiển thị số dòng trong lề của trình soạn thảo. \"disabled\" hiển thị số dòng tuyệt đối, \"enabled\" hiển thị số dòng tương đối cho mỗi dòng tuyệt đối, và \"wrapped\" hiển thị số dòng tương đối cho mọi dòng, kể cả dòng tuyệt đối hay dòng ngắt.",
   "Controls the appearance behavior of the tab's close button.": "Điều khiển cách hiển thị của nút đóng tab.",
   "Controls where the `editor::rewrap` action is allowed for this language.": "Điều khiển nơi hành động `editor::rewrap` được phép dùng cho ngôn ngữ này.",
+  "Continue Paused Workflows": "Tiếp tục workflow bị tạm dừng",
+  "Go on by itself with a workflow that was paused because the agent's usage limit was used up or its service could not be reached: when the limit resets, or after a few minutes. When off, a paused workflow waits until you click Continue.": "Tự chạy tiếp workflow bị tạm dừng do tác tử hết hạn mức hoặc không kết nối được dịch vụ: khi hạn mức được đặt lại, hoặc sau vài phút. Khi tắt, workflow bị tạm dừng sẽ chờ đến khi bạn bấm Tiếp tục.",
+  "List the Claude Code and OpenCode 2 sessions running outside Crab, such as in a terminal, with the chats of their project. You can read along, and continue one in Crab.": "Liệt kê các phiên Claude Code và OpenCode 2 đang chạy ngoài Crab, chẳng hạn trong terminal, cùng các cuộc trò chuyện của dự án đó. Bạn có thể xem trực tiếp và tiếp tục một phiên trong Crab.",
+  "Show Sessions Outside Crab": "Hiện phiên ngoài Crab",
   "Controls whether the closing characters are always skipped over and auto-removed no matter how they were inserted.": "Điều khiển việc các ký tự đóng có luôn được bỏ qua và tự động xóa hay không, bất kể chúng được chèn bằng cách nào."
 }

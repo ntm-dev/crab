@@ -33,6 +33,8 @@ pub(crate) struct NoteField {
 pub(crate) fn run_state(run: &Run) -> SharedString {
     if run.stopped {
         t!("Stopped")
+    } else if crate::history::is_held_up(run) {
+        t!("Paused")
     } else if !run.is_finished() {
         t!("Running")
     } else if run.states.values().any(|state| state.status == Status::Failed) {

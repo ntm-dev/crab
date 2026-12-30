@@ -983,7 +983,7 @@ impl RunningState {
                             let id = this.session_id;
                             window.defer(cx, move |window, cx| {
                                 panel.update(cx, |this, cx| {
-                                    this.activate_session_by_id(id, window, cx);
+                                    this.activate_stopped_session(id, window, cx);
                                 })
                             })
                         }

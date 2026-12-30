@@ -101,7 +101,9 @@ use postage::stream::Stream;
 use project::{
     DirectoryLister, Project, ProjectEntryId, ProjectPath, ResolvedPath, Worktree, WorktreeId,
     WorktreeSettings,
-    debugger::{breakpoint_store::BreakpointStoreEvent, session::ThreadStatus},
+    debugger::{
+        breakpoint_store::BreakpointStoreEvent, dap_store::DapStoreEvent, session::ThreadStatus,
+    },
     git_store::{GitStoreEvent, RepositoryEvent},
     project_settings::ProjectSettings,
     toolchain_store::ToolchainStoreEvent,
@@ -1864,6 +1866,24 @@ impl Workspace {
                     this.update_window_title(window, cx);
                 }
             }),
+            cx.subscribe(
+                &project.read(cx).dap_store(),
+                |this, dap_store, event, cx| {
+                    if matches!(
+                        event,
+                        DapStoreEvent::DebugClientStarted(_)
+                            | DapStoreEvent::DebugClientShutdown(_)
+                    ) {
+                        let is_debugging = dap_store.read(cx).sessions().any(|session| {
+                            let session = session.read(cx);
+                            !session.is_building() && !session.is_terminated()
+                        });
+                        this.status_bar.update(cx, |status_bar, cx| {
+                            status_bar.set_debugging(is_debugging, cx)
+                        });
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &project.read(cx).git_store().clone(),
                 window,
@@ -2029,10 +2049,30 @@ impl Workspace {
                 }
             }
 
-            let serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
+            let mut serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
+
+            // A file inside a folder that is opened with it does not become a root,
+            // so the saved workspace does not list it.
+            let mut nested_files = Vec::new();
+            if serialized_workspace.is_none() && paths_to_open.len() > 1 {
+                let mut roots = Vec::new();
+                for path in &paths_to_open {
+                    let is_nested = paths_to_open
+                        .iter()
+                        .any(|other| other != path && path.starts_with(other));
+                    if is_nested && app_state.fs.is_file(path).await {
+                        nested_files.push(path.clone());
+                    } else {
+                        roots.push(path.clone());
+                    }
+                }
+                if !nested_files.is_empty() {
+                    serialized_workspace = db.workspace_for_roots(roots.as_slice());
+                }
+            }
 
             if let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths) {
-                paths_to_open = paths.ordered_paths().cloned().collect();
+                paths_to_open = paths.ordered_paths().cloned().chain(nested_files).collect();
             }
 
             // Get project paths for all of the abs_paths
@@ -6631,7 +6671,7 @@ impl Workspace {
                     project
                         .breakpoint_store()
                         .read(cx)
-                        .all_source_breakpoints(cx)
+                        .serializable_breakpoints(cx)
                 });
                 let user_toolchains = self
                     .project
@@ -6783,6 +6823,14 @@ impl Workspace {
                 workspace.restoring_workspace = true;
             })?;
             let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+            project.update(cx, |project, cx| {
+                project
+                    .breakpoint_store()
+                    .update(cx, |breakpoint_store, _| {
+                        breakpoint_store
+                            .set_serialized_breakpoints(serialized_workspace.breakpoints)
+                    })
+            });
 
             let mut center_group = None;
             let mut center_items = None;
@@ -6887,16 +6935,16 @@ impl Workspace {
                 .await
                 .log_err();
 
-            let _ = project
+            project
                 .update(cx, |project, cx| {
                     project
                         .breakpoint_store()
                         .update(cx, |breakpoint_store, cx| {
-                            breakpoint_store
-                                .with_serialized_breakpoints(serialized_workspace.breakpoints, cx)
+                            breakpoint_store.load_serialized_breakpoints(cx)
                         })
                 })
-                .await;
+                .await
+                .log_err();
 
             // Clean up all the items that have _not_ been loaded. Our ItemIds aren't stable. That means
             // after loading the items, we might have different items and in order to avoid

@@ -791,6 +791,14 @@ pub struct ThemeColorsContent {
     #[serde(rename = "status_bar.background")]
     pub status_bar_background: Option<ThemeColor>,
 
+    /// Background of the status bar while a debug session is running.
+    #[serde(rename = "status_bar.debugging.background")]
+    pub status_bar_debugging_background: Option<ThemeColor>,
+
+    /// Color of the text and icons in the status bar while a debug session is running.
+    #[serde(rename = "status_bar.debugging.foreground")]
+    pub status_bar_debugging_foreground: Option<ThemeColor>,
+
     #[serde(rename = "title_bar.background")]
     pub title_bar_background: Option<ThemeColor>,
 

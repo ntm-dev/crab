@@ -43,5 +43,6 @@
   "Semantic tokens delta": "Token ngữ nghĩa theo delta",
   "Semantic tokens full": "Token ngữ nghĩa đầy đủ",
   "Switch source header": "Chuyển giữa tệp nguồn/tệp header",
+  "not available": "chưa có giá trị",
   "{request} via {server} failed: {error}": "{request} qua {server} thất bại: {error}"
 }

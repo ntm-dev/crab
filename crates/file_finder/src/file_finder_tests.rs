@@ -258,6 +258,58 @@ async fn test_matching_paths(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_matching_php_class_names(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({
+                "src": {
+                    "modules": {
+                        "Beauty": { "Models": { "Store.php": "" } },
+                        "Hotel": { "Models": { "Store.php": "" } },
+                    }
+                }
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (picker, workspace, cx) = build_find_picker(project, cx);
+
+    for query in [
+        "Modules\\Beauty\\Models\\Store",
+        "\\Modules\\Beauty\\Models\\Store",
+    ] {
+        picker
+            .update_in(cx, |picker, window, cx| {
+                picker
+                    .delegate
+                    .update_matches(query.to_string(), window, cx)
+            })
+            .await;
+        picker.update(cx, |picker, _| {
+            assert_eq!(
+                collect_search_matches(picker).search_paths_only(),
+                vec![rel_path("root/src/modules/Beauty/Models/Store.php").into()],
+                "wrong matches for {query:?}"
+            );
+        });
+    }
+
+    // The file is also found among the recently opened ones.
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    let picker = open_file_picker(&workspace, cx);
+    simulate_input(cx, "Modules\\Beauty\\Models\\Store");
+    picker.update(cx, |picker, _| {
+        assert_eq!(collect_search_matches(picker).history.len(), 1);
+    });
+}
+
+#[gpui::test]
 async fn test_matching_paths_with_colon(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
     app_state

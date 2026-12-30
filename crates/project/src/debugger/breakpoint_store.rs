@@ -8,9 +8,13 @@ use collections::{BTreeMap, HashMap};
 use dap::{StackFrameId, client::SessionId};
 use gpui::{
     App, AppContext, AsyncApp, Context, Entity, EntityId, EventEmitter, Subscription, Task,
+    TaskExt as _,
 };
 use itertools::Itertools;
-use language::{Buffer, BufferSnapshot, proto::serialize_anchor as serialize_text_anchor};
+use language::{
+    Buffer, BufferEvent, BufferSnapshot, DiskState,
+    proto::serialize_anchor as serialize_text_anchor,
+};
 use rpc::{
     AnyProtoClient, TypedEnvelope,
     proto::{self},
@@ -18,8 +22,13 @@ use rpc::{
 use std::{hash::Hash, ops::Range, path::Path, sync::Arc};
 use text::{Bias, Point, PointUtf16, Unclipped};
 use util::maybe;
+use worktree::PathChange;
 
-use crate::{ProjectPath, buffer_store::BufferStore, worktree_store::WorktreeStore};
+use crate::{
+    ProjectPath,
+    buffer_store::BufferStore,
+    worktree_store::{WorktreeStore, WorktreeStoreEvent},
+};
 
 use super::session::ThreadId;
 
@@ -154,6 +163,9 @@ pub struct BreakpointStore {
     buffer_store: Entity<BufferStore>,
     worktree_store: Entity<WorktreeStore>,
     breakpoints: BTreeMap<Arc<Path>, BreakpointsInFile>,
+    /// Saved breakpoints that are not loaded yet, or whose line does not exist now.
+    unloaded_breakpoints: BTreeMap<Arc<Path>, Vec<SourceBreakpoint>>,
+    unloaded_buffer_subscriptions: HashMap<Arc<Path>, Subscription>,
     downstream_client: Option<(AnyProtoClient, u64)>,
     active_stack_frame: Option<ActiveStackFrame>,
     active_debug_line_pane_id: Option<EntityId>,
@@ -166,9 +178,17 @@ impl BreakpointStore {
         client.add_entity_request_handler(Self::handle_toggle_breakpoint);
         client.add_entity_message_handler(Self::handle_breakpoints_for_file);
     }
-    pub fn local(worktree_store: Entity<WorktreeStore>, buffer_store: Entity<BufferStore>) -> Self {
+    pub fn local(
+        worktree_store: Entity<WorktreeStore>,
+        buffer_store: Entity<BufferStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.subscribe(&worktree_store, Self::on_worktree_store_event)
+            .detach();
         BreakpointStore {
             breakpoints: BTreeMap::new(),
+            unloaded_breakpoints: BTreeMap::new(),
+            unloaded_buffer_subscriptions: HashMap::default(),
             mode: BreakpointStoreMode::Local,
             buffer_store,
             worktree_store,
@@ -186,6 +206,8 @@ impl BreakpointStore {
     ) -> Self {
         BreakpointStore {
             breakpoints: BTreeMap::new(),
+            unloaded_breakpoints: BTreeMap::new(),
+            unloaded_buffer_subscriptions: HashMap::default(),
             mode: BreakpointStoreMode::Remote(RemoteBreakpointStore {
                 upstream_client,
                 upstream_project_id,
@@ -601,6 +623,8 @@ impl BreakpointStore {
     pub fn clear_breakpoints(&mut self, cx: &mut Context<Self>) {
         let breakpoint_paths = self.breakpoints.keys().cloned().collect();
         self.breakpoints.clear();
+        self.unloaded_breakpoints.clear();
+        self.unloaded_buffer_subscriptions.clear();
         cx.emit(BreakpointStoreEvent::BreakpointsCleared(breakpoint_paths));
     }
 
@@ -789,26 +813,86 @@ impl BreakpointStore {
             .collect()
     }
 
-    pub fn with_serialized_breakpoints(
-        &self,
+    /// The breakpoints to save, including those that could not be loaded.
+    pub fn serializable_breakpoints(&self, cx: &App) -> BTreeMap<Arc<Path>, Vec<SourceBreakpoint>> {
+        let mut breakpoints = self.all_source_breakpoints(cx);
+        for (path, unloaded) in &self.unloaded_breakpoints {
+            breakpoints
+                .entry(path.clone())
+                .or_default()
+                .extend(unloaded.iter().cloned());
+        }
+        breakpoints
+    }
+
+    /// Remembers saved breakpoints until [`Self::load_serialized_breakpoints`]
+    /// loads them, so that saving the workspace before that does not lose them.
+    pub fn set_serialized_breakpoints(
+        &mut self,
         breakpoints: BTreeMap<Arc<Path>, Vec<SourceBreakpoint>>,
-        cx: &mut Context<BreakpointStore>,
-    ) -> Task<Result<()>> {
+    ) {
         if let BreakpointStoreMode::Local = &self.mode {
-            let worktree_store = self.worktree_store.downgrade();
-            let buffer_store = self.buffer_store.downgrade();
-            cx.spawn(async move |this, cx| {
-                let mut new_breakpoints = BTreeMap::default();
-                for (path, bps) in breakpoints {
-                    if bps.is_empty() {
-                        continue;
-                    }
+            self.unloaded_breakpoints.extend(breakpoints);
+        }
+    }
+
+    /// Loads saved breakpoints whose file has come back, and like VS Code forgets
+    /// those whose file is deleted while the project is open.
+    fn on_worktree_store_event(
+        &mut self,
+        worktree_store: Entity<WorktreeStore>,
+        event: &WorktreeStoreEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let WorktreeStoreEvent::WorktreeUpdatedEntries(worktree_id, changes) = event else {
+            return;
+        };
+        let mut deleted = Vec::new();
+        let mut changed = Vec::new();
+        for path in self.unloaded_breakpoints.keys() {
+            let Some((worktree, relative_path)) =
+                worktree_store.read(cx).find_worktree(path.as_ref(), cx)
+            else {
+                continue;
+            };
+            if worktree.read(cx).id() != *worktree_id {
+                continue;
+            }
+            match changes
+                .iter()
+                .rfind(|(changed_path, _, _)| *changed_path == relative_path)
+            {
+                Some((_, _, PathChange::Removed)) => deleted.push(path.clone()),
+                Some(_) => changed.push(path.clone()),
+                None => {}
+            }
+        }
+        for path in deleted {
+            self.unloaded_breakpoints.remove(&path);
+            self.unloaded_buffer_subscriptions.remove(&path);
+        }
+        if !changed.is_empty() {
+            self.load_breakpoints(changed, cx).detach_and_log_err(cx);
+        }
+    }
+
+    pub fn load_serialized_breakpoints(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let paths = self.unloaded_breakpoints.keys().cloned().collect();
+        self.load_breakpoints(paths, cx)
+    }
+
+    fn load_breakpoints(&self, paths: Vec<Arc<Path>>, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let worktree_store = self.worktree_store.downgrade();
+        let buffer_store = self.buffer_store.downgrade();
+        cx.spawn(async move |this, cx| {
+            for path in paths {
+                let buffer = async {
                     let (worktree, relative_path) = worktree_store
                         .update(cx, |this, cx| {
                             this.find_or_create_worktree(&path, false, cx)
                         })?
                         .await?;
-                    let buffer = buffer_store
+                    buffer_store
                         .update(cx, |this, cx| {
                             let path = ProjectPath {
                                 worktree_id: worktree.read(cx).id(),
@@ -816,60 +900,100 @@ impl BreakpointStore {
                             };
                             this.open_buffer(path, cx)
                         })?
-                        .await;
-                    let Ok(buffer) = buffer else {
-                        log::error!("Todo: Serialized breakpoints which do not have buffer (yet)");
-                        continue;
-                    };
-                    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
-
-                    let mut breakpoints_for_file =
-                        this.update(cx, |_, cx| BreakpointsInFile::new(buffer, cx))?;
-
-                    for bp in bps {
-                        let max_point = snapshot.max_point_utf16();
-                        let point = PointUtf16::new(bp.row, 0);
-                        if point > max_point {
-                            log::error!("skipping a deserialized breakpoint that's out of range");
-                            continue;
-                        }
-                        let position = snapshot.anchor_after(point);
-                        breakpoints_for_file
-                            .breakpoints
-                            .push(StatefulBreakpoint::new(BreakpointWithPosition {
-                                position,
-                                bp: Breakpoint {
-                                    message: bp.message,
-                                    state: bp.state,
-                                    condition: bp.condition,
-                                    hit_condition: bp.hit_condition,
-                                },
-                            }))
-                    }
-                    new_breakpoints.insert(path, breakpoints_for_file);
+                        .await
                 }
-                this.update(cx, |this, cx| {
-                    for (path, count) in new_breakpoints.iter().map(|(path, bp_in_file)| {
-                        (path.to_string_lossy(), bp_in_file.breakpoints.len())
-                    }) {
-                        let breakpoint_str = if count > 1 {
-                            "breakpoints"
-                        } else {
-                            "breakpoint"
-                        };
-                        log::debug!("Deserialized {count} {breakpoint_str} at path: {path}");
+                .await;
+                match buffer {
+                    Ok(buffer) => this.update(cx, |this, cx| {
+                        this.load_breakpoints_in_file(path, buffer, cx)
+                    })?,
+                    Err(error) => {
+                        log::warn!("could not load the breakpoints of {path:?}: {error:#}")
                     }
+                }
+            }
+            Ok(())
+        })
+    }
 
-                    this.breakpoints = new_breakpoints;
+    fn load_breakpoints_in_file(
+        &mut self,
+        path: Arc<Path>,
+        buffer: Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) {
+        self.unloaded_buffer_subscriptions.remove(&path);
+        let Some(serialized) = self.unloaded_breakpoints.remove(&path) else {
+            return;
+        };
 
-                    cx.notify();
-                })?;
-
-                Ok(())
+        // A missing file opens as an empty buffer. It can come back, for example
+        // when another branch is checked out, so its breakpoints are kept. An open
+        // buffer then has the old text until it is reloaded, and rows of the file
+        // cannot be found in that.
+        let has_text_of_file = {
+            let buffer = buffer.read(cx);
+            buffer.file().is_some_and(|file| {
+                matches!(file.disk_state(), DiskState::Present { .. })
+                    && file.disk_state().mtime() == buffer.saved_mtime()
             })
-        } else {
-            Task::ready(Ok(()))
+        };
+        let snapshot = buffer.read(cx).snapshot();
+        let max_row = snapshot.max_point_utf16().row;
+        let (in_range, out_of_range): (Vec<_>, Vec<_>) = serialized
+            .into_iter()
+            .partition(|breakpoint| has_text_of_file && breakpoint.row <= max_row);
+        if !out_of_range.is_empty() {
+            self.unloaded_breakpoints.insert(path.clone(), out_of_range);
+            let subscription = cx.subscribe(&buffer, {
+                let path = path.clone();
+                move |this, buffer, event, cx| {
+                    if matches!(event, BufferEvent::Reloaded | BufferEvent::Saved) {
+                        this.load_breakpoints_in_file(path.clone(), buffer, cx);
+                    }
+                }
+            });
+            self.unloaded_buffer_subscriptions
+                .insert(path.clone(), subscription);
         }
+        if in_range.is_empty() {
+            return;
+        }
+
+        let breakpoints_in_file = self
+            .breakpoints
+            .entry(path.clone())
+            .or_insert_with(|| BreakpointsInFile::new(buffer, cx));
+        let existing_rows = breakpoints_in_file
+            .breakpoints
+            .iter()
+            .map(|breakpoint| {
+                snapshot
+                    .summary_for_anchor::<PointUtf16>(breakpoint.position())
+                    .row
+            })
+            .collect::<Vec<_>>();
+        for breakpoint in in_range {
+            if existing_rows.contains(&breakpoint.row) {
+                continue;
+            }
+            breakpoints_in_file
+                .breakpoints
+                .push(StatefulBreakpoint::new(BreakpointWithPosition {
+                    position: snapshot.anchor_after(PointUtf16::new(breakpoint.row, 0)),
+                    bp: Breakpoint {
+                        message: breakpoint.message,
+                        state: breakpoint.state,
+                        condition: breakpoint.condition,
+                        hit_condition: breakpoint.hit_condition,
+                    },
+                }));
+        }
+        cx.emit(BreakpointStoreEvent::BreakpointsUpdated(
+            path,
+            BreakpointUpdatedReason::Toggled,
+        ));
+        cx.notify();
     }
 
     #[cfg(any(test, feature = "test-support"))]

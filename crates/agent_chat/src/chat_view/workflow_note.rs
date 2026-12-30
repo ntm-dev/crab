@@ -3,16 +3,18 @@
 //! the note says so, and lets the user hand over what is there now and run what comes after again.
 
 use super::{ChatView, composer::TRAY_SIDE_INSET};
-use crate::workflow_run::{Drivers, runs_directory, show, use_new_result};
+use crate::workflow_api::continue_run_at;
+use crate::workflow_run::{Drivers, pause_label, runs_directory, show, use_new_result};
 use crate::workflow_worktrees::workflow_of;
 use gpui::{
     AnyElement, AppContext as _, Context, PromptButton, PromptLevel, SharedString, Subscription,
     Task, Window, px,
 };
 use i18n::t;
-use orchestrator::{Run, Status};
+use orchestrator::{Pause, Run, Status};
 use std::path::PathBuf;
 use ui::prelude::*;
+use util::ResultExt as _;
 
 /// How a chat stands to the run it was made for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +27,8 @@ enum Standing {
     /// Its node is done, but has a part in how the coordinator split the work.
     Fixed,
     Failed,
+    /// Its agent was cut off, and goes on in this chat.
+    Paused(Pause),
     /// The node, or the whole workflow, ran again since.
     Superseded,
 }
@@ -74,6 +78,7 @@ fn standing(run: &Run, id: &str, chat: &str, is_latest: bool) -> Option<Standing
     }
     match state.status {
         Status::Running => None,
+        Status::Paused => state.pause.clone().map(Standing::Paused),
         Status::Blocked | Status::Ready => Some(Standing::Superseded),
         Status::Failed => Some(Standing::Failed),
         Status::Done if !run.is_finished() => Some(Standing::StillGoing),
@@ -232,7 +237,12 @@ impl ChatView {
     pub(super) fn render_workflow_note(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let node = self.workflow_note.node.as_ref()?;
         let title = node.title.clone();
-        let text = match node.standing {
+        let text = match &node.standing {
+            Standing::Paused(pause) => t!(
+                "Node \"{node}\" is paused. {reason}",
+                node = title,
+                reason = pause_label(pause, cx)
+            ),
             Standing::Usable { .. } => t!(
                 "Node \"{node}\" is done. What changes in this chat from here on does not go into the workflow.",
                 node = title
@@ -254,9 +264,33 @@ impl ChatView {
                 node = title
             ),
         };
-        let button = match node.standing {
+        let is_paused = matches!(node.standing, Standing::Paused(_));
+        let button = match &node.standing {
+            Standing::Paused(_) => Some(
+                div()
+                    .debug_selector(|| "agent-continue-workflow".into())
+                    .child(
+                        Button::new("agent-continue-workflow", t!("Continue"))
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Outlined)
+                            .disabled(self.session.read(cx).is_working())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let Some(node) = this.workflow_note.node.clone() else {
+                                    return;
+                                };
+                                let workspace = this.workspace.clone();
+                                window.defer(cx, move |_, cx| {
+                                    workspace
+                                        .update(cx, |workspace, cx| {
+                                            continue_run_at(workspace, &node.run_path, cx)
+                                        })
+                                        .log_err();
+                                });
+                            })),
+                    ),
+            ),
             Standing::Usable { after } => {
-                let label = if after == 0 {
+                let label = if *after == 0 {
                     t!("Use the new result")
                 } else {
                     t!("Use the new result and run the nodes after it again")
@@ -300,9 +334,13 @@ impl ChatView {
                         .gap(px(6.))
                         .child(
                             div().pt(px(2.)).child(
-                                Icon::new(IconName::Info)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
+                                Icon::new(if is_paused {
+                                    IconName::Warning
+                                } else {
+                                    IconName::Info
+                                })
+                                .size(IconSize::Small)
+                                .color(if is_paused { Color::Warning } else { Color::Muted }),
                             ),
                         )
                         .child(
@@ -343,6 +381,18 @@ mod tests {
         assert_eq!(task_of(&run, "first"), Some("api"));
         assert_eq!(task_of(&run, "other"), None);
         assert_eq!(standing(&run, "api", "first", true), None, "it works there");
+        let pause = Pause {
+            cause: orchestrator::PauseCause::UsageLimit,
+            message: "limit reached".into(),
+            resume_at: Some(1),
+            conflicted: Vec::new(),
+        };
+        run.pause("api", pause.clone()).unwrap();
+        assert_eq!(
+            standing(&run, "api", "first", true),
+            Some(Standing::Paused(pause))
+        );
+        run.resume("api").unwrap();
         run.fail("api", "broke").unwrap();
         run.start("api").unwrap();
         run.set_chat("api", "second").unwrap();

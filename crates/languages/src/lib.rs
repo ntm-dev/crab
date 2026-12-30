@@ -4,7 +4,7 @@ use node_runtime::NodeRuntime;
 use project::Fs;
 use python::PyprojectTomlManifestProvider;
 use rust::CargoManifestProvider;
-use settings::{SemanticTokenRules, SettingsStore};
+use settings::{SemanticTokenRule, SemanticTokenRules, SettingsStore};
 use smol::stream::StreamExt;
 use std::sync::Arc;
 use util::ResultExt;
@@ -297,6 +297,20 @@ pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime
     for language in eslint_languages {
         languages.register_lsp_adapter(language.into(), eslint_adapter.clone());
     }
+
+    // PHP servers report every class reference as a plain `type`. Style it like the
+    // `constructor` capture of the PHP extension, or a class changes color when its
+    // tokens arrive.
+    SettingsStore::update_global(cx, |store, cx| {
+        let rules = ["type", "class", "interface"]
+            .map(|token_type| SemanticTokenRule {
+                token_type: Some(token_type.to_string()),
+                style: vec!["constructor".to_string()],
+                ..SemanticTokenRule::default()
+            })
+            .to_vec();
+        store.set_language_semantic_token_rules("PHP".into(), SemanticTokenRules { rules }, cx);
+    });
 
     let mut subscription = languages.subscribe();
     let mut prev_language_settings = languages.language_settings();

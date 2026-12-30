@@ -525,6 +525,9 @@ impl TcpTransport {
 
             let mut p = Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())
                 .with_context(|| "failed to start debug adapter.")?;
+            // A TCP adapter doesn't notice that Crab is gone. It would keep its
+            // ports, and the next session could not listen on them.
+            p.kill_on_parent_exit().log_err();
 
             stdout_task = p.stdout.take().map(|stdout| {
                 cx.background_executor()
@@ -673,6 +676,7 @@ impl StdioTransport {
         command.envs(&binary.envs);
 
         let mut process = Child::spawn(command, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
+        process.kill_on_parent_exit().log_err();
 
         let _stderr_task = process.stderr.take().map(|stderr| {
             cx.background_spawn(TransportDelegate::handle_adapter_log(

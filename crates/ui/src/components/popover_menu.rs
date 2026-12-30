@@ -6,6 +6,7 @@ use gpui::{
     IntoElement, LayoutId, Length, ManagedView, MouseDownEvent, ParentElement, Pixels, Point,
     Style, Window, anchored, deferred, div, point, prelude::FluentBuilder, px, size,
 };
+use theme::{GlobalTheme, ThemeScope};
 
 use crate::prelude::*;
 
@@ -385,7 +386,9 @@ impl<M: ManagedView> Element for PopoverMenu<M> {
                         .with_priority(1)
                         .into_any();
 
-                    menu_layout_id = Some(element.request_layout(window, cx));
+                    menu_layout_id = Some(GlobalTheme::with_scope(ThemeScope::Window, cx, |cx| {
+                        element.request_layout(window, cx)
+                    }));
                     element
                 });
 

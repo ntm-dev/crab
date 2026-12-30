@@ -17,10 +17,11 @@ use editor::{
 };
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, HighlightStyle, IntoElement, KeyContext, ParentElement, Pixels, Render,
-    ScrollStrategy, SharedString, StrikethroughStyle, Styled, StyledText, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, actions, div, px, uniform_list,
+    Action, Animation, AnimationExt as _, AnyElement, App, AsyncWindowContext, ClickEvent, Context,
+    Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, IntoElement, KeyContext,
+    ParentElement, Pixels, Render, ScrollStrategy, SharedString, StrikethroughStyle, Styled,
+    StyledText, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div, px,
+    relative, uniform_list,
 };
 use i18n::{n, t};
 use language::{Buffer, BufferId, BufferSnapshot, Point};
@@ -67,6 +68,9 @@ actions!(
 
 const SEARCH_PANEL_KEY: &str = "SearchPanel";
 const SEARCH_ON_TYPE_DEBOUNCE: Duration = Duration::from_millis(250);
+const PROGRESS_DELAY: Duration = Duration::from_millis(300);
+const PROGRESS_DURATION: Duration = Duration::from_secs(4);
+const PROGRESS_BIT_WIDTH: f32 = 0.02;
 const LEFT_CONTEXT_CHARS: usize = 24;
 const RIGHT_CONTEXT_CHARS: usize = 160;
 const INDENT_STEP: Pixels = px(22.);
@@ -127,6 +131,7 @@ pub struct SearchPanel {
     selected_entry: Option<Entry>,
     scroll_handle: UniformListScrollHandle,
     debounced_search: Option<Task<()>>,
+    progress_delay: Option<Task<()>>,
     pending_replace_all: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -241,6 +246,7 @@ impl SearchPanel {
                 selected_entry: None,
                 scroll_handle: UniformListScrollHandle::new(),
                 debounced_search: None,
+                progress_delay: None,
                 pending_replace_all: false,
                 _subscriptions: subscriptions,
             }
@@ -372,6 +378,17 @@ impl SearchPanel {
         match self.build_query(cx) {
             Ok(query) => {
                 self.error = None;
+                // Keeps the progress bar from flashing at each typed character.
+                self.progress_delay = matches!(mode, SearchMode::OnType).then(|| {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(PROGRESS_DELAY).await;
+                        this.update(cx, |this, cx| {
+                            this.progress_delay = None;
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                });
                 self.search
                     .update(cx, |search, cx| search.search(query, mode, false, cx));
             }
@@ -1399,7 +1416,32 @@ impl SearchPanel {
             })
     }
 
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn shows_progress(&self, cx: &App) -> bool {
+        self.progress_delay.is_none() && self.search.read(cx).pending_search.is_some()
+    }
+
+    fn render_progress(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let color = cx.theme().colors().text_accent;
+        self.shows_progress(cx).then(|| {
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .w_full()
+                .h(px(2.))
+                .overflow_hidden()
+                .child(div().absolute().top_0().h_full().bg(color).with_animation(
+                    "search-panel-progress",
+                    Animation::new(PROGRESS_DURATION).repeat(),
+                    |bit, delta| {
+                        let width = PROGRESS_BIT_WIDTH * (3. - 2. * (2. * delta - 1.).abs());
+                        bit.left(relative(delta * (1. - width))).w(relative(width))
+                    },
+                ))
+        })
+    }
+
+    fn render_summary(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let search = self.search.read(cx);
         let state = search.search_state();
         let has_query = !self.query_text(cx).is_empty();
@@ -1430,6 +1472,17 @@ impl SearchPanel {
         } else {
             None
         };
+        summary.map(|summary| {
+            div().pl_7().pr_2().pt_1().pb_1().child(
+                Label::new(summary)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+        })
+    }
+
+    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let has_query = !self.query_text(cx).is_empty();
         let query_focus_handle = self.query_editor.focus_handle(cx);
         let action_button = |id: &'static str,
                              icon: IconName,
@@ -1507,17 +1560,10 @@ impl SearchPanel {
                         has_results,
                     )),
             );
-        v_flex().child(title_row).when_some(summary, |this, summary| {
-            this.child(
-                div().px(px(12.)).pb_1().child(
-                    Label::new(summary)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .single_line()
-                        .truncate(),
-                ),
-            )
-        })
+        div()
+            .relative()
+            .child(title_row)
+            .children(self.render_progress(cx))
     }
 
     fn render_row(
@@ -2024,6 +2070,7 @@ impl Render for SearchPanel {
             }))
             .child(self.render_toolbar(cx))
             .child(self.render_inputs(window, cx))
+            .children(self.render_summary(cx))
             .child(self.render_results(cx))
     }
 }
@@ -2197,6 +2244,24 @@ mod tests {
             assert!(panel.files.is_empty());
             assert!(panel.entries.is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn test_progress_shows_while_searching(cx: &mut TestAppContext) {
+        let (_, _, panel, mut cx) = setup(cx).await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .query_editor
+                .update(cx, |editor, cx| editor.set_text("ONE", window, cx));
+            assert!(!panel.shows_progress(cx));
+            panel.search(SearchMode::OnType, cx);
+            assert!(!panel.shows_progress(cx), "typing delays the progress bar");
+            panel.search(SearchMode::Manual, cx);
+            assert!(panel.shows_progress(cx));
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| assert!(!panel.shows_progress(cx)));
     }
 
     #[gpui::test]

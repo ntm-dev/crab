@@ -26,8 +26,9 @@ use crate::process::{Child, Command, Stdio};
 use crate::{Harness, HarnessError, RunControls, SteerMessage};
 use catalog::{REASONING_LEVELS, sandbox_mode, sandbox_policy_value, static_models, to_effort};
 use normalize::{
-    ChildRoute, Phase, ReasoningStream, delta_text, item_id, item_type, notification_thread_id,
-    route_child_notification, turn_error_message, turn_id, usage_event,
+    ChildRoute, Phase, ReasoningStream, delta_text, item_id, item_type, limit_reset,
+    notification_thread_id, route_child_notification, turn_error_message, turn_id,
+    turn_interruption, usage_event,
 };
 
 pub fn resolve_codex_executable() -> Option<PathBuf> {
@@ -1146,6 +1147,7 @@ async fn run_session(session: Session) {
         .flatten()
         .is_some();
     let mut done_after_interrupt = false;
+    let mut limit_resets_at = None;
     let mut escalation: Option<tokio::task::JoinHandle<()>> = None;
 
     'main: loop {
@@ -1172,6 +1174,10 @@ async fn run_session(session: Session) {
                 }
                 match method.as_str() {
                     "turn/started" => router.note_started(turn_id(&params)),
+
+                    "account/rateLimits/updated" => {
+                        limit_resets_at = limit_reset(&params).or(limit_resets_at);
+                    }
 
                     "item/agentMessage/delta" => {
                         streamed_text.insert(item_id(&params));
@@ -1310,6 +1316,12 @@ async fn run_session(session: Session) {
                             DoneStatus::Completed
                         };
                         done_current = true;
+                        if status == DoneStatus::Errored
+                            && let Some(interruption) = turn_interruption(&params, limit_resets_at)
+                            && !send(&event_tx, AgentEvent::Interruption(interruption)).await
+                        {
+                            break 'main;
+                        }
                         if !send(
                             &event_tx,
                             AgentEvent::Done {
@@ -1358,6 +1370,8 @@ async fn run_session(session: Session) {
                         done_current = true;
                         if interrupted {
                             done_after_interrupt = true;
+                        } else if let Some(interruption) = turn_interruption(&params, limit_resets_at) {
+                            send_final(&event_tx, AgentEvent::Interruption(interruption)).await;
                         }
                         send_final(
                             &event_tx,

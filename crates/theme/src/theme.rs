@@ -22,7 +22,7 @@ mod styles;
 mod theme_settings_provider;
 mod ui_density;
 
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 use gpui::BorrowAppContext;
 use gpui::Global;
@@ -139,7 +139,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
             .unwrap()
     });
     let icon_theme = themes.default_icon_theme().unwrap();
-    cx.set_global(GlobalTheme { theme, icon_theme });
+    cx.set_global(GlobalTheme::new(theme, icon_theme));
 }
 
 /// Implementing this trait allows accessing the active theme.
@@ -316,9 +316,75 @@ pub fn deserialize_icon_theme(bytes: &[u8]) -> anyhow::Result<IconThemeFamilyCon
     Ok(icon_theme_family)
 }
 
+/// Returns the theme for the status bar during a debug session: everything that
+/// is drawn straight on the bar takes the one foreground color made for it.
+fn debugging_status_bar_theme(theme: &Theme) -> Theme {
+    let mut theme = theme.clone();
+
+    let colors = &mut theme.styles.colors;
+    let background = colors.status_bar_debugging_background;
+    let foreground = colors.status_bar_debugging_foreground;
+    colors.status_bar_background = background;
+    for color in [
+        &mut colors.text,
+        &mut colors.text_muted,
+        &mut colors.text_accent,
+        &mut colors.icon,
+        &mut colors.icon_muted,
+        &mut colors.icon_accent,
+    ] {
+        *color = foreground;
+    }
+    for color in [
+        &mut colors.text_placeholder,
+        &mut colors.text_disabled,
+        &mut colors.icon_placeholder,
+        &mut colors.icon_disabled,
+    ] {
+        *color = foreground.opacity(0.6);
+    }
+    for color in [
+        &mut colors.border,
+        &mut colors.border_variant,
+        &mut colors.ghost_element_active,
+        &mut colors.ghost_element_selected,
+    ] {
+        *color = foreground.opacity(0.25);
+    }
+    colors.ghost_element_hover = foreground.opacity(0.15);
+
+    let status = &mut theme.styles.status;
+    for color in [
+        &mut status.error,
+        &mut status.warning,
+        &mut status.info,
+        &mut status.hint,
+        &mut status.success,
+        &mut status.created,
+        &mut status.modified,
+        &mut status.deleted,
+        &mut status.conflict,
+    ] {
+        *color = foreground;
+    }
+
+    theme
+}
+
+/// The part of the window whose colors [`ActiveTheme::theme`] returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeScope {
+    /// The active theme as it is.
+    Window,
+    /// The status bar while a debug session is running.
+    DebuggingStatusBar,
+}
+
 /// The active theme.
 pub struct GlobalTheme {
     theme: Arc<Theme>,
+    debugging_status_bar_theme: Arc<Theme>,
+    scope: Cell<ThemeScope>,
     icon_theme: Arc<IconTheme>,
 }
 impl Global for GlobalTheme {}
@@ -326,12 +392,34 @@ impl Global for GlobalTheme {}
 impl GlobalTheme {
     /// Creates a new [`GlobalTheme`] with the given theme and icon theme.
     pub fn new(theme: Arc<Theme>, icon_theme: Arc<IconTheme>) -> Self {
-        Self { theme, icon_theme }
+        Self {
+            debugging_status_bar_theme: Arc::new(debugging_status_bar_theme(&theme)),
+            scope: Cell::new(ThemeScope::Window),
+            theme,
+            icon_theme,
+        }
     }
 
     /// Updates the active theme.
     pub fn update_theme(cx: &mut App, theme: Arc<Theme>) {
-        cx.update_global::<Self, _>(|this, _| this.theme = theme);
+        cx.update_global::<Self, _>(|this, _| {
+            this.debugging_status_bar_theme = Arc::new(debugging_status_bar_theme(&theme));
+            this.theme = theme;
+        });
+    }
+
+    /// Runs `draw` with the colors of the given scope. Views read the theme
+    /// while they are drawn, so this recolors them without telling each one.
+    pub fn with_scope<R>(scope: ThemeScope, cx: &mut App, draw: impl FnOnce(&mut App) -> R) -> R {
+        let Some(previous) = cx
+            .try_global::<Self>()
+            .map(|this| this.scope.replace(scope))
+        else {
+            return draw(cx);
+        };
+        let result = draw(cx);
+        cx.global::<Self>().scope.set(previous);
+        result
     }
 
     /// Updates the active icon theme.
@@ -341,7 +429,11 @@ impl GlobalTheme {
 
     /// Returns the active theme.
     pub fn theme(cx: &App) -> &Arc<Theme> {
-        &cx.global::<Self>().theme
+        let this = cx.global::<Self>();
+        match this.scope.get() {
+            ThemeScope::Window => &this.theme,
+            ThemeScope::DebuggingStatusBar => &this.debugging_status_bar_theme,
+        }
     }
 
     /// Returns the active icon theme.

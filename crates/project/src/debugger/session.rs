@@ -145,6 +145,17 @@ pub struct Watcher {
     pub presentation_hint: Option<VariablePresentationHint>,
 }
 
+impl Watcher {
+    fn unavailable(expression: SharedString, reason: SharedString) -> Self {
+        Self {
+            expression,
+            value: reason,
+            variables_reference: 0,
+            presentation_hint: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DataBreakpointState {
     pub dap: dap::DataBreakpoint,
@@ -706,7 +717,7 @@ pub struct Session {
     parent_session: Option<Entity<Session>>,
     output_token: OutputToken,
     output: Box<circular_buffer::CircularBuffer<MAX_TRACKED_OUTPUT_EVENTS, dap::OutputEvent>>,
-    watchers: HashMap<SharedString, Watcher>,
+    watchers: IndexMap<SharedString, Watcher>,
     is_session_terminated: bool,
     requests: TypeIdHashMap<HashMap<RequestSlot, Shared<Task<Option<()>>>>>,
     pub(crate) breakpoint_store: Entity<BreakpointStore>,
@@ -802,6 +813,8 @@ pub enum SessionEvent {
     StackTrace,
     Variables,
     Watchers,
+    WatchAdded(SharedString),
+    WatchRemoved(SharedString),
     Threads,
     InvalidateInlineValue,
     CapabilitiesLoaded,
@@ -877,7 +890,7 @@ impl Session {
                 child_session_ids: HashSet::default(),
                 parent_session,
                 capabilities: Capabilities::default(),
-                watchers: HashMap::default(),
+                watchers: IndexMap::default(),
                 output_token: OutputToken(0),
                 output: circular_buffer::CircularBuffer::boxed(),
                 requests: Default::default(),
@@ -1060,6 +1073,7 @@ impl Session {
                     .await
                     .ok();
             }
+            client.kill();
         })
     }
 
@@ -1518,6 +1532,8 @@ impl Session {
                 .filter(|_| !event.preserve_focus_hint.unwrap_or(false)),
         ));
         cx.emit(SessionEvent::InvalidateInlineValue);
+        // Otherwise the request waits until the debugger UI is drawn, which delays every step.
+        self.threads(cx);
         cx.notify();
     }
 
@@ -2656,11 +2672,41 @@ impl Session {
             .collect()
     }
 
-    pub fn watchers(&self) -> &HashMap<SharedString, Watcher> {
+    pub fn watchers(&self) -> &IndexMap<SharedString, Watcher> {
         &self.watchers
     }
 
+    /// Adds expressions that were watched before this session, without values.
+    pub fn restore_watchers(
+        &mut self,
+        expressions: impl IntoIterator<Item = SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        for expression in expressions {
+            self.watchers
+                .entry(expression.clone())
+                .or_insert_with(|| Watcher::unavailable(expression, t!("not available")));
+        }
+        cx.emit(SessionEvent::Watchers);
+    }
+
+    /// Adds an expression to watch. Without a frame it has no value until the
+    /// next refresh.
     pub fn add_watcher(
+        &mut self,
+        expression: SharedString,
+        frame_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.restore_watchers([expression.clone()], cx);
+        cx.emit(SessionEvent::WatchAdded(expression.clone()));
+        match frame_id {
+            Some(frame_id) => self.evaluate_watcher(expression, frame_id, cx),
+            None => Task::ready(Ok(())),
+        }
+    }
+
+    fn evaluate_watcher(
         &mut self,
         expression: SharedString,
         frame_id: u64,
@@ -2674,33 +2720,39 @@ impl Session {
         });
 
         cx.spawn(async move |this, cx| {
-            let response = request.await?;
+            let response = request.await;
 
             this.update(cx, |session, cx| {
-                session.watchers.insert(
-                    expression.clone(),
-                    Watcher {
+                // The watch may have been removed in the meantime.
+                let Some(watcher) = session.watchers.get_mut(&expression) else {
+                    return;
+                };
+                *watcher = match response {
+                    Ok(response) => Watcher {
                         expression,
                         value: response.result.into(),
                         variables_reference: response.variables_reference,
                         presentation_hint: response.presentation_hint,
                     },
-                );
+                    Err(error) => Watcher::unavailable(expression, error.to_string().into()),
+                };
                 cx.emit(SessionEvent::Watchers);
             })
         })
     }
 
     pub fn refresh_watchers(&mut self, frame_id: u64, cx: &mut Context<Self>) {
-        let watches = self.watchers.clone();
-        for (_, watch) in watches.into_iter() {
-            self.add_watcher(watch.expression.clone(), frame_id, cx)
-                .detach();
+        let expressions = self.watchers.keys().cloned().collect::<Vec<_>>();
+        for expression in expressions {
+            self.evaluate_watcher(expression, frame_id, cx)
+                .detach_and_log_err(cx);
         }
     }
 
-    pub fn remove_watcher(&mut self, expression: SharedString) {
-        self.watchers.remove(&expression);
+    pub fn remove_watcher(&mut self, expression: SharedString, cx: &mut Context<Self>) {
+        self.watchers.shift_remove(&expression);
+        cx.emit(SessionEvent::Watchers);
+        cx.emit(SessionEvent::WatchRemoved(expression));
     }
 
     pub fn variables(

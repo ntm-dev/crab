@@ -130,6 +130,28 @@ pub trait Harness: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// When a saved chat last changed and how long it is, which tells whether to read it again.
+    async fn external_stamp(
+        &self,
+        _cwd: &std::path::Path,
+        _session_id: &str,
+    ) -> Option<(std::time::SystemTime, u64)> {
+        None
+    }
+
+    /// The chats going on right now, in any folder, whoever started them.
+    async fn running_sessions(&self) -> Result<Vec<RunningSession>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    /// Ends one of [`Self::running_sessions`] and returns once it is gone. One that is gone
+    /// already is no error.
+    async fn end_running_session(&self, _session_id: &str) -> Result<(), HarnessError> {
+        Err(HarnessError::Protocol(
+            "this agent's running chats can't be ended".into(),
+        ))
+    }
+
     /// Whether [`Self::delete_saved_session`] works for this agent.
     fn deletes_saved_sessions(&self) -> bool {
         false

@@ -17,6 +17,8 @@ use crate::HarnessError;
 use crate::process::{Child, Command, Stdio};
 
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How many messages of a saved chat 2.x is asked for at once.
+const SAVED_MESSAGES_PAGE: usize = 100;
 pub(super) const STARTUP_TIMEOUT_ENV: &str = "CRAB_OPENCODE_STARTUP_TIMEOUT_SECS";
 const SERVER_USERNAME: &str = "opencode";
 const HEALTH_POLL: Duration = Duration::from_millis(150);
@@ -85,6 +87,13 @@ pub(super) fn http_client() -> Result<reqwest::Client, HarnessError> {
         .map_err(|error| HarnessError::Protocol(format!("opencode HTTP client: {error}")))
 }
 
+fn basic_auth(password: &str) -> String {
+    use base64::Engine as _;
+    let credentials =
+        base64::engine::general_purpose::STANDARD.encode(format!("{SERVER_USERNAME}:{password}"));
+    format!("Basic {credentials}")
+}
+
 fn free_localhost_port() -> Option<u16> {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
@@ -114,6 +123,15 @@ impl Server {
             protocol: tokio::sync::OnceCell::new(),
             version: OnceLock::new(),
             mcp_servers: OnceLock::new(),
+        })
+    }
+
+    /// The background service of OpenCode 2.x at `base`.
+    pub(super) fn service(base: String, password: Option<&str>) -> Result<Self, HarnessError> {
+        Ok(Self {
+            auth: password.map(basic_auth),
+            protocol: tokio::sync::OnceCell::new_with(Some(Protocol::V2)),
+            ..Self::attached(base)?
         })
     }
 
@@ -238,16 +256,10 @@ impl Server {
             })
         });
 
-        use base64::Engine as _;
-        let auth = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD
-                .encode(format!("{SERVER_USERNAME}:{password}"))
-        );
         let mut server = Self {
             child: Some(child),
             base: format!("http://127.0.0.1:{port}"),
-            auth: Some(auth),
+            auth: Some(basic_auth(&password)),
             client: http_client()?,
             stderr_tail,
             protocol: tokio::sync::OnceCell::new(),
@@ -596,7 +608,31 @@ impl Server {
                 self.get_json(&format!("/session/{session_id}/message"), directory)
                     .await?,
             )),
-            Protocol::V2 => Ok(None),
+            Protocol::V2 => {
+                let mut messages = Vec::new();
+                let mut query = "order=asc".to_owned();
+                loop {
+                    let path = format!(
+                        "/api/session/{session_id}/message?{query}&limit={SAVED_MESSAGES_PAGE}"
+                    );
+                    let page = self.get_json(&path, directory).await?;
+                    let next = page.pointer("/cursor/next").and_then(Value::as_str);
+                    let next = next.map(|next| format!("cursor={next}"));
+                    let page = page.get("data").and_then(Value::as_array);
+                    let Some(page) = page.filter(|page| !page.is_empty()) else {
+                        break;
+                    };
+                    messages.extend(
+                        page.iter()
+                            .filter_map(|message| super::v2::saved_message(session_id, message)),
+                    );
+                    match next {
+                        Some(next) if next != query => query = next,
+                        _ => break,
+                    }
+                }
+                Ok(Some(Value::Array(messages)))
+            }
         }
     }
 

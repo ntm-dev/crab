@@ -7772,7 +7772,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn chat_section() -> [SettingsPageItem; 10] {
+    fn chat_section() -> [SettingsPageItem; 12] {
         [
             SettingsPageItem::SectionHeader(n!("Chat")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -7922,6 +7922,54 @@ fn agent_chat_page() -> SettingsPage {
                             .agent_chat
                             .get_or_insert_default()
                             .clean_up_workflow_worktrees = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Continue Paused Workflows"),
+                description: n!(
+                    "Go on by itself with a workflow that was paused because the agent's usage limit was used up or its service could not be reached: when the limit resets, or after a few minutes. When off, a paused workflow waits until you click Continue."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.resume_paused_workflows"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .resume_paused_workflows
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .resume_paused_workflows = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Show Sessions Outside Crab"),
+                description: n!(
+                    "List the Claude Code and OpenCode 2 sessions running outside Crab, such as in a terminal, with the chats of their project. You can read along, and continue one in Crab."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.show_outside_sessions"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .show_outside_sessions
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .show_outside_sessions = value;
                     },
                 }),
                 metadata: None,

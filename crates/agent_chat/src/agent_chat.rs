@@ -25,6 +25,8 @@ mod workflow_run;
 mod workflow_sessions;
 mod workflow_worktrees;
 
+mod outside_sessions;
+
 pub use activity::{
     ActivityFeed, ActivityFile, ActivityStep, AgentActivity, AgentState, Artifact, StepDetail,
     StepKind, chat_activity,
@@ -40,13 +42,14 @@ pub use commit_message::{
 pub use workflow_api::{
     ChangedFile, DiagramRuns, FileStatus, PastRun, RunHandle, WorkflowAgent, WorkflowChoice,
     WorkflowModel,
-    WorkflowOption, delete_runs_of_diagram, delete_scratchpad, diagram_is_running, load_workflow_models, observe_live_runs,
+    WorkflowOption, continue_paused_run, delete_runs_of_diagram, delete_scratchpad, diagram_is_running, load_workflow_models, observe_live_runs,
     observe_workflow_agents, open_chat_by_id, open_chat_with_prompt,
     open_task_chat, open_task_file_diff, open_task_terminal, run_changed_files, run_diagram,
     run_for_diagram, run_loaded_workflow,
     runs_of_diagram, runs_of_diagrams, task_changed_files, workflow_agent_ids, workflow_agents,
     live_run_of_diagram, why_not_run,
 };
+pub use workflow_run::{pause_label, watch_paused_workflows};
 
 use command_palette_hooks::CommandPaletteFilter;
 use futures::FutureExt as _;

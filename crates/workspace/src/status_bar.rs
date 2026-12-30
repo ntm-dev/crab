@@ -1,12 +1,13 @@
 use crate::{ItemHandle, MultiWorkspace, Pane};
 use gpui::{
-    AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, IntoElement, ParentElement,
-    Render, Role, SharedString, Styled, Subscription, WeakEntity, Window,
+    AnyElement, AnyView, App, Bounds, Context, Decorations, Element, ElementId, Entity,
+    FocusHandle, Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
+    ParentElement, Pixels, Render, Role, SharedString, Styled, Subscription, WeakEntity, Window,
 };
 use i18n::t;
 use settings::{SettingsContent, update_settings_file};
 use std::{any::TypeId, sync::Arc};
-use theme::CLIENT_SIDE_DECORATION_ROUNDING;
+use theme::{CLIENT_SIDE_DECORATION_ROUNDING, GlobalTheme, ThemeScope};
 use ui::{ContextMenu, IconPosition, prelude::*, right_click_menu};
 
 /// Describes how a status-bar item can be hidden by the user.
@@ -74,7 +75,74 @@ pub struct StatusBar {
     active_pane: Entity<Pane>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     focus_handle: FocusHandle,
+    is_debugging: bool,
     _observe_active_pane: Subscription,
+}
+
+/// Draws its child with the colors of the given part of the window.
+struct ThemeScoped {
+    scope: ThemeScope,
+    child: AnyElement,
+}
+
+impl IntoElement for ThemeScoped {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ThemeScoped {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout_id =
+            GlobalTheme::with_scope(self.scope, cx, |cx| self.child.request_layout(window, cx));
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        GlobalTheme::with_scope(self.scope, cx, |cx| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        GlobalTheme::with_scope(self.scope, cx, |cx| self.child.paint(window, cx));
+    }
 }
 
 impl Focusable for StatusBar {
@@ -85,7 +153,17 @@ impl Focusable for StatusBar {
 
 impl Render for StatusBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
+        let colors = cx.theme().colors();
+        let (scope, background) = if self.is_debugging {
+            (
+                ThemeScope::DebuggingStatusBar,
+                colors.status_bar_debugging_background,
+            )
+        } else {
+            (ThemeScope::Window, colors.status_bar_background)
+        };
+
+        let bar = h_flex()
             .id("status-bar")
             .track_focus(&self.focus_handle)
             .key_context("StatusBar")
@@ -122,7 +200,7 @@ impl Render for StatusBar {
             .h(ui::scaled_px(28.))
             .flex_none()
             .px(DynamicSpacing::Base04.rems(cx))
-            .bg(cx.theme().colors().status_bar_background)
+            .bg(background)
             .map(|el| match window.window_decorations() {
                 Decorations::Server => el,
                 Decorations::Client { tiling, .. } => el
@@ -146,10 +224,15 @@ impl Render for StatusBar {
                         if needs_gap_fix { px(-1.) } else { px(0.) }
                     })
                     .border_b(px(1.0))
-                    .border_color(cx.theme().colors().status_bar_background),
+                    .border_color(background),
             })
             .child(self.render_left_tools(cx))
-            .child(self.render_right_tools(cx))
+            .child(self.render_right_tools(cx));
+
+        ThemeScoped {
+            scope,
+            child: bar.into_any_element(),
+        }
     }
 }
 
@@ -226,12 +309,20 @@ impl StatusBar {
             active_pane: active_pane.clone(),
             multi_workspace,
             focus_handle: cx.focus_handle(),
+            is_debugging: false,
             _observe_active_pane: cx.observe_in(active_pane, window, |this, _, window, cx| {
                 this.update_active_pane_item(window, cx)
             }),
         };
         this.update_active_pane_item(window, cx);
         this
+    }
+
+    pub fn set_debugging(&mut self, is_debugging: bool, cx: &mut Context<Self>) {
+        if self.is_debugging != is_debugging {
+            self.is_debugging = is_debugging;
+            cx.notify();
+        }
     }
 
     pub fn set_multi_workspace(

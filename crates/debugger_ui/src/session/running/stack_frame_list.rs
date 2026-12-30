@@ -105,6 +105,10 @@ impl StackFrameList {
         let _subscription =
             cx.subscribe_in(&session, window, |this, _, event, window, cx| match event {
                 SessionEvent::Threads => {
+                    // Request the frames now: a spawned refresh can sit behind a slow draw.
+                    if let Err(error) = this.stack_frames(cx) {
+                        log::error!("Failed to request the stack frames: {error:#}");
+                    }
                     this.schedule_refresh(false, window, cx);
                 }
                 SessionEvent::Stopped(..)

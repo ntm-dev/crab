@@ -6,6 +6,7 @@ use gpui::{
     LayoutId, ManagedView, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Window,
     anchored, deferred, div, px,
 };
+use theme::{GlobalTheme, ThemeScope};
 
 pub struct RightClickMenu<M: ManagedView> {
     id: ElementId,
@@ -163,7 +164,9 @@ impl<M: ManagedView> Element for RightClickMenu<M> {
                         .with_priority(1)
                         .into_any();
 
-                    menu_layout_id = Some(element.request_layout(window, cx));
+                    menu_layout_id = Some(GlobalTheme::with_scope(ThemeScope::Window, cx, |cx| {
+                        element.request_layout(window, cx)
+                    }));
                     element
                 });
 

@@ -541,6 +541,27 @@ async fn turn_failed_maps_to_errored_done() {
 }
 
 #[tokio::test]
+async fn a_used_up_limit_is_reported_right_before_done() {
+    let (controls, _steer, _token) = controls("Yes");
+    let events = run_to_end(&harness(), request("scenario:usage-limit"), controls).await;
+    let done = events
+        .iter()
+        .position(|event| matches!(event, AgentEvent::Done { .. }))
+        .expect("the turn ends");
+    assert!(matches!(
+        &events[done],
+        AgentEvent::Done { status: DoneStatus::Errored, error: Some(error), .. } if error == "limit reached"
+    ));
+    assert_eq!(
+        events[done - 1],
+        AgentEvent::Interruption(agent_harness::Interruption {
+            cause: agent_harness::InterruptionCause::UsageLimit,
+            resets_at: Some(1_900_000_000),
+        })
+    );
+}
+
+#[tokio::test]
 async fn resume_falls_back_to_fresh_thread() {
     let (controls, _steer, _token) = controls("Yes");
     let mut req = request("scenario:resumed");

@@ -2,6 +2,7 @@
 
 mod discovery;
 mod feed;
+mod running;
 mod server;
 #[cfg(test)]
 mod tests;
@@ -20,8 +21,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
-    AgentEvent, DoneStatus, ExternalSession, HarnessId, Model, PermissionMode, ReasoningLevel,
-    RunRequest, Skill, SkillRef, SlashCommand, SteeringMode, UserInputAnswer, UserInputQuestion,
+    AgentEvent, DoneStatus, ExternalSession, HarnessId, Interruption, Model, PermissionMode,
+    ReasoningLevel, RunRequest, Skill, SkillRef, SlashCommand, SteeringMode, UserInputAnswer,
+    UserInputQuestion,
 };
 use crate::{Harness, HarnessError, RunControls};
 use discovery::{
@@ -30,7 +32,8 @@ use discovery::{
 };
 use feed::{
     ChildRun, PendingSpawn, SessionFeed, bind_child, context_usage_event, generated_title,
-    map_questions, part_delta_events, part_snapshot_events, tag, task_completion,
+    interruption, map_questions, part_delta_events, part_snapshot_events, retry_interruption, tag,
+    task_completion,
 };
 use server::{BusMessage, Protocol, Server, ServerVersion, bus_task, post_error_message};
 
@@ -349,6 +352,8 @@ struct CachedCommands {
 pub struct OpencodeHarness {
     executable: Option<PathBuf>,
     base_url: Option<String>,
+    /// Where OpenCode's background service is registered.
+    state_dir: Option<PathBuf>,
     interrupt_grace: Duration,
     kill_grace: Duration,
     startup_timeout: Duration,
@@ -362,6 +367,7 @@ impl Default for OpencodeHarness {
         Self {
             executable: None,
             base_url: None,
+            state_dir: running::state_dir(),
             interrupt_grace: Duration::from_secs(2),
             kill_grace: Duration::from_secs(3),
             startup_timeout: startup_timeout(),
@@ -384,6 +390,13 @@ impl OpencodeHarness {
     /// Drives an already running server instead of spawning one, without authentication.
     pub fn with_base_url(mut self, base: impl Into<String>) -> Self {
         self.base_url = Some(base.into());
+        self.state_dir = None;
+        self
+    }
+
+    /// Looks for OpenCode's background service in `path` rather than where OpenCode keeps its state.
+    pub fn with_state_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(path.into());
         self
     }
 
@@ -572,6 +585,11 @@ impl Harness for OpencodeHarness {
         cwd: &Path,
         session_id: &str,
     ) -> Result<Vec<AgentEvent>, HarnessError> {
+        if let Some(state_dir) = &self.state_dir
+            && let Some(events) = running::history(state_dir, session_id).await
+        {
+            return Ok(events);
+        }
         let directory = utf8_directory(cwd)?;
         let mut server = self.boot(directory)?.await?;
         let result = server.saved_messages(session_id, directory).await;
@@ -583,6 +601,28 @@ impl Harness for OpencodeHarness {
                     n!("This OpenCode version can't share its saved chats.").into(),
                 )
             })
+    }
+
+    async fn external_stamp(
+        &self,
+        _cwd: &Path,
+        session_id: &str,
+    ) -> Option<(std::time::SystemTime, u64)> {
+        running::stamp(self.state_dir.as_deref()?, session_id).await
+    }
+
+    async fn running_sessions(&self) -> Result<Vec<crate::RunningSession>, HarnessError> {
+        match &self.state_dir {
+            Some(state_dir) => running::list(state_dir).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    async fn end_running_session(&self, session_id: &str) -> Result<(), HarnessError> {
+        match &self.state_dir {
+            Some(state_dir) => running::end(state_dir, session_id).await,
+            None => Ok(()),
+        }
     }
 
     fn deletes_saved_sessions(&self) -> bool {
@@ -709,6 +749,9 @@ struct TurnState {
     saw_activity: bool,
     saw_content: bool,
     error: Option<String>,
+    /// Why opencode gave up, if the chat can go on from there. Then the turn failed even when it
+    /// had said something before.
+    interruption: Option<Interruption>,
     retry_reported: bool,
     aborted_for_retry: bool,
     stall_deadline: Option<tokio::time::Instant>,
@@ -728,6 +771,7 @@ impl TurnState {
             saw_activity: false,
             saw_content: false,
             error: None,
+            interruption: None,
             retry_reported: false,
             aborted_for_retry: false,
             stall_deadline: stall.map(|bound| tokio::time::Instant::now() + bound),
@@ -1314,7 +1358,10 @@ async fn run_session(session: Session) {
                 break $label;
             }
             let errored = turn.aborted_for_retry
-                || (turn.error.is_some() && !turn.saw_content);
+                || (turn.error.is_some() && (!turn.saw_content || turn.interruption.is_some()));
+            if errored && let Some(interruption) = turn.interruption {
+                send_final(&event_tx, AgentEvent::Interruption(interruption)).await;
+            }
             if errored || !steering_open {
                 finish!(
                     if errored { DoneStatus::Errored } else { DoneStatus::Completed },
@@ -2042,6 +2089,8 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
                         .unwrap_or_else(|| t!("provider error").to_string());
                     if attempt >= RETRY_ABORT_ATTEMPT && !turn.aborted_for_retry {
                         turn.aborted_for_retry = true;
+                        turn.interruption =
+                            Some(retry_interruption(status, chrono::Utc::now().timestamp()));
                         turn.error = Some(
                             t!(
                                 "the provider kept failing after {attempt} attempts: {message}",
@@ -2110,6 +2159,9 @@ async fn handle_bus_event(context: BusContext<'_>) -> BusOutcome {
             });
             if kind == "session.error" {
                 turn.error = Some(message.clone());
+                // Of the two reports of one failure, only one may say what kind it was.
+                turn.interruption = interruption(error, chrono::Utc::now().timestamp())
+                    .or(turn.interruption.filter(|_| duplicate));
             }
             if !duplicate && !send(event_tx, AgentEvent::Error { message }).await {
                 return BusOutcome::ConsumerGone;
@@ -2509,6 +2561,9 @@ fn mark_content(turn: &mut TurnState, events: &[AgentEvent]) {
         })
     {
         turn.saw_content = true;
+        if !turn.aborted_for_retry {
+            turn.interruption = None;
+        }
     }
 }
 

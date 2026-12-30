@@ -16,7 +16,7 @@ use crate::{
         CONTROL_SEPARATOR_WIDTH, INSPECTOR_FIELD_CORNER_RADIUS, INSPECTOR_FIELD_PADDING,
         INSPECTOR_PADDING, Palette,
     },
-    view::{DiagramView, NodeStatus},
+    view::{DiagramView, NodeStatus, display_title},
 };
 use agent_chat::{PastRun, RunHandle};
 use gpui::{App, Context, ScrollHandle, Window};
@@ -25,6 +25,7 @@ use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, Mark
 use orchestrator::{Diagram, Run, Status};
 use std::time::SystemTime;
 use ui::{ListItem, Tooltip, WithScrollbar, prelude::*};
+use util::ResultExt as _;
 
 /// The width of the list's scrollbar track (a 6 px thumb and 4 px around it), kept free of rows.
 pub(crate) const SCROLLBAR_ROOM: f32 = 14.;
@@ -114,13 +115,24 @@ fn run_detail(run: &Run, live: bool) -> String {
     if !run.is_finished() {
         detail.push_str(" · ");
         // Not finished and not going on: Crab closed while it ran.
-        detail.push_str(&if live {
+        detail.push_str(&if is_held_up(run) {
+            t!("Paused")
+        } else if live {
             t!("Running now")
         } else {
             t!("Interrupted")
         });
     }
     detail
+}
+
+/// Whether tasks of `run` are paused and none runs.
+pub(crate) fn is_held_up(run: &Run) -> bool {
+    !run.paused().is_empty()
+        && !run
+            .states
+            .values()
+            .any(|state| state.status == Status::Running)
 }
 
 /// The tasks of `run` its stop cut short.
@@ -325,6 +337,89 @@ impl DiagramView {
                         .child(back),
                 ),
         )
+    }
+
+    /// The strip under the toolbar while tasks of the diagram's run are paused: why, when they go
+    /// on, and a button to have them go on now.
+    pub(crate) fn render_pause_banner(
+        &self,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.viewing() {
+            return None;
+        }
+        let handle = self.run_handle()?;
+        let paused = handle.run(cx).paused();
+        let (first, pause) = paused.first()?;
+        let title = self
+            .canvas_nodes()
+            .find(|node| node.id == *first)
+            .map_or_else(|| first.to_string().into(), |node| display_title(&node.title));
+        let line = if paused.len() == 1 {
+            t!("\"{node}\" is paused.", node = title)
+        } else {
+            t!("{count} tasks are paused.", count = paused.len())
+        };
+        let reason = agent_chat::pause_label(pause, cx);
+        let message = SharedString::from(pause.message.clone());
+        Some(
+            h_flex()
+                .debug_selector(|| "diagram-paused".into())
+                .occlude()
+                .p(px(INSPECTOR_PADDING))
+                .gap(px(INSPECTOR_PADDING))
+                .bg(palette
+                    .controls_background
+                    .blend(cx.theme().status().warning_background))
+                .border(px(CONTROL_SEPARATOR_WIDTH))
+                .border_color(cx.theme().status().warning_border)
+                .child(
+                    Icon::new(IconName::Warning)
+                        .size(IconSize::Small)
+                        .color(Color::Warning),
+                )
+                .child(
+                    div()
+                        .id("diagram-paused-reason")
+                        .flex_1()
+                        .min_w_0()
+                        .child(Label::new(format!("{line} {reason}")).size(LabelSize::Small))
+                        .when(!message.is_empty(), |reason| {
+                            reason.tooltip(Tooltip::text(message))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "diagram-continue-run".into())
+                        .child(
+                            Button::new("diagram-continue-run", t!("Continue"))
+                                .label_size(LabelSize::Small)
+                                .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::Small))
+                                .style(ButtonStyle::Filled)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.continue_paused_run(window, cx)
+                                })),
+                        ),
+                ),
+        )
+    }
+
+    fn continue_paused_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(handle), Some(workspace)) = (self.run_handle().cloned(), self.workspace.clone())
+        else {
+            return;
+        };
+        let starter = self.run_starter();
+        // Deferred: carrying out a saved run again changes this view while it is being updated.
+        window.defer(cx, move |_, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    starter.continue_paused(workspace, &handle, cx)
+                })
+                .log_err();
+        });
     }
 
     /// The inspector of the selected node while a past run is looked at, or of a node the run's
@@ -747,6 +842,10 @@ impl DiagramView {
         let text = match status {
             NodeStatus::Done => state.result.as_ref().map(|result| result.summary.clone()),
             NodeStatus::Failed => state.error.clone(),
+            NodeStatus::Paused => state
+                .pause
+                .as_ref()
+                .map(|pause| format!("{}\n\n{}", agent_chat::pause_label(pause, cx), pause.message)),
             _ => None,
         }?;
         let has_chat = state.chat.is_some();
@@ -1143,6 +1242,34 @@ mod tests {
         assert_eq!(titles(cx).len(), 4);
         drop(view);
         drop(directory);
+    }
+
+    #[gpui::test]
+    async fn a_paused_run_says_why_and_offers_to_go_on(cx: &mut TestAppContext) {
+        init(cx);
+        let (_directory, store) = saved(&runnable());
+        let (view, cx) = cx.add_window_view(|_, cx| DiagramView::new(runnable(), store, cx));
+        let mut run = past_run(Status::Paused, "");
+        run.states.get_mut("plan").unwrap().pause = Some(orchestrator::Pause {
+            cause: orchestrator::PauseCause::UsageLimit,
+            message: "limit reached".into(),
+            resume_at: None,
+            conflicted: Vec::new(),
+        });
+        let handle = RunHandle::from_saved_at(run, PathBuf::from("/runs/paused.json"));
+        view.update(cx, |view, cx| view.show_run(handle, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-paused").is_some());
+        assert!(cx.debug_bounds("diagram-continue-run").is_some());
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.node_run("plan", cx).map(|run| run.status)),
+            Some(NodeStatus::Paused)
+        );
+
+        let done = past(Status::Done, "Wrote the plan.", "latest", 60).handle;
+        view.update(cx, |view, cx| view.show_run(done, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diagram-paused").is_none());
     }
 
     #[gpui::test]

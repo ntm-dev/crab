@@ -2,6 +2,7 @@ pub mod catalog;
 mod discovery;
 mod history;
 mod normalize;
+mod running;
 mod wire;
 
 use std::collections::HashSet;
@@ -635,6 +636,40 @@ impl Harness for ClaudeHarness {
         tokio::task::spawn_blocking(move || history::read_history(&config_dir, &cwd, &session_id))
             .await
             .map_err(|error| HarnessError::Protocol(error.to_string()))?
+    }
+
+    async fn external_stamp(
+        &self,
+        cwd: &std::path::Path,
+        session_id: &str,
+    ) -> Option<(std::time::SystemTime, u64)> {
+        let path = history::session_file(&self.config_dir(), cwd, session_id)?;
+        let metadata = tokio::fs::metadata(path).await.ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    }
+
+    async fn running_sessions(&self) -> Result<Vec<crate::RunningSession>, HarnessError> {
+        let sessions = running::list(&self.resolve_executable()?).await?;
+        let config_dir = self.config_dir();
+        let titles = self.titles.clone();
+        // One nobody wrote to yet has no title, and nothing to read. So do the ones other tools
+        // start for a moment without keeping a chat.
+        tokio::task::spawn_blocking(move || {
+            sessions
+                .into_iter()
+                .filter_map(|session| {
+                    let path = history::session_file(&config_dir, &session.cwd, &session.id)?;
+                    let title = titles.title(&path)?;
+                    Some(crate::RunningSession { title, ..session })
+                })
+                .collect()
+        })
+        .await
+        .map_err(|error| HarnessError::Protocol(error.to_string()))
+    }
+
+    async fn end_running_session(&self, session_id: &str) -> Result<(), HarnessError> {
+        running::end(&self.resolve_executable()?, session_id).await
     }
 
     fn deletes_saved_sessions(&self) -> bool {

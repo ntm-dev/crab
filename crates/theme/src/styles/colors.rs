@@ -127,6 +127,10 @@ pub struct ThemeColors {
     // UI Elements
     // ===
     pub status_bar_background: Hsla,
+    /// Background of the status bar while a debug session is running.
+    pub status_bar_debugging_background: Hsla,
+    /// Color of the text and icons in the status bar while a debug session is running.
+    pub status_bar_debugging_foreground: Hsla,
     pub title_bar_background: Hsla,
     pub title_bar_inactive_background: Hsla,
     pub toolbar_background: Hsla,

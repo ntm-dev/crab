@@ -100,7 +100,7 @@ impl SerializableItem for ChatView {
         _closing: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        if self.is_subagent() {
+        if self.is_subagent() || self.is_outside(cx) {
             return None;
         }
         let workspace_id = workspace.database_id()?;

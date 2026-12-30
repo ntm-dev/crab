@@ -41,6 +41,8 @@
         "icon.placeholder": "#989898",
         "icon.accent": "#4daafc",
         "status_bar.background": "#222223",
+        "status_bar.debugging.background": "#b084eb",
+        "status_bar.debugging.foreground": "#e6e6e6",
         "title_bar.background": "#242526",
         "title_bar.inactive_background": "#242526",
         "toolbar.background": "#292a2b",
@@ -296,6 +298,64 @@
           },
           "variable.special": {
             "color": "#FF9AC1"
+          },
+          "variable.builtin": {
+            "color": "#FF9AC1"
+          },
+          "constructor": {
+            "color": "#FFCC95"
+          },
+          "namespace": {
+            "color": "#FFCC95"
+          },
+          "module": {
+            "color": "#FFCC95"
+          },
+          "type.class.inheritance": {
+            "color": "#FF9AC1"
+          },
+          "keyword.function": {
+            "color": "#FFB86C"
+          },
+          "keyword.modifier": {
+            "color": "#FFB86C"
+          },
+          "keyword.operator": {
+            "color": "#FFCC95"
+          },
+          "keyword.operator.regex": {
+            "color": "#FF75B5"
+          },
+          "storageclass": {
+            "color": "#FFB86C"
+          },
+          "lifetime": {
+            "color": "#19f9d8",
+            "font_style": "italic"
+          },
+          "preproc": {
+            "color": "#FF75B5"
+          },
+          "label": {
+            "color": "#E6E6E6"
+          },
+          "embedded": {
+            "color": "#E6E6E6"
+          },
+          "selector": {
+            "color": "#FFB86C"
+          },
+          "selector.pseudo": {
+            "color": "#FFB86C"
+          },
+          "diff.plus": {
+            "color": "#19f9d8"
+          },
+          "diff.minus": {
+            "color": "#FF2C6D"
+          },
+          "diff.delta": {
+            "color": "#FF75B5"
           }
         }
       }

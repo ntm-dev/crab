@@ -1,4 +1,7 @@
-use crate::{AgentEvent, DoneStatus, ExternalSession, TodoItem, TodoStatus, ToolCall};
+use crate::{
+    AgentEvent, DoneStatus, ExternalSession, Interruption, InterruptionCause, TodoItem, TodoStatus,
+    ToolCall,
+};
 use i18n::{SharedString, t};
 use serde_json::Value;
 
@@ -105,6 +108,66 @@ pub(crate) fn turn_error_message(params: &Value) -> Option<String> {
             let msg = str_field(e, &["message"]);
             if msg.is_empty() { e.to_string() } else { msg }
         })
+}
+
+/// Why the turn that ended with `params` was cut off, if it can go on from there. `resets_at` is
+/// when the usage limit resets, from [`limit_reset`].
+pub(crate) fn turn_interruption(params: &Value, resets_at: Option<i64>) -> Option<Interruption> {
+    let info = field(
+        params.pointer("/turn/error")?,
+        &["codexErrorInfo", "codex_error_info"],
+    )?;
+    // A code by itself, or one with details as its only key.
+    let (code, details) = match info {
+        Value::String(code) => (code.as_str(), None),
+        Value::Object(object) => object
+            .iter()
+            .next()
+            .map(|(code, details)| (code.as_str(), Some(details)))?,
+        _ => return None,
+    };
+    let cause = match code {
+        "usageLimitExceeded" => InterruptionCause::UsageLimit,
+        "apiKeySpendLimitExceeded"
+        | "projectSpendLimitExceeded"
+        | "organizationSpendLimitExceeded"
+        | "gatewaySpendLimitExceeded" => InterruptionCause::Billing,
+        "rateLimitExceeded" | "serverOverloaded" | "flexUnavailable" | "internalServerError" => {
+            InterruptionCause::Unavailable
+        }
+        "unauthorized" => InterruptionCause::SignIn,
+        "httpConnectionFailed"
+        | "responseStreamConnectionFailed"
+        | "responseStreamDisconnected"
+        | "responseTooManyFailedAttempts" => {
+            let status = details.and_then(|details| details.get("httpStatusCode")?.as_u64());
+            match status {
+                Some(status) => InterruptionCause::of_status(status)?,
+                None => InterruptionCause::Network,
+            }
+        }
+        _ => return None,
+    };
+    Some(Interruption {
+        cause,
+        resets_at: resets_at.filter(|_| cause == InterruptionCause::UsageLimit),
+    })
+}
+
+/// When the used up limits of an `account/rateLimits/updated` are all reset, in Unix seconds.
+pub(crate) fn limit_reset(params: &Value) -> Option<i64> {
+    let limits = params.get("rateLimits")?;
+    ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|window| limits.get(window))
+        .filter(|window| {
+            window
+                .get("usedPercent")
+                .and_then(Value::as_f64)
+                .is_some_and(|used| used >= 100.)
+        })
+        .filter_map(|window| window.get("resetsAt")?.as_i64())
+        .max()
 }
 
 pub(crate) fn usage_event(params: &Value) -> Option<AgentEvent> {
@@ -1160,6 +1223,45 @@ mod tests {
         ] {
             assert_eq!(route_child_notification(m), ChildRoute::Parent, "{m}");
         }
+    }
+
+    #[test]
+    fn a_turn_that_was_cut_off_says_why() {
+        let cause = |info: Value| {
+            let params = json!({"turn": {"id": "t", "error": {"message": "m", "codexErrorInfo": info}}});
+            turn_interruption(&params, Some(9)).map(|found| (found.cause, found.resets_at))
+        };
+        use InterruptionCause::*;
+        assert_eq!(cause(json!("usageLimitExceeded")), Some((UsageLimit, Some(9))));
+        assert_eq!(cause(json!("serverOverloaded")), Some((Unavailable, None)));
+        assert_eq!(cause(json!("unauthorized")), Some((SignIn, None)));
+        assert_eq!(cause(json!("projectSpendLimitExceeded")), Some((Billing, None)));
+        for (status, expected) in [
+            (json!(null), Some(Network)),
+            (json!(401), Some(SignIn)),
+            (json!(503), Some(Unavailable)),
+            (json!(400), None),
+        ] {
+            let info = json!({"responseStreamDisconnected": {"httpStatusCode": status}});
+            assert_eq!(cause(info).map(|(cause, _)| cause), expected, "{status}");
+        }
+        for info in ["contextWindowExceeded", "badRequest", "sandboxError", "other"] {
+            assert_eq!(cause(json!(info)), None, "{info}");
+        }
+        assert_eq!(cause(Value::Null), None);
+        let plain = json!({"turn": {"error": {"message": "boom"}}});
+        assert_eq!(turn_interruption(&plain, None), None);
+    }
+
+    #[test]
+    fn a_limit_resets_once_every_used_up_window_did() {
+        let window = |used: i64, resets_at: i64| json!({"usedPercent": used, "resetsAt": resets_at});
+        let reset = |primary: Value, secondary: Value| {
+            limit_reset(&json!({"rateLimits": {"primary": primary, "secondary": secondary}}))
+        };
+        assert_eq!(reset(window(100, 5), window(40, 90)), Some(5));
+        assert_eq!(reset(window(100, 5), window(100, 90)), Some(90));
+        assert_eq!(reset(window(99, 5), Value::Null), None);
     }
 
     #[test]
