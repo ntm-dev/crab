@@ -138,9 +138,9 @@ impl HeadlessProject {
             buffer_store
         });
 
-        let breakpoint_store = cx.new(|_| {
+        let breakpoint_store = cx.new(|cx| {
             let mut breakpoint_store =
-                BreakpointStore::local(worktree_store.clone(), buffer_store.clone());
+                BreakpointStore::local(worktree_store.clone(), buffer_store.clone(), cx);
             breakpoint_store.shared(REMOTE_SERVER_PROJECT_ID, session.clone());
 
             breakpoint_store

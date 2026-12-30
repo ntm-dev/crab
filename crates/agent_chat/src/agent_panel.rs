@@ -5,6 +5,7 @@ use crate::{
     ShowWorkflowCanvas, ShowWorkflowStatus, ToggleFocus, TraceLineToChat,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash},
     chat_view::ChatView,
+    outside_sessions,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ForkWorktree, SessionSummary},
     session_worktree::{
         RemovalOutcome, changed_file_count, create_session_worktree, create_session_worktree_at,
@@ -12,6 +13,7 @@ use crate::{
     },
     workflow_worktrees::{self, TaskWorktree},
 };
+use agent_harness::{RunningSession, RunningState};
 use anyhow::{Result, anyhow};
 use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
@@ -45,6 +47,7 @@ use workspace::{
 mod saved_messages;
 
 const AGENT_PANEL_KEY: &str = "AgentPanel";
+const OUTSIDE_KEY: &str = "outside";
 
 const SPACE_SM: f32 = 8.0;
 const LIST_GAP: f32 = 2.0;
@@ -805,6 +808,53 @@ fn open_chat_in(
     } else {
         workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
     }
+}
+
+/// Shows `running`, a session outside Crab, in a tab to read along in.
+fn open_outside(
+    workspace: &mut Workspace,
+    running: RunningSession,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let shows = |view: &Entity<ChatView>, cx: &App| {
+        let session = view.read(cx).session().read(cx);
+        session.outside().is_some_and(|shown| shown.id == running.id)
+    };
+    let open = workspace
+        .items_of_type::<ChatView>(cx)
+        .find(|view| shows(view, cx) && !view.read(cx).is_subagent());
+    if let Some(view) = open {
+        workspace.activate_item(&view, true, true, window, cx);
+        return;
+    }
+    let store = store_for(workspace, cx);
+    let following = outside_sessions::follow(&store, running, cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        let followed = following.await;
+        workspace
+            .update_in(cx, |workspace, window, cx| match followed {
+                Ok(session) => {
+                    let project = workspace.project().clone();
+                    let weak_workspace = cx.entity().downgrade();
+                    let view = cx.new(|cx| {
+                        ChatView::new(session, store, project, weak_workspace, window, cx)
+                    });
+                    workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+                }
+                Err(error) => crate::workflow_run::show(
+                    workspace,
+                    t!(
+                        "Couldn't open the chat: {error}",
+                        error = format!("{error:#}")
+                    )
+                    .to_string(),
+                    cx,
+                ),
+            })
+            .log_err();
+    })
+    .detach();
 }
 
 enum Renaming {
@@ -1849,6 +1899,143 @@ impl AgentPanel {
                 .is_some_and(|branch| branch.to_lowercase().contains(query))
     }
 
+    fn outside_sessions(&self, cx: &App) -> Vec<RunningSession> {
+        let query = self.search.read(cx).text(cx).trim().to_lowercase();
+        let mut sessions = self
+            .store
+            .read(cx)
+            .outside_sessions_in(&chat_roots(&self.project, cx), cx);
+        sessions.retain(|session| query.is_empty() || session.title.to_lowercase().contains(&query));
+        sessions
+    }
+
+    /// The sessions running outside Crab, under a heading of their own and each with a dashed
+    /// border and a terminal, so none is taken for a chat of Crab.
+    fn render_outside_sessions(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let sessions = self.outside_sessions(cx);
+        if sessions.is_empty() {
+            return None;
+        }
+        let collapsed = self
+            .store
+            .read(cx)
+            .list_prefs()
+            .collapsed_sections
+            .iter()
+            .any(|key| key == OUTSIDE_KEY);
+        let label = disclosure_label(&t!("Running outside Crab"), collapsed, sessions.len());
+        let header = self.section_header(OUTSIDE_KEY.into(), label, collapsed, cx);
+        let shown = self.workspace.upgrade().and_then(|workspace| {
+            let view = workspace.read(cx).active_item(cx)?.downcast::<ChatView>()?;
+            Some(view.read(cx).session().read(cx).outside()?.id.clone())
+        });
+        let rows = sessions
+            .into_iter()
+            .filter(|_| !collapsed)
+            .map(|session| {
+                let selected = shown.as_ref() == Some(&session.id);
+                self.render_outside_session(session, selected, cx)
+            });
+        Some(
+            v_flex()
+                .debug_selector(|| "agent-outside-sessions".into())
+                .w_full()
+                .pt(px(SECTION_GAP))
+                .child(header)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .pt(px(DISCLOSURE_BODY_INSET))
+                        .gap(px(SPACE_SM / 2.))
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_outside_session(
+        &self,
+        session: RunningSession,
+        selected: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors();
+        let status = cx.theme().status();
+        let (state, state_color) = match session.state {
+            RunningState::Working => (t!("Working"), accent(cx)),
+            RunningState::Waiting { .. } => (t!("Needs input"), status.warning),
+            RunningState::Idle => (t!("Idle"), colors.text_muted.opacity(0.8)),
+        };
+        let id = SharedString::from(session.id.clone());
+        let folder = project_name(&session.cwd);
+        let place = outside_sessions::place(&session);
+        let title = crate::session::display_title(&session.title);
+        let subline = colors.text_muted.opacity(0.7);
+        let hover = colors.element_hover;
+        div()
+            .id(SharedString::from(format!("agent-outside-row-{id}")))
+            .debug_selector(move || format!("agent-outside-{id}"))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .rounded(px(8.))
+            .border_1()
+            .border_dashed()
+            .border_color(colors.border)
+            .px(px(SPACE_SM))
+            .py(px(6.))
+            .cursor_pointer()
+            .when(selected, |this| this.bg(selected_row(cx)))
+            .hover(move |style| style.bg(hover))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(SPACE_SM))
+                    .child(glyph(IconName::Terminal, HARNESS_ICON_SIZE, status.warning))
+                    .child(faded_label(
+                        SharedString::from(format!("agent-outside-title-{}", session.id)),
+                        true,
+                        div()
+                            .text_size(ui(13.))
+                            .line_height(px(17.))
+                            .text_color(colors.text.opacity(0.8))
+                            .child(title),
+                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(ui(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(state_color)
+                            .child(state),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(ui(11.))
+                    .line_height(px(14.))
+                    .text_color(subline)
+                    .truncate()
+                    .child(format!("{place} · {folder}")),
+            )
+            .tooltip(Tooltip::text(t!(
+                "Runs outside Crab. Click to read along, and to continue it here."
+            )))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let workspace = this.workspace.clone();
+                let session = session.clone();
+                window.defer(cx, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            open_outside(workspace, session, window, cx)
+                        })
+                        .log_err();
+                });
+            }))
+            .into_any_element()
+    }
+
     fn render_list(&self, cx: &Context<Self>) -> ChatList {
         let roots = chat_roots(&self.project, cx);
         let store = self.store.read(cx);
@@ -2503,6 +2690,8 @@ impl Render for AgentPanel {
             .read(cx)
             .listed_sessions_in(&chat_roots(&self.project, cx), cx)
             .is_empty();
+        let outside = self.render_outside_sessions(cx);
+        let has_any = has_any || outside.is_some();
         let body: AnyElement = if self.showing_saved {
             self.render_saved_messages(cx)
         } else if has_any {
@@ -2538,7 +2727,8 @@ impl Render for AgentPanel {
                     .track_scroll(&self.list_scroll)
                     .px(px(SPACE_SM))
                     .pt(px(LIST_PAD_TOP))
-                    .children(active),
+                    .children(active)
+                    .children(outside),
             )
             .into_any_element()
         } else {
@@ -2630,6 +2820,73 @@ impl Panel for AgentPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn a_session_outside_is_listed_and_opens_in_one_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+            crate::chat_panel::init(cx);
+            let mut settings = AgentChatSettings::get_global(cx).clone();
+            settings.show_outside_sessions = true;
+            AgentChatSettings::override_global(settings, cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::session::tests::new_global_store(directory.path(), cx);
+        let files = project::FakeFs::new(cx.executor());
+        files.insert_tree("/crab/outside", serde_json::json!({})).await;
+        let project = Project::test(files, [Path::new("/crab/outside")], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project, window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let loading = workspace.update_in(cx, |_, window, cx| {
+            cx.spawn_in(window, async move |workspace, cx| {
+                AgentPanel::load(workspace, cx.clone()).await
+            })
+        });
+        let panel = loading.await.unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel, window, cx);
+            workspace.open_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-outside-sessions").is_none());
+
+        let running = RunningSession {
+            id: "ended".into(),
+            agent: AgentKind::Claude.harness_id(),
+            title: "Fix the login".into(),
+            cwd: "/crab/outside".into(),
+            state: RunningState::Working,
+            process: agent_harness::SessionProcess::Foreground(77),
+            started_at: 1,
+        };
+        store.update(cx, |store, cx| store.set_running(AgentKind::Claude, vec![running], cx));
+        for _ in 0..2 {
+            cx.run_until_parked();
+            let row = cx.debug_bounds("agent-outside-ended").expect("it is listed");
+            cx.simulate_click(row.center(), gpui::Modifiers::none());
+            let mut tabs = Vec::new();
+            for _ in 0..500 {
+                cx.run_until_parked();
+                tabs = workspace.read_with(cx, |workspace, cx| {
+                    workspace.items_of_type::<ChatView>(cx).collect()
+                });
+                if !tabs.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(tabs.len(), 1);
+            tabs[0].read_with(cx, |view, cx| {
+                assert!(view.is_outside(cx));
+                let said = view.session().read(cx).serialized_entries(cx);
+                let said = serde_json::to_string(&said).unwrap();
+                assert!(said.contains("Looking at it."), "{said}");
+            });
+        }
+    }
 
     #[test]
     fn time_ago_uses_compact_units() {

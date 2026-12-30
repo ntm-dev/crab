@@ -10,11 +10,23 @@ All notable user-facing changes to Crab are listed here, newest first.
 - The results of a run show an overview, the time each task took, its failures and the files it changed. Each node shows its result, the prompt it was sent and its earlier tries.
 - Workflows can be imported from TOML, and earlier runs can be opened again from the run history.
 - Each node of a run has an **Activity** tab: every tool its agent used with its time, input and output, the MCP calls on their own, the files it created or edited, its artifacts and its subagents. Crab records this itself, so it does not depend on what the agent keeps. Chats from before this version lack the output of Claude Code's tools and the times.
+- A workflow whose agent runs out of usage or loses its connection is paused, not failed, and says why. It goes on in the same chats by itself when the limit resets or the service is back, also after Crab was closed, or when you click **Continue**. Turn off **Continue Paused Workflows** in the Agent Chat settings (`resume_paused_workflows`) to always decide yourself.
+- Turn on **Show Sessions Outside Crab** in the Agent Chat settings (`show_outside_sessions`) to see the Claude Code sessions that run in a terminal or in the background, and the OpenCode 2 sessions that are at work, under a heading of their own in the chat list. Click one to read along. Send it a message to continue it in Crab: Crab first tells you what the session is doing and asks before it ends it there.
 - Watch a chat live: right-click it in the list and choose **Watch Live**, or click **Watch live** over its message box. A tab draws the chat's agent and each subagent it starts as nodes, while they work; click one to see what it does.
 - The subagents a node's agent starts are drawn beside the node while the workflow runs and after, as small cards with a badge that find free room by themselves; your own nodes stay where you put them. Click one to see what it did. Those of Claude Code say how many tokens of context they hold. **Subagents** in the toolbar hides or shows them. A Claude Code node whose agent left subagents working in the background is done only once they are, so the nodes after it start from the complete result and its cost counts them.
 - The chat of a workflow node that is done says that changes from there on do not go into the workflow. Once the workflow has ended, a button there uses the new result and runs the nodes after it again.
 - Turn on **Clean Up Agent Sessions of Workflow Nodes** in the Agent Chat settings (`clean_up_agent_sessions`) to delete the copy Claude Code and OpenCode keep of the chats of finished nodes after 7 days, or with the workflow. Off by default; Crab's own copy stays.
 - When a workflow ends, the git worktrees of its finished tasks are removed after their work is saved. Turn off `clean_up_workflow_worktrees` in the `agent_chat` settings to keep them.
+- When you step in the debugger, the highlight goes straight to the new line instead of first returning to the previous one, and Crab asks for the new position without waiting for the window to redraw.
+- Debug adapters no longer stay behind when Crab quits, crashes or is killed. One that did kept its port, so the next debug session could not start.
+- Watch expressions are kept for each project, across debug sessions and restarts of Crab. They also show in the Debug panel while no session runs, and one that cannot be evaluated says why.
+- Breakpoints are no longer lost when their file is missing while Crab starts, for example because another branch is checked out; they return as soon as the file does. They are also no longer lost when Crab is closed before it has finished opening the project. Opening a folder together with a file in it (`crab folder folder/file`) no longer discards the breakpoints and the layout saved for the folder.
+- The file finder finds the file of a PHP class by its full name, such as `Modules\Beauty\Models\Store`.
+- The Search panel shows a progress bar under its title while it searches, and the number of results and files below the search fields.
+- Language servers, and the processes they start, no longer stay behind and use memory when Crab quits, crashes or is killed.
+- The status bar changes color while a debug session is running, and the line the debugger stopped at has the yellow of VS Code. Themes can set `status_bar.debugging.background` and `status_bar.debugging.foreground`.
+- Colors that language servers provide are on by default, on top of the usual syntax colors. Set `semantic_tokens` to `off` to go back.
+- The Panda themes and the dark and light VS Code Modern and VS Code 2026 themes color more kinds of code, closer to the VS Code themes they come from.
 
 ## 1.0.9 - 2026-12-28
 

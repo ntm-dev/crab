@@ -1160,6 +1160,17 @@ pub struct AgentChatSettingsContent {
     ///
     /// Default: true
     pub clean_up_workflow_worktrees: Option<bool>,
+    /// Go on by itself with a workflow that was paused because the agent's usage limit was used up or
+    /// its service could not be reached: when the limit resets, or after a few minutes. When off, a
+    /// paused workflow waits until you click Continue.
+    ///
+    /// Default: true
+    pub resume_paused_workflows: Option<bool>,
+    /// List the Claude Code and OpenCode 2 sessions running outside Crab, such as in a terminal,
+    /// with the chats of their project.
+    ///
+    /// Default: false
+    pub show_outside_sessions: Option<bool>,
     /// Delete the sessions Claude Code and OpenCode keep of the chats of workflow nodes: 7 days after the
     /// last message to a finished node, or with the workflow. Crab keeps its own copy of each chat, and
     /// sends it as text when you write to the chat again.

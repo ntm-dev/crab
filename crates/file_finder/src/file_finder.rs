@@ -1829,6 +1829,12 @@ impl PickerDelegate for FileFinderDelegate {
             }
             _ => raw_query,
         };
+        // Like VS Code, find `Models\User.php` for the PHP class `Models\User`.
+        let raw_query = if self.project.read(cx).path_style(cx).is_windows() {
+            Cow::Borrowed(raw_query)
+        } else {
+            Cow::Owned(raw_query.replace('\\', "/"))
+        };
 
         if raw_query.is_empty() {
             // if there was no query before, and we already have some (history) matches
@@ -1871,7 +1877,7 @@ impl PickerDelegate for FileFinderDelegate {
                 .store(false, atomic::Ordering::Release);
             Task::ready(())
         } else {
-            let query = parse_file_search_query(raw_query);
+            let query = parse_file_search_query(&raw_query);
             let path = query.path_position.path.clone();
 
             let search_in_flight = self.search_in_flight.clone();

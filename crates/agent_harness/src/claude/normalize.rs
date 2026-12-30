@@ -1,6 +1,6 @@
 use crate::{
-    AgentEvent, BackgroundTaskInfo, BackgroundTaskKind, DoneStatus, HarnessId, TodoItem, TodoStatus,
-    ToolCall,
+    AgentEvent, BackgroundTaskInfo, BackgroundTaskKind, DoneStatus, HarnessId, Interruption,
+    InterruptionCause, TodoItem, TodoStatus, ToolCall,
 };
 use i18n::{SharedString, t};
 use serde_json::Value;
@@ -227,6 +227,7 @@ pub(crate) struct Normalizer {
     compacting: bool,
     // The CLI retries up to ten times; one notice per stretch of failures is enough.
     retry_reported: bool,
+    trouble: Trouble,
     last_model: Option<String>,
     spawn_by_task_id: std::collections::HashMap<String, String>,
     spawn_by_tool_id: std::collections::HashMap<String, String>,
@@ -241,6 +242,7 @@ impl Normalizer {
             saw_init: false,
             compacting: false,
             retry_reported: false,
+            trouble: Trouble::default(),
             last_model: None,
             spawn_by_task_id: std::collections::HashMap::new(),
             spawn_by_tool_id: std::collections::HashMap::new(),
@@ -480,6 +482,7 @@ impl Normalizer {
                     return events;
                 }
                 if f.subtype == "api_retry" {
+                    self.trouble.unreachable = f.error_status.as_ref().is_none_or(Value::is_null);
                     if std::mem::replace(&mut self.retry_reported, true) {
                         return Vec::new();
                     }
@@ -663,6 +666,10 @@ impl Normalizer {
                         });
                     }
                 }
+                match &f.error {
+                    Some(code) => self.trouble.code = Some(code.clone()),
+                    None => self.trouble = Trouble::default(),
+                }
                 // Failed turns often carry only this code, with no text and no result error.
                 if let Some(code) = &f.error {
                     out.push(AgentEvent::Error {
@@ -723,6 +730,12 @@ impl Normalizer {
                 if f.rate_limit_info.status != "rejected" {
                     return Vec::new();
                 }
+                self.trouble.limit = Some(
+                    f.rate_limit_info
+                        .resets_at
+                        .as_ref()
+                        .and_then(Value::as_i64),
+                );
                 vec![AgentEvent::Error {
                     message: rate_limit_blocked_text(
                         f.rate_limit_info.rate_limit_type.as_deref().unwrap_or(""),
@@ -732,6 +745,8 @@ impl Normalizer {
 
             Frame::Result(f) => {
                 self.retry_reported = false;
+                let interruption = std::mem::take(&mut self.trouble)
+                    .interruption(f.api_error.as_ref().and_then(Value::as_str));
                 let model_usage = self
                     .last_model
                     .as_ref()
@@ -834,12 +849,61 @@ impl Normalizer {
                         total_micro_usd: (cost * 1_000_000.0).round() as u64,
                     });
                 }
+                if let Some(interruption) = interruption
+                    && matches!(
+                        done,
+                        AgentEvent::Done {
+                            status: DoneStatus::Errored,
+                            ..
+                        }
+                    )
+                {
+                    out.push(AgentEvent::Interruption(interruption));
+                }
                 out.push(done);
                 out
             }
 
             Frame::ControlRequest(_) | Frame::Other => Vec::new(),
         }
+    }
+}
+
+/// What went wrong with the API since the agent's last good message.
+#[derive(Default)]
+struct Trouble {
+    /// A usage limit refused the turn; inside, when it resets.
+    limit: Option<Option<i64>>,
+    /// The code of the message the CLI put in place of the agent's.
+    code: Option<String>,
+    /// The latest retry had no answer from the API at all, not even an error.
+    unreachable: bool,
+}
+
+impl Trouble {
+    fn interruption(self, api_error: Option<&str>) -> Option<Interruption> {
+        let cause = match self.code.as_deref() {
+            Some("rate_limit") => InterruptionCause::UsageLimit,
+            Some("billing_error") => InterruptionCause::Billing,
+            Some("authentication_failed" | "oauth_org_not_allowed") => InterruptionCause::SignIn,
+            Some("overloaded") => InterruptionCause::Unavailable,
+            // The CLI gives a lost connection the code of a failing server.
+            Some("server_error" | "unknown") | None
+                if api_error == Some("connection_failed") || self.unreachable =>
+            {
+                InterruptionCause::Network
+            }
+            Some("server_error") => InterruptionCause::Unavailable,
+            None if self.limit.is_some() => InterruptionCause::UsageLimit,
+            _ => return None,
+        };
+        Some(Interruption {
+            cause,
+            resets_at: self
+                .limit
+                .flatten()
+                .filter(|_| cause == InterruptionCause::UsageLimit),
+        })
     }
 }
 
@@ -1530,6 +1594,76 @@ mod tests {
                 message: "Claude's API stopped responding. Retrying (attempt 2 of 10).".into()
             }]
         );
+    }
+
+    /// The interruption reported for a turn made of `frames`, and whether it comes right before
+    /// the turn's end.
+    fn interruption_of(frames: &[&str]) -> Option<Interruption> {
+        let mut norm = Normalizer::new();
+        let events: Vec<AgentEvent> = frames
+            .iter()
+            .flat_map(|raw| {
+                norm.normalize(crate::claude::wire::parse_frame(raw).unwrap(), false)
+            })
+            .collect();
+        assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
+        let found = events.iter().position(|event| matches!(event, AgentEvent::Interruption(_)))?;
+        assert_eq!(found + 2, events.len(), "right before the end");
+        match events[found] {
+            AgentEvent::Interruption(interruption) => Some(interruption),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_turn_cut_off_by_its_service_says_why() {
+        // As Claude Code 2.1.358 sends them with no network.
+        let retry = r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":2,"retry_delay_ms":1220,"error_status":null,"error":"unknown"}"#;
+        let lost = r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Connection refused"}]},"parent_tool_use_id":null,"error":"server_error","api_error":"connection_failed"}"#;
+        let lost_end = r#"{"type":"result","subtype":"success","is_error":true,"api_error":"connection_failed","result":"API Error: Connection refused"}"#;
+        let network = Some(Interruption {
+            cause: InterruptionCause::Network,
+            resets_at: None,
+        });
+        assert_eq!(interruption_of(&[retry, lost, lost_end]), network);
+
+        let failed_end = r#"{"type":"result","subtype":"success","is_error":true,"result":"no"}"#;
+        assert_eq!(
+            interruption_of(&[retry, lost, failed_end]),
+            network,
+            "a version that does not name the error"
+        );
+
+        let rejected = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798559400,"rateLimitType":"five_hour"}}"#;
+        let limited = r#"{"type":"assistant","message":{"content":[]},"error":"rate_limit"}"#;
+        let limit = Some(Interruption {
+            cause: InterruptionCause::UsageLimit,
+            resets_at: Some(1_798_559_400),
+        });
+        assert_eq!(interruption_of(&[rejected, limited, failed_end]), limit);
+        assert_eq!(interruption_of(&[rejected, failed_end]), limit);
+
+        let cause = |code: &str| {
+            let message =
+                format!(r#"{{"type":"assistant","message":{{"content":[]}},"error":"{code}"}}"#);
+            interruption_of(&[&message, failed_end]).map(|interruption| interruption.cause)
+        };
+        assert_eq!(cause("server_error"), Some(InterruptionCause::Unavailable));
+        assert_eq!(cause("overloaded"), Some(InterruptionCause::Unavailable));
+        assert_eq!(cause("billing_error"), Some(InterruptionCause::Billing));
+        assert_eq!(cause("authentication_failed"), Some(InterruptionCause::SignIn));
+        assert_eq!(cause("model_not_found"), None);
+        assert_eq!(cause("invalid_request"), None);
+    }
+
+    #[test]
+    fn a_turn_that_got_over_the_trouble_is_not_interrupted() {
+        let rejected = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1}}"#;
+        let answer = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#;
+        let done = r#"{"type":"result","subtype":"success"}"#;
+        let failed = r#"{"type":"result","subtype":"error_max_turns"}"#;
+        assert_eq!(interruption_of(&[rejected, done]), None, "it ended well");
+        assert_eq!(interruption_of(&[rejected, answer, failed]), None);
     }
 
     #[test]

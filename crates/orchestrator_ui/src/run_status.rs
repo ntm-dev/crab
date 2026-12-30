@@ -4,7 +4,7 @@
 //! toolbar's "Stop" stops the run.
 
 use crate::{
-    history::run_counts,
+    history::{is_held_up, run_counts},
     style::{CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, Palette},
     view::{DiagramView, display_title},
 };
@@ -284,8 +284,12 @@ impl DiagramView {
             .collect();
         // Nothing runs while every task left waits for its time: the bar says when the next starts.
         let now = orchestrator::now_ms();
-        let next_start = run.next_timed_start(now).filter(|_| names.is_empty());
+        let held_up = is_held_up(run);
+        let next_start = run
+            .next_timed_start(now)
+            .filter(|_| names.is_empty() && !held_up);
         let running = match next_start {
+            _ if held_up => NamedText::from(t!("Paused")),
             Some(at) => NamedText::from(t!(
                 "Next task starts at {time}",
                 time = orchestrator::schedule::clock_label(at, now)
@@ -294,12 +298,19 @@ impl DiagramView {
         }
         .render(Color::Default)
         .when(next_start.is_some(), |line| line.flex_none());
-        let icon = running_icon(
-            "diagram-run-status-icon",
-            IconSize::XSmall,
-            self.drawn().settings.animation,
-            cx,
-        );
+        let icon = if held_up {
+            Icon::new(IconName::DebugPause)
+                .size(IconSize::XSmall)
+                .color(Color::Warning)
+                .into_any_element()
+        } else {
+            running_icon(
+                "diagram-run-status-icon",
+                IconSize::XSmall,
+                self.drawn().settings.animation,
+                cx,
+            )
+        };
         // The bar fills from the left as tasks end: the done ones, then the failed ones. A clip
         // only cuts straight, so each fill is a whole pill the shape of the bar, cut at its share
         // from the left: its ends stay as round as the bar's. The failed fill goes from the left

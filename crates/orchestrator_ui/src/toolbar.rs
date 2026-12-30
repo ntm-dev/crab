@@ -304,6 +304,7 @@ impl DiagramView {
                 cx,
             ))
             .children(self.render_viewing_banner(palette, cx))
+            .children(self.render_pause_banner(palette, cx))
             .children(message)
     }
 

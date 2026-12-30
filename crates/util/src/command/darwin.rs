@@ -72,6 +72,7 @@ pub struct Command {
     stdout_cfg: Option<Stdio>,
     stderr_cfg: Option<Stdio>,
     kill_on_drop: bool,
+    new_process_group: bool,
 }
 
 impl Command {
@@ -86,6 +87,7 @@ impl Command {
             stdout_cfg: None,
             stderr_cfg: None,
             kill_on_drop: false,
+            new_process_group: false,
         }
     }
 
@@ -205,7 +207,13 @@ impl Command {
             self.stdout_cfg.unwrap_or_default(),
             self.stderr_cfg.unwrap_or_default(),
             self.kill_on_drop,
+            self.new_process_group,
         )
+    }
+
+    pub(super) fn new_process_group(&mut self) -> &mut Self {
+        self.new_process_group = true;
+        self
     }
 
     pub async fn output(&mut self) -> io::Result<Output> {
@@ -299,6 +307,7 @@ fn spawn_posix_spawn(
     stdout_cfg: Stdio,
     stderr_cfg: Stdio,
     kill_on_drop: bool,
+    new_process_group: bool,
 ) -> io::Result<Child> {
     // posix_spawnp resolves programs against the parent's cwd/PATH, not the child's.
     let resolved_program = if program.as_bytes().contains(&b'/') {
@@ -410,9 +419,14 @@ fn spawn_posix_spawn(
         }
         cvt_nz(libc::posix_spawnattr_setsigdefault(&mut attr, &default_set))?;
 
+        let mut flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETSIGDEF;
+        if new_process_group {
+            flags |= libc::POSIX_SPAWN_SETPGROUP;
+            cvt_nz(libc::posix_spawnattr_setpgroup(&mut attr, 0))?;
+        }
         cvt_nz(libc::posix_spawnattr_setflags(
             &mut attr,
-            (libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETSIGDEF) as libc::c_short,
+            flags as libc::c_short,
         ))?;
 
         cvt_nz(posix_spawnattr_setexceptionports_np(

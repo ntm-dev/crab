@@ -1,3 +1,105 @@
+mod breakpoint_store {
+    use collections::BTreeMap;
+    use fs::{FakeFs, Fs as _};
+    use gpui::TestAppContext;
+    use project::{
+        Project,
+        debugger::breakpoint_store::{BreakpointState, SourceBreakpoint},
+    };
+    use serde_json::json;
+    use std::{path::Path, sync::Arc};
+    use util::path;
+
+    #[gpui::test]
+    async fn test_saved_breakpoints_survive_until_they_can_be_loaded(cx: &mut TestAppContext) {
+        crate::init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({ "present.txt": "one\ntwo\n" }))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let store = project.read_with(cx, |project, _| project.breakpoint_store());
+
+        let breakpoints = |path: &str, rows: &[u32]| {
+            let path: Arc<Path> = Path::new(path).into();
+            let breakpoints = rows
+                .iter()
+                .map(|row| SourceBreakpoint {
+                    row: *row,
+                    path: path.clone(),
+                    message: None,
+                    condition: None,
+                    hit_condition: None,
+                    state: BreakpointState::Enabled,
+                })
+                .collect::<Vec<_>>();
+            (path, breakpoints)
+        };
+        let saved = BTreeMap::from_iter([
+            breakpoints(path!("/dir/missing.txt"), &[0, 3]),
+            breakpoints(path!("/dir/missing_in_tab.txt"), &[0, 3]),
+            breakpoints(path!("/dir/present.txt"), &[1, 9]),
+        ]);
+        let _buffer_in_tab = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/dir/missing_in_tab.txt"), cx)
+            })
+            .await
+            .unwrap();
+
+        store.update(cx, |store, cx| {
+            store.set_serialized_breakpoints(saved.clone());
+            assert_eq!(store.serializable_breakpoints(cx), saved);
+        });
+
+        store
+            .update(cx, |store, cx| store.load_serialized_breakpoints(cx))
+            .await
+            .unwrap();
+        store.update(cx, |store, cx| {
+            assert_eq!(
+                store.all_source_breakpoints(cx),
+                BTreeMap::from_iter([breakpoints(path!("/dir/present.txt"), &[1])])
+            );
+            assert_eq!(store.serializable_breakpoints(cx), saved);
+        });
+
+        // The files come back, for example with a branch switch.
+        for path in [path!("/dir/missing.txt"), path!("/dir/missing_in_tab.txt")] {
+            fs.insert_file(path, b"a\nb\nc\nd\n".to_vec()).await;
+        }
+        cx.run_until_parked();
+        store.update(cx, |store, cx| {
+            assert_eq!(
+                store.all_source_breakpoints(cx),
+                BTreeMap::from_iter([
+                    breakpoints(path!("/dir/missing.txt"), &[0, 3]),
+                    breakpoints(path!("/dir/missing_in_tab.txt"), &[0, 3]),
+                    breakpoints(path!("/dir/present.txt"), &[1]),
+                ])
+            );
+            assert_eq!(store.serializable_breakpoints(cx), saved);
+        });
+
+        // Like in VS Code, deleting a file in an open project drops its breakpoints.
+        fs.remove_file(path!("/dir/present.txt").as_ref(), Default::default())
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        store.update(cx, |store, cx| {
+            assert_eq!(
+                store.serializable_breakpoints(cx),
+                BTreeMap::from_iter([
+                    breakpoints(path!("/dir/missing.txt"), &[0, 3]),
+                    breakpoints(path!("/dir/missing_in_tab.txt"), &[0, 3]),
+                ])
+            );
+
+            store.clear_breakpoints(cx);
+            assert_eq!(store.serializable_breakpoints(cx), BTreeMap::default());
+        });
+    }
+}
+
 mod go_locator {
     use collections::HashMap;
     use dap::{DapLocator, adapters::DebugAdapterName};

@@ -25,7 +25,9 @@ use i18n::{n, t};
 
 use itertools::Itertools as _;
 use language::Buffer;
-use project::debugger::session::{Session, SessionQuirks, SessionState, SessionStateEvent};
+use project::debugger::session::{
+    Session, SessionEvent, SessionQuirks, SessionState, SessionStateEvent,
+};
 use project::{DebugScenarioContext, Fs, ProjectPath, TaskSourceKind, WorktreeId};
 use project::{Project, debugger::session::ThreadStatus};
 use rpc::proto::{self};
@@ -70,6 +72,9 @@ pub struct DebugPanel {
     is_zoomed: bool,
     _subscriptions: [Subscription; 2],
     breakpoint_list: Entity<BreakpointList>,
+    /// What the user watches in this workspace, across sessions and restarts.
+    pub(crate) watch_expressions: Vec<SharedString>,
+    save_watch_expressions_task: Task<()>,
 }
 
 impl DebugPanel {
@@ -97,7 +102,20 @@ impl DebugPanel {
                     cx.notify();
                 });
 
+            let watch_expressions = workspace
+                .database_id()
+                .and_then(|workspace_id| {
+                    persistence::load_watch_expressions(
+                        workspace_id,
+                        &db::kvp::KeyValueStore::global(cx),
+                    )
+                    .log_err()
+                })
+                .unwrap_or_default();
+
             Self {
+                watch_expressions,
+                save_watch_expressions_task: Task::ready(()),
                 sessions_with_children: Default::default(),
                 active_session: None,
                 bottom_log_view: None,
@@ -120,6 +138,105 @@ impl DebugPanel {
                 debug_scenario_scheduled_last: true,
             }
         })
+    }
+
+    fn add_watch_expression(&mut self, expression: &SharedString, cx: &mut Context<Self>) {
+        if !self.watch_expressions.contains(expression) {
+            self.watch_expressions.push(expression.clone());
+            self.save_watch_expressions(cx);
+        }
+    }
+
+    fn remove_watch_expression(&mut self, expression: &SharedString, cx: &mut Context<Self>) {
+        self.watch_expressions.retain(|other| other != expression);
+        self.save_watch_expressions(cx);
+    }
+
+    fn save_watch_expressions(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(workspace_id) = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.database_id())
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        let save = persistence::save_watch_expressions(
+            workspace_id,
+            self.watch_expressions.clone(),
+            db::kvp::KeyValueStore::global(cx),
+        );
+        self.save_watch_expressions_task = cx.background_spawn(async move {
+            save.await.log_err();
+        });
+    }
+
+    /// The saved watch expressions, for when no session shows them.
+    fn render_idle_watch_list(
+        &self,
+        docked_to_bottom: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if self.watch_expressions.is_empty() {
+            return None;
+        }
+        let rows = self
+            .watch_expressions
+            .iter()
+            .enumerate()
+            .map(|(index, expression)| {
+                let group = SharedString::from(format!("idle-watch-{index}"));
+                h_flex()
+                    .group(group.clone())
+                    .w_full()
+                    .px_2()
+                    .gap_1()
+                    .justify_between()
+                    .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+                    .child(
+                        Label::new(expression.clone())
+                            .size(LabelSize::Small)
+                            .single_line()
+                            .truncate(),
+                    )
+                    .child(
+                        IconButton::new(("remove-idle-watch", index), IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .visible_on_hover(group)
+                            .tooltip(Tooltip::text(t!("Remove Watch")))
+                            .on_click(cx.listener({
+                                let expression = expression.clone();
+                                move |this, _, _, cx| this.remove_watch_expression(&expression, cx)
+                            })),
+                    )
+            })
+            .collect::<Vec<_>>();
+        Some(
+            v_flex()
+                .when_else(
+                    docked_to_bottom,
+                    |this| this.min_w_1_4().h_full(),
+                    |this| this.w_full().max_h_1_3().flex_shrink_0(),
+                )
+                .child(
+                    h_flex()
+                        .h(Tab::container_height(cx))
+                        .p_1p5()
+                        .w_full()
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .child(Label::section_header(t!("Watch"))),
+                )
+                .child(
+                    v_flex()
+                        .id("idle-watch-list")
+                        .w_full()
+                        .py_1()
+                        .overflow_y_scroll()
+                        .children(rows),
+                ),
+        )
     }
 
     pub(crate) fn focus_active_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1105,19 +1222,31 @@ impl DebugPanel {
         }
     }
 
-    pub(crate) fn activate_session_by_id(
+    /// Shows the session that just stopped. Unlike `activate_session`, this does not go to the
+    /// selected stack frame: until the new frames arrive that is still the frame of the previous
+    /// stop, and the stack frame list opens the new one by itself.
+    pub(crate) fn activate_stopped_session(
         &mut self,
         session_id: SessionId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(session) = self
+        let Some(session) = self
             .sessions_with_children
             .keys()
             .find(|session| session.read(cx).session_id(cx) == session_id)
-        {
-            self.activate_session(session.clone(), window, cx);
+            .cloned()
+        else {
+            return;
+        };
+        if self.active_session.as_ref() != Some(&session) {
+            session.focus_handle(cx).focus(window, cx);
+            self.active_session = Some(session);
         }
+        // Also for the session that is already active: its log does not exist yet when it is
+        // first activated, so this is what fills the log view.
+        self.sync_bottom_debug_views(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn activate_session(
@@ -1649,6 +1778,22 @@ async fn register_session_inner(
                 .and_modify(|children| children.push(debug_session.downgrade()));
         }
 
+        let session = debug_session
+            .read(cx)
+            .running_state()
+            .read(cx)
+            .session()
+            .clone();
+        session.update(cx, |session, cx| {
+            session.restore_watchers(this.watch_expressions.iter().cloned(), cx)
+        });
+        cx.subscribe(&session, |this, _, event: &SessionEvent, cx| match event {
+            SessionEvent::WatchAdded(expression) => this.add_watch_expression(expression, cx),
+            SessionEvent::WatchRemoved(expression) => this.remove_watch_expression(expression, cx),
+            _ => {}
+        })
+        .detach();
+
         debug_session
     })?;
     Ok(debug_session)
@@ -2048,6 +2193,7 @@ impl Render for DebugPanel {
                                 ),
                             )
                         });
+                    let watch_list = self.render_idle_watch_list(docked_to_bottom, cx);
 
                     this.child(
                         v_flex()
@@ -2063,6 +2209,10 @@ impl Render for DebugPanel {
                                             .size_full()
                                             .child(breakpoint_list)
                                             .child(Divider::vertical().h_full())
+                                            .when_some(watch_list, |this, watch_list| {
+                                                this.child(watch_list)
+                                                    .child(Divider::vertical().h_full())
+                                            })
                                             .child(welcome_experience)
                                             .child(Divider::vertical().h_full()),
                                     )
@@ -2072,6 +2222,9 @@ impl Render for DebugPanel {
                                             .size_full()
                                             .child(welcome_experience)
                                             .child(Divider::horizontal())
+                                            .when_some(watch_list, |this, watch_list| {
+                                                this.child(watch_list).child(Divider::horizontal())
+                                            })
                                             .child(breakpoint_list),
                                     )
                                 }

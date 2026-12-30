@@ -5051,6 +5051,53 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_opening_a_folder_with_a_file_in_it_restores_the_folder(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+
+        let app_state = cx.update(crate::AppState::test);
+        cx.update(|cx| crate::init(app_state.clone(), cx));
+        let dir = unique_test_dir(app_state.fs.as_fake().as_ref(), "folder-with-file").await;
+        let file = dir.join("file.txt");
+        app_state
+            .fs
+            .as_fake()
+            .insert_file(&file, b"text".to_vec())
+            .await;
+
+        let mut workspace_ids = Vec::new();
+        for paths in [vec![dir.clone()], vec![dir.clone(), file.clone()]] {
+            let result = cx
+                .update(|cx| {
+                    crate::Workspace::new_local(
+                        paths,
+                        app_state.clone(),
+                        None,
+                        None,
+                        None,
+                        crate::OpenMode::NewWindow,
+                        cx,
+                    )
+                })
+                .await
+                .unwrap();
+            result
+                .window
+                .update(cx, |_, window, cx| {
+                    result.workspace.update(cx, |workspace, cx| {
+                        workspace_ids.push(workspace.database_id());
+                        workspace.flush_serialization(window, cx)
+                    })
+                })
+                .unwrap()
+                .await;
+        }
+        assert!(workspace_ids[0].is_some());
+        assert_eq!(workspace_ids[0], workspace_ids[1]);
+    }
+
+    #[gpui::test]
     async fn test_pending_serialization_flushed_on_shutdown(cx: &mut gpui::TestAppContext) {
         crate::tests::init_test(cx);
 

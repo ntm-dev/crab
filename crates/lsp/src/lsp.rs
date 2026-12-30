@@ -19,7 +19,7 @@ use postage::{barrier, prelude::Stream};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
-use util::command::{Child, Stdio};
+use util::{command::Stdio, process::ProcessTree};
 
 use gpui_util::{ResultExt, TryFutureExt};
 use std::path::Path;
@@ -137,7 +137,7 @@ pub struct LanguageServer {
     #[allow(clippy::type_complexity)]
     io_tasks: Mutex<Option<(Task<Option<()>>, Task<Option<()>>)>>,
     output_done_rx: Mutex<Option<barrier::Receiver>>,
-    server: Arc<Mutex<Option<Child>>>,
+    server: Arc<Mutex<Option<ProcessTree>>>,
     workspace_folders: Option<Arc<Mutex<BTreeSet<Uri>>>>,
     root_uri: Uri,
 }
@@ -535,7 +535,7 @@ impl LanguageServer {
             working_dir,
             binary.arguments
         );
-        let mut command = util::command::new_command(&binary.path);
+        let mut command = util::command::new_command_in_new_process_group(&binary.path);
         command
             .current_dir(working_dir)
             .args(&binary.arguments)
@@ -545,8 +545,7 @@ impl LanguageServer {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut server = command
-            .spawn()
+        let mut server = ProcessTree::spawn(&mut command)
             .with_context(|| format!("failed to spawn command {command:?}",))?;
 
         let stdin = server.stdin.take().unwrap();
@@ -586,7 +585,7 @@ impl LanguageServer {
         stdout: Stdout,
         stderr: Option<Stderr>,
         stderr_capture: Arc<Mutex<Option<String>>>,
-        server: Option<Child>,
+        server: Option<ProcessTree>,
         code_action_kinds: Option<Vec<CodeActionKind>>,
         binary: LanguageServerBinary,
         root_uri: Uri,
@@ -1244,7 +1243,7 @@ impl LanguageServer {
             Self::notify_internal::<notification::Exit>(&notification_serializers, ()).ok();
             notification_serializers.close();
             output_done.recv().await;
-            server.lock().take().map(|mut child| child.kill());
+            drop(server.lock().take());
             drop(tasks);
             log::debug!("language server shutdown finished");
             Some(())

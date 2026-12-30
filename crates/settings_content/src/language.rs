@@ -291,7 +291,7 @@ pub struct LanguageSettingsContent {
     /// - "combined": Use LSP semantic tokens together with tree-sitter highlighting.
     /// - "full": Use LSP semantic tokens exclusively, replacing tree-sitter highlighting.
     ///
-    /// Default: "off"
+    /// Default: "combined"
     pub semantic_tokens: Option<SemanticTokens>,
     /// Controls whether folding ranges from language servers are used instead of
     /// tree-sitter and indent-based folding.

@@ -7,6 +7,12 @@
 # mirror live captures from CLI 2.1.228. Driven by
 # crates/harness/tests/claude.rs.
 
+# One session goes on outside, and nothing can end it.
+if [ "$1 $2" = "agents --json" ]; then
+  echo '[{"id":"stays","sessionId":"stays","kind":"background","cwd":"/crab/outside","status":"busy"}]'
+  exit 0
+fi
+
 read -r first || exit 1
 
 emit() { printf '%s\n' "$1"; }

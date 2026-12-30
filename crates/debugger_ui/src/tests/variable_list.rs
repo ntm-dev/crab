@@ -17,7 +17,7 @@ use dap::{
     Scope, StackFrame, Variable,
     requests::{Evaluate, Initialize, Launch, Scopes, StackTrace, Variables},
 };
-use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
+use gpui::{BackgroundExecutor, TaskExt as _, TestAppContext, VisualTestContext};
 use menu::{SelectFirst, SelectNext, SelectPrevious};
 use project::{FakeFs, Project};
 use serde_json::json;
@@ -2078,6 +2078,95 @@ async fn test_it_fetches_scopes_variables_when_you_select_a_stack_frame(
         assert_eq!(stack_frames, stack_frame_list);
 
         assert_eq!(variables, frame_2_variables,);
+    });
+}
+
+#[gpui::test]
+async fn test_watch_expressions_outlive_the_session(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({ "test.js": "" }))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let workspace_id = workspace
+        .update(cx, |multi, _, cx| {
+            multi.workspace().update(cx, |workspace, _| {
+                workspace.set_random_database_id();
+                workspace.database_id().unwrap()
+            })
+        })
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let saved_expressions = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            crate::persistence::load_watch_expressions(
+                workspace_id,
+                &db::kvp::KeyValueStore::global(cx),
+            )
+            .unwrap()
+        })
+    };
+
+    let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    // Nothing is stopped yet, so there is no frame to evaluate these in.
+    session.update(cx, |session, cx| {
+        for expression in ["second", "first", "third"] {
+            session
+                .add_watcher(expression.into(), None, cx)
+                .detach_and_log_err(cx);
+        }
+        session.remove_watcher("third".into(), cx);
+    });
+    assert_eq!(saved_expressions(cx), ["second", "first"]);
+
+    session
+        .update(cx, |session, cx| session.shutdown(cx))
+        .await;
+    cx.run_until_parked();
+
+    let session = start_debug_session(&workspace, cx, |client| {
+        client.on_request::<Evaluate, _>(|_, args| match args.expression.as_str() {
+            "first" => Ok(dap::EvaluateResponse {
+                result: "1".to_owned(),
+                type_: None,
+                presentation_hint: None,
+                variables_reference: 0,
+                named_variables: None,
+                indexed_variables: None,
+                memory_reference: None,
+                value_location_reference: None,
+            }),
+            _ => Err(dap::ErrorResponse { error: None }),
+        });
+    })
+    .unwrap();
+    active_debug_session_panel(workspace, cx).update(cx, |panel, cx| {
+        panel.running_state().update(cx, |running_state, cx| {
+            running_state.watch_list().update(cx, |list, _| {
+                list.assert_visual_entries(vec!["> second", "> first"]);
+            });
+        });
+    });
+
+    session.update(cx, |session, cx| session.refresh_watchers(1, cx));
+    cx.run_until_parked();
+    session.update(cx, |session, cx| {
+        assert_eq!(session.watchers()["first"].value, "1");
+        assert_ne!(session.watchers()["second"].value, "not available");
+
+        // A pending evaluation must not bring a removed watch back.
+        session.refresh_watchers(1, cx);
+        session.remove_watcher("first".into(), cx);
+    });
+    assert_eq!(saved_expressions(cx), ["second"]);
+    session.update(cx, |session, _| {
+        assert_eq!(session.watchers().len(), 1);
     });
 }
 

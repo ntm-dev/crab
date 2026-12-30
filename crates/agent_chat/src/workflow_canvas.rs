@@ -240,7 +240,7 @@ impl Render for CanvasModal {
                     .map_or(Status::Blocked, |state| state.status);
                 let background = match status {
                     Status::Blocked => colors.element_background,
-                    Status::Ready => status_colors.warning_background,
+                    Status::Ready | Status::Paused => status_colors.warning_background,
                     Status::Running => status_colors.info_background,
                     Status::Done => status_colors.success_background,
                     Status::Failed => status_colors.error_background,

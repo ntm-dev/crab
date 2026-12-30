@@ -280,8 +280,8 @@ impl Console {
 
             if let Some(stack_frame_id) = self.stack_frame_list.read(cx).opened_stack_frame_id() {
                 session
-                    .add_watcher(expression.into(), stack_frame_id, cx)
-                    .detach();
+                    .add_watcher(expression.into(), Some(stack_frame_id), cx)
+                    .detach_and_log_err(cx);
             }
         });
     }

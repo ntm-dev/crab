@@ -277,5 +277,10 @@
   "Raw": "Văn bản gốc",
   "Settings": "Cài đặt",
   "Show the text as the agent wrote it": "Hiện nguyên văn agent đã viết",
+  "\"{node}\" is paused.": "\"{node}\" đang tạm dừng.",
+  "Paused": "Tạm dừng",
+  "{count} tasks are paused.": "{count} tác vụ đang tạm dừng.",
+  "{task} goes on": "{task} chạy tiếp",
+  "{task} is paused": "{task} đang tạm dừng",
   "Splits the goal into tasks while the workflow runs, hands them to other agents and checks their results": "Chia mục tiêu thành các tác vụ trong lúc workflow chạy, giao cho các agent khác và kiểm tra kết quả của chúng"
 }

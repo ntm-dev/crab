@@ -1271,3 +1271,95 @@ async fn test_stack_frame_filter_persistence(
         );
     });
 }
+
+#[gpui::test]
+async fn test_step_does_not_return_to_previous_line(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    use dap::requests::Next;
+    use language::ToPoint as _;
+    use project::debugger::breakpoint_store::BreakpointStoreEvent;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    init_test(cx);
+    let source = (0..20)
+        .map(|row| format!("let variable_{row} = {row};\n"))
+        .collect::<String>();
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({ "main.rs": source }))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    let client = session.update(cx, |session, _| session.adapter_client().unwrap());
+
+    let line = Arc::new(AtomicU64::new(1));
+    let ids = AtomicU64::new(1);
+    client.on_request::<Threads, _>(|_, _| {
+        Ok(serde_json::from_value(json!({"threads": [{"id": 1, "name": "main"}]})).unwrap())
+    });
+    client.on_request::<StackTrace, _>({
+        let line = line.clone();
+        move |_, _| {
+            Ok(serde_json::from_value(json!({ "stackFrames": [{
+                "id": ids.fetch_add(1, Ordering::SeqCst),
+                "name": "main",
+                "line": line.load(Ordering::SeqCst),
+                "column": 1,
+                "source": {"name": "main.rs", "path": path!("/project/main.rs")},
+            }]}))
+            .unwrap())
+        }
+    });
+    client.on_request::<Scopes, _>(|_, _| Ok(dap::ScopesResponse { scopes: Vec::new() }));
+    client.on_request::<Next, _>(|_, _| Ok(()));
+
+    let highlighted_lines = Rc::new(RefCell::new(Vec::new()));
+    let breakpoint_store = project.read_with(cx, |project, _| project.breakpoint_store());
+    let _subscription = cx.update(|_, cx| {
+        let highlighted_lines = highlighted_lines.clone();
+        let project = project.clone();
+        cx.subscribe(&breakpoint_store, move |store, event, cx| {
+            if !matches!(event, BreakpointStoreEvent::SetDebugLine) {
+                return;
+            }
+            let position = store.read(cx).active_position().unwrap().position;
+            let buffer = project
+                .read(cx)
+                .buffer_for_id(position.buffer_id, cx)
+                .unwrap();
+            let row = position.to_point(&buffer.read(cx).snapshot()).row;
+            highlighted_lines.borrow_mut().push(row as u64 + 1);
+        })
+    });
+    let stopped: dap::StoppedEvent = serde_json::from_value(
+        json!({"reason": "step", "threadId": 1, "allThreadsStopped": false}),
+    )
+    .unwrap();
+
+    for step in 0..3 {
+        let expected = line.fetch_add(1, Ordering::SeqCst) + 1;
+        highlighted_lines.borrow_mut().clear();
+        if step > 0 {
+            active_debug_session_panel(workspace, cx).update(cx, |panel, cx| {
+                panel
+                    .running_state()
+                    .update(cx, |running, cx| running.step_over(cx));
+            });
+        }
+        client
+            .fake_event(dap::messages::Events::Stopped(stopped.clone()))
+            .await;
+        cx.run_until_parked();
+        let highlighted_lines = highlighted_lines.borrow();
+        assert!(!highlighted_lines.is_empty());
+        assert!(
+            highlighted_lines.iter().all(|line| *line == expected),
+            "stopped on line {expected}, but highlighted {highlighted_lines:?}"
+        );
+    }
+}

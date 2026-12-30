@@ -31,6 +31,8 @@ pub struct AgentChatSettings {
     pub confirm_quit_while_working: bool,
     pub prevent_idle_sleep: bool,
     pub clean_up_workflow_worktrees: bool,
+    pub resume_paused_workflows: bool,
+    pub show_outside_sessions: bool,
     pub clean_up_agent_sessions: bool,
     pub claude_in_chrome: bool,
     pub commit_message: CommitMessageSettings,
@@ -114,6 +116,8 @@ impl Settings for AgentChatSettings {
             confirm_quit_while_working: content.confirm_quit_while_working.unwrap_or(true),
             prevent_idle_sleep: content.prevent_idle_sleep.unwrap_or(true),
             clean_up_workflow_worktrees: content.clean_up_workflow_worktrees.unwrap_or(true),
+            resume_paused_workflows: content.resume_paused_workflows.unwrap_or(true),
+            show_outside_sessions: content.show_outside_sessions.unwrap_or(false),
             clean_up_agent_sessions: content.clean_up_agent_sessions.unwrap_or(false),
             claude_in_chrome: content.claude_in_chrome.unwrap_or(true),
             commit_message: {

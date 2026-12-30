@@ -3,12 +3,14 @@
 
 use crate::{
     AgentChatSettings, AgentKind,
-    agent_panel::{chat_roots, create_session_in_worktree_from, open_chat, store_for},
+    agent_panel::{
+        agent_chat_enabled, chat_roots, create_session_in_worktree_from, open_chat, store_for,
+    },
     scratch_repo::ScratchRepo,
     session::{AgentSession, AgentStore, RunSettings, SessionEvent, WORKFLOW_RUNS_DIRECTORY},
     turn_history, workflow_worktrees,
 };
-use agent_harness::{PermissionMode, ReasoningLevel};
+use agent_harness::{Interruption, InterruptionCause, PermissionMode, ReasoningLevel};
 use collections::{HashMap, HashSet};
 use editor::Editor;
 use gpui::{
@@ -18,8 +20,8 @@ use gpui::{
 };
 use i18n::t;
 use orchestrator::{
-    Request, Run, Status, TaskResult, TaskSettings, TaskSpec, Workflow, requests_directory, take_requests,
-    write_result,
+    Pause, PauseCause, Request, Run, Status, TaskResult, TaskSettings, TaskSpec, Workflow,
+    requests_directory, take_requests, write_result,
 };
 use project::Project;
 use settings::Settings as _;
@@ -203,6 +205,8 @@ pub(crate) struct Driver {
     /// The tasks whose turn ended while subagents they started still work in the background (see
     /// [`Self::wait_for_subagents`]).
     settling: HashMap<String, gpui::Task<()>>,
+    /// The paused tasks whose chat is being opened again, after Crab was closed meanwhile.
+    reopening: HashSet<String>,
     /// What waits for the coordinator between its turns.
     coordinators: Coordinators,
     /// Removes the worktrees that are not needed once the run has ended.
@@ -560,7 +564,7 @@ impl Coordinators {
         let Some(coordinator) = run.added_by.get(task) else {
             return CoordinatorStep::Nothing;
         };
-        if run.status(coordinator) != Some(Status::Running) || run.reported.contains(task) {
+        if !has_agent(run, coordinator) || run.reported.contains(task) {
             return CoordinatorStep::Nothing;
         }
         let queued = self.reports.entry(coordinator.clone()).or_default();
@@ -665,6 +669,96 @@ impl Coordinators {
         self.wakes.remove(coordinator);
         self.idle.remove(coordinator);
     }
+
+    /// Paused task `id` goes on in its chat after Crab was closed: a coordinator is yet to hear
+    /// of what ended meanwhile.
+    fn reopened(&mut self, run: &Run, id: &str) {
+        if run.workflow.coordinator() != Some(id) {
+            return;
+        }
+        let ended = added_tasks(run, id)
+            .filter(|task| matches!(run.status(task), Some(Status::Done | Status::Failed)))
+            .filter(|task| !run.reported.contains(*task))
+            .map(str::to_string)
+            .collect();
+        self.reports.insert(id.to_string(), ended);
+    }
+}
+
+/// Whether task `id` has an agent that hears what is left for it: at work, or cut off and to go
+/// on in the same chat.
+fn has_agent(run: &Run, id: &str) -> bool {
+    matches!(run.status(id), Some(Status::Running | Status::Paused))
+}
+
+/// What the agent of a task that was cut off is told, in the chat it was cut off in.
+const CARRY_ON: &str = "You were cut off before you finished: the service you run on could not \
+                        be reached or refused to go on. That is over now. Look at what you had \
+                        already done, do not start over, and carry on from there. End with the \
+                        report your task asks for.";
+
+/// How long a task whose agent was cut off waits, in minutes, by how many times it was before.
+const PAUSE_MINUTES: [u64; 5] = [1, 2, 5, 10, 15];
+
+/// A usage limit is given this long after the time it is said to reset at.
+const RESET_MARGIN: Duration = Duration::from_secs(60);
+
+/// When, in milliseconds since the Unix epoch, a task cut off at `now` is worth another go.
+fn resume_time(interruption: Interruption, pauses: u32, now: u64) -> Option<u64> {
+    let in_minutes = |minutes: u64| now + minutes * 60 * 1_000;
+    let waited = PAUSE_MINUTES
+        .get(pauses as usize)
+        .or(PAUSE_MINUTES.last())
+        .copied()
+        .unwrap_or(1);
+    match interruption.cause {
+        InterruptionCause::UsageLimit => Some(
+            interruption
+                .resets_at
+                .and_then(|seconds| u64::try_from(seconds).ok())
+                .map(|seconds| seconds.saturating_mul(1_000) + RESET_MARGIN.as_millis() as u64)
+                .filter(|at| *at > now)
+                .unwrap_or_else(|| in_minutes(15)),
+        ),
+        InterruptionCause::Network | InterruptionCause::Unavailable => Some(in_minutes(waited)),
+        InterruptionCause::SignIn | InterruptionCause::Billing => None,
+    }
+}
+
+fn pause_cause(cause: InterruptionCause) -> PauseCause {
+    match cause {
+        InterruptionCause::UsageLimit => PauseCause::UsageLimit,
+        InterruptionCause::Network => PauseCause::Network,
+        InterruptionCause::Unavailable => PauseCause::Unavailable,
+        InterruptionCause::SignIn => PauseCause::SignIn,
+        InterruptionCause::Billing => PauseCause::Billing,
+    }
+}
+
+/// Why a task is paused, and when or how it goes on, in one line.
+pub fn pause_label(pause: &Pause, cx: &App) -> SharedString {
+    let reason = match pause.cause {
+        PauseCause::UsageLimit => t!("The agent's usage limit is used up."),
+        PauseCause::Network => t!("The agent has no connection to its service."),
+        PauseCause::Unavailable => t!("The agent's service is overloaded or down."),
+        PauseCause::SignIn => t!("The agent has to be signed in again."),
+        PauseCause::Billing => t!("There is a problem with the agent's plan or payment."),
+    };
+    let now = orchestrator::now_ms();
+    let automatic = AgentChatSettings::get_global(cx).resume_paused_workflows;
+    let next = match pause.resume_at {
+        Some(at) if automatic && at > now => t!(
+            "It goes on by itself at {time}.",
+            time = orchestrator::schedule::clock_label(at, now)
+        ),
+        Some(_) if automatic => t!("It is about to go on by itself."),
+        Some(at) if at > now && pause.cause == PauseCause::UsageLimit => t!(
+            "The limit resets at {time}; then click Continue.",
+            time = orchestrator::schedule::clock_label(at, now)
+        ),
+        _ => t!("Click Continue once that is solved."),
+    };
+    format!("{reason} {next}").into()
 }
 
 /// The tasks `coordinator` added, in the order it added them.
@@ -1169,18 +1263,16 @@ pub(crate) fn resume_workflow(
         );
         return;
     };
-    let already_running = cx.has_global::<Drivers>()
-        && cx
-            .global::<Drivers>()
-            .0
-            .iter()
-            .any(|driver| driver.read(cx).run_path == run_path);
-    if already_running {
-        show(
-            workspace,
-            t!("That workflow is already running.").to_string(),
-            cx,
-        );
+    if let Some(driver) = driver_at(&run_path, cx) {
+        if driver.read(cx).run.paused().is_empty() {
+            show(
+                workspace,
+                t!("That workflow is already running.").to_string(),
+                cx,
+            );
+        } else {
+            driver.update(cx, |driver, cx| driver.resume_paused(cx));
+        }
         return;
     }
     let lock = match RunLock::take(&run_path) {
@@ -1208,7 +1300,158 @@ pub(crate) fn resume_workflow(
         .to_string(),
         cx,
     );
-    start_driver(workspace, run, run_path, lock, cx);
+    start_driver(workspace, run, run_path, lock, cx)
+        .update(cx, |driver, cx| driver.resume_paused(cx));
+}
+
+fn driver_at(run_path: &Path, cx: &App) -> Option<Entity<Driver>> {
+    cx.try_global::<Drivers>()?
+        .0
+        .iter()
+        .find(|driver| driver.read(cx).run_path == run_path)
+        .cloned()
+}
+
+/// Has the paused tasks of the run saved at `run_path` go on now. A run nobody carries out any
+/// more, since Crab was closed, is carried out in `workspace` again, which must have its project
+/// open.
+pub(crate) fn resume_paused_run(
+    workspace: &mut Workspace,
+    run_path: &Path,
+    cx: &mut Context<Workspace>,
+) -> anyhow::Result<()> {
+    let driver = match driver_at(run_path, cx) {
+        Some(driver) => driver,
+        None => {
+            let run = Run::load(run_path)?;
+            if let Some(message) = missing_agent(&run.workflow, cx) {
+                anyhow::bail!(message);
+            }
+            let store = store_for(workspace, cx);
+            if let Some(project) = project_of(&run, store.read(cx)) {
+                anyhow::ensure!(
+                    chat_roots(workspace.project(), cx).contains(&project),
+                    t!(
+                        "open {folder} in this window first",
+                        folder = project.display()
+                    )
+                );
+            }
+            reopen_run(workspace, run_path, cx)?
+        }
+    };
+    driver.update(cx, |driver, cx| driver.resume_paused(cx));
+    Ok(())
+}
+
+/// Carries out the run saved at `run_path` in `workspace` again, with its paused tasks still
+/// paused.
+fn reopen_run(
+    workspace: &mut Workspace,
+    run_path: &Path,
+    cx: &mut Context<Workspace>,
+) -> anyhow::Result<Entity<Driver>> {
+    let lock = RunLock::take(run_path)?;
+    anyhow::ensure!(lock.is_some(), t!("the workflow is open in another Crab"));
+    // Read only now that no other Crab can carry it on.
+    let mut run = Run::load(run_path)?;
+    anyhow::ensure!(!run.paused().is_empty(), t!("none of its tasks is paused"));
+    run.recover_after_restart();
+    Ok(start_driver(workspace, run, run_path.to_path_buf(), lock, cx))
+}
+
+/// The project the tasks of `run` work on, as the chat of one of them remembers it.
+fn project_of(run: &Run, store: &AgentStore) -> Option<PathBuf> {
+    let chats: HashSet<&str> = run
+        .states
+        .values()
+        .filter_map(|state| state.chat.as_deref())
+        .collect();
+    store
+        .sessions_metadata()
+        .find(|metadata| chats.contains(metadata.id.as_str()))
+        .map(|metadata| metadata.project_root().to_path_buf())
+}
+
+/// How often the paused runs left when Crab was closed are looked for: their project may be
+/// opened at any time.
+const PICK_UP_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Goes on with the runs that were paused when Crab was closed, each once a window has its
+/// project open, unless the user turned that off. Only the app itself calls this: tests must not
+/// carry out the user's runs.
+pub fn watch_paused_workflows(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(PICK_UP_INTERVAL).await;
+            let looking = cx.update(|cx| {
+                agent_chat_enabled(cx)
+                    && AgentChatSettings::get_global(cx).resume_paused_workflows
+            });
+            if looking {
+                let found = cx
+                    .background_spawn(async { paused_runs(&runs_directory()) })
+                    .await;
+                cx.update(|cx| pick_up(found, cx));
+            }
+        }
+    })
+    .detach();
+}
+
+/// The saved runs in `directory` with paused tasks, but not those whose workflow ran again since.
+fn paused_runs(directory: &Path) -> Vec<(PathBuf, Run)> {
+    let runs = Run::saved_runs(directory);
+    runs.iter()
+        .filter(|saved| !saved.run.paused().is_empty())
+        .filter(|saved| {
+            !runs.iter().any(|other| {
+                workflow_worktrees::workflow_of(&other.run)
+                    == workflow_worktrees::workflow_of(&saved.run)
+                    && other.run.started_at > saved.run.started_at
+            })
+        })
+        .map(|saved| (saved.path.clone(), saved.run.clone()))
+        .collect()
+}
+
+fn pick_up(found: Vec<(PathBuf, Run)>, cx: &mut App) {
+    for (run_path, run) in found {
+        if driver_at(&run_path, cx).is_some()
+            || RunLock::is_held(&run_path)
+            || missing_agent(&run.workflow, cx).is_some()
+        {
+            continue;
+        }
+        let windows = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<workspace::MultiWorkspace>())
+            .collect::<Vec<_>>();
+        for window in windows {
+            let picked = window.update(cx, |windows, _, cx| {
+                let workspaces: Vec<Entity<Workspace>> = windows.workspaces().cloned().collect();
+                workspaces.into_iter().any(|workspace| {
+                    workspace.update(cx, |workspace, cx| {
+                        let store = store_for(workspace, cx);
+                        let is_open = project_of(&run, store.read(cx)).is_some_and(|project| {
+                            chat_roots(workspace.project(), cx).contains(&project)
+                        });
+                        is_open
+                            && reopen_run(workspace, &run_path, cx)
+                                .log_err()
+                                .inspect(|driver| {
+                                    driver.update(cx, |driver, cx| driver.report_pause(cx))
+                                })
+                                .is_some()
+                    })
+                })
+            });
+            if picked.log_err() == Some(true) {
+                break;
+            }
+        }
+    }
 }
 
 fn start_driver(
@@ -1236,6 +1479,7 @@ fn start_driver(
                 let looked = this.update(cx, |this, cx| {
                     this.answer_requests(cx);
                     this.start_due(cx);
+                    this.resume_due(orchestrator::now_ms(), cx);
                 });
                 if looked.is_err() {
                     break;
@@ -1275,6 +1519,7 @@ impl Driver {
             inbox: HashMap::default(),
             message_turns: HashMap::default(),
             settling: HashMap::default(),
+            reopening: HashSet::default(),
             coordinators: Coordinators::default(),
             cleaning: gpui::Task::ready(()),
             _subscriptions: Vec::new(),
@@ -1331,8 +1576,180 @@ impl Driver {
             session.update(cx, |session, cx| session.stop(cx));
         }
         self.save(cx);
+        self.report_pause(cx);
         self.toast(ended_message(&self.run), cx);
         self.clean_up(cx);
+    }
+
+    /// The agent of running task `id` was cut off, which `message` tells: the task waits, and
+    /// goes on in the same chat (see [`Self::resume_due`]).
+    fn pause(
+        &mut self,
+        id: &str,
+        interruption: Interruption,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.settling.remove(id);
+        // A turn the user gave a waiting coordinator may be the one cut off: what arrives now
+        // waits for it to go on.
+        self.coordinators.idle.remove(id);
+        let pauses = self.run.states.get(id).map_or(0, |state| state.pauses);
+        let pause = Pause {
+            cause: pause_cause(interruption.cause),
+            message,
+            resume_at: resume_time(interruption, pauses, orchestrator::now_ms()),
+            conflicted: self.conflicted.get(id).cloned().unwrap_or_default(),
+        };
+        self.run.pause(id, pause).log_err();
+        self.save(cx);
+        self.report_pause(cx);
+    }
+
+    /// Paused task `id` is at work again, whoever saw to that.
+    fn unpause(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.run.status(id) != Some(Status::Paused) {
+            return;
+        }
+        if let Some(pause) = self.run.resume(id).log_err()
+            && !pause.conflicted.is_empty()
+        {
+            self.conflicted.insert(id.to_string(), pause.conflicted);
+        }
+        self.save(cx);
+        self.report_pause(cx);
+    }
+
+    /// Has the paused tasks go on whose time has come at `now`, if the user wants that. One whose
+    /// chat the user carried on with is at work again as it is.
+    fn resume_due(&mut self, now: u64, cx: &mut Context<Self>) {
+        let paused: Vec<(String, bool)> = self
+            .run
+            .paused()
+            .into_iter()
+            .map(|(id, pause)| (id.to_string(), pause.resume_at.is_some_and(|at| at <= now)))
+            .collect();
+        for (id, is_due) in paused {
+            let is_at_work = self
+                .chats
+                .get(&id)
+                .is_some_and(|session| session.read(cx).is_working());
+            if is_at_work {
+                self.unpause(&id, cx);
+            } else if is_due && AgentChatSettings::get_global(cx).resume_paused_workflows {
+                self.resume_task(&id, cx);
+            }
+        }
+    }
+
+    /// Has every paused task go on now.
+    pub(crate) fn resume_paused(&mut self, cx: &mut Context<Self>) {
+        let paused: Vec<String> = self
+            .run
+            .paused()
+            .into_iter()
+            .map(|(id, _)| id.to_string())
+            .collect();
+        for id in paused {
+            self.resume_task(&id, cx);
+        }
+    }
+
+    fn resume_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(session) = self.chats.get(id).cloned() {
+            self.carry_on(id, &session, cx);
+            return;
+        }
+        let Some(chat) = self.run.states.get(id).and_then(|state| state.chat.clone()) else {
+            return;
+        };
+        if !self.reopening.insert(id.to_string()) {
+            return;
+        }
+        let opening = self
+            .store
+            .update(cx, |store, cx| store.open_session(&chat, cx));
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            this.update(cx, |this, cx| {
+                this.reopening.remove(&id);
+                if this.run.status(&id) != Some(Status::Paused) {
+                    return;
+                }
+                match opened {
+                    Ok(session) => {
+                        this.chats.insert(id.clone(), session.clone());
+                        this.coordinators.reopened(&this.run, &id);
+                        this.follow(id.clone(), &session, cx);
+                        this.carry_on(&id, &session, cx);
+                    }
+                    Err(error) => {
+                        this.unpause(&id, cx);
+                        let error = t!(
+                            "its chat couldn't be opened again: {error}",
+                            error = format!("{error:#}")
+                        );
+                        this.fail(&id, error.to_string(), cx);
+                    }
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    /// Paused task `id` goes on in its chat, `session`.
+    fn carry_on(&mut self, id: &str, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
+        self.unpause(id, cx);
+        if session.read(cx).is_working() {
+            return;
+        }
+        // An agent that was cut off before its chat even began knows nothing of the task.
+        let knows_task = session.read(cx).metadata().native_session_id.is_some();
+        let sent = self
+            .run
+            .states
+            .get(id)
+            .and_then(|state| state.tries.last()?.prompt.clone())
+            .filter(|_| !knows_task);
+        let prompt = sent.unwrap_or_else(|| CARRY_ON.to_string());
+        session.update(cx, |session, cx| session.carry_on(prompt, cx));
+    }
+
+    /// Keeps a message up for as long as tasks of the run are paused, with why and a way to have
+    /// them go on.
+    fn report_pause(&self, cx: &mut Context<Self>) {
+        struct Paused;
+        let id = NotificationId::composite::<Paused>(SharedString::from(
+            self.run_path.to_string_lossy().into_owned(),
+        ));
+        let toast = self.run.paused().first().map(|(_, pause)| {
+            let driver = cx.entity().downgrade();
+            let message = t!(
+                "Workflow '{name}' is paused. {reason}",
+                name = self.run.workflow.name.clone(),
+                reason = pause_label(pause, cx)
+            );
+            Toast::new(id.clone(), message.to_string()).on_click(
+                t!("Continue").to_string(),
+                move |_, cx| {
+                    driver
+                        .update(cx, |driver, cx| driver.resume_paused(cx))
+                        .log_err();
+                },
+            )
+        });
+        let workspace = self.workspace.clone();
+        // The click on the message comes while the workspace shows it.
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |workspace, cx| match toast {
+                    Some(toast) => workspace.show_toast(toast, cx),
+                    None => workspace.dismiss_toast(&id, cx),
+                })
+                .log_err();
+        });
     }
 
     /// Removes the worktrees of the tasks whose results others took in, now that the run ended.
@@ -1457,7 +1874,7 @@ impl Driver {
         woken: &mut Vec<String>,
     ) -> Result<(), String> {
         let to_coordinator = self.run.workflow.coordinator() == Some(to);
-        if !self.chats.contains_key(to) || self.run.status(to) != Some(Status::Running) {
+        if !self.chats.contains_key(to) || !has_agent(&self.run, to) {
             return Err(format!("task `{to}` is not running"));
         }
         if to_coordinator && !self.coordinators.takes_turns(to) {
@@ -1889,14 +2306,17 @@ impl Driver {
             }
             match event {
                 SessionEvent::Finished { errored: true } => {
+                    // The user may have gone on with a paused task's chat.
+                    this.unpause(&id, cx);
                     // The chat's own error says why, such as an agent that is not installed.
                     let error = watched
                         .read(cx)
                         .last_error()
                         .unwrap_or_else(|| "the agent stopped with an error".into());
-                    this.fail(&id, error, cx)
+                    this.cut_off(&id, &watched, error, cx)
                 }
                 SessionEvent::Finished { errored: false } => {
+                    this.unpause(&id, cx);
                     if this.settling.contains_key(&id) {
                         return;
                     }
@@ -1906,11 +2326,29 @@ impl Driver {
                         this.turn_ended(&id, &watched, cx);
                     }
                 }
-                SessionEvent::Stopped => this.fail(&id, "stopped by the user".into(), cx),
+                SessionEvent::Stopped => {
+                    this.unpause(&id, cx);
+                    this.fail(&id, "stopped by the user".into(), cx)
+                }
                 _ => {}
             }
         });
         self._subscriptions.push(subscription);
+    }
+
+    /// The agent of task `id` ended with `error`: the task waits if its chat can carry on from
+    /// there, else that was a failed try.
+    fn cut_off(
+        &mut self,
+        id: &str,
+        session: &Entity<AgentSession>,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        match session.read(cx).interruption() {
+            Some(interruption) => self.pause(id, interruption, error, cx),
+            None => self.fail(id, error, cx),
+        }
     }
 
     /// The turn of task `id` ended, but its agent started subagents in the background. What they
@@ -1946,7 +2384,7 @@ impl Driver {
                     let watch = session.update(cx, |session, _| session.take_subagent_watch());
                     if watch.cut_off {
                         let error = "the agent stopped before its subagents were done";
-                        this.fail(&id, error.into(), cx);
+                        this.cut_off(&id, &session, error.into(), cx);
                     } else {
                         this.turn_ended(&id, &session, cx);
                     }
@@ -2211,6 +2649,7 @@ pub(crate) fn status_label(status: Status) -> String {
         Status::Blocked => t!("waiting for other tasks"),
         Status::Ready => t!("ready to start"),
         Status::Running => t!("running"),
+        Status::Paused => t!("paused"),
         Status::Done => t!("done"),
         Status::Failed => t!("failed"),
     }
@@ -2239,7 +2678,10 @@ impl Render for StatusModal {
                 let status = state.map_or(Status::Blocked, |state| state.status);
                 let chat = state.and_then(|state| state.chat.clone());
                 let detail = state
-                    .and_then(|state| state.error.clone())
+                    .and_then(|state| match &state.pause {
+                        Some(pause) => Some(pause_label(pause, cx).to_string()),
+                        None => state.error.clone(),
+                    })
                     .map(|error| format!(" — {error}"))
                     .unwrap_or_default();
                 let now = orchestrator::now_ms();
@@ -2461,6 +2903,200 @@ mod tests {
             let error = driver.run.states["a"].error.as_deref();
             assert_eq!(error, Some("the agent stopped before its subagents were done"));
         });
+    }
+
+    fn cut_off_by(cause: InterruptionCause, resets_at: Option<i64>) -> Vec<AgentEvent> {
+        vec![
+            says("Half of it."),
+            AgentEvent::Interruption(Interruption { cause, resets_at }),
+            AgentEvent::Done {
+                status: DoneStatus::Errored,
+                result: None,
+                error: Some("no connection".into()),
+                session_id: None,
+            },
+        ]
+    }
+
+    /// Like [`followed`], with the chat known to the run as [`Driver::watch`] leaves it.
+    async fn at_work(
+        directory: &Path,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Driver>, Entity<AgentSession>) {
+        // What a task leaves is saved as a commit.
+        crate::turn_history::tests::git(directory, &["init", "-b", "main"]);
+        let (driver, session) = followed(directory, cx).await;
+        driver.update(cx, |driver, cx| {
+            let chat = session.read(cx).metadata().id.clone();
+            driver.run.set_chat("a", chat).unwrap();
+            driver.run.set_prompt("a", "Do it".to_string()).unwrap();
+            driver.chats.insert("a".into(), session.clone());
+        });
+        (driver, session)
+    }
+
+    fn status(driver: &Entity<Driver>, cx: &mut TestAppContext) -> Status {
+        driver.read_with(cx, |driver, _| driver.run.status("a").unwrap())
+    }
+
+    fn continue_by_itself(value: bool, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content
+                        .agent_chat
+                        .get_or_insert_default()
+                        .resume_paused_workflows = Some(value);
+                });
+            })
+        });
+    }
+
+    #[gpui::test]
+    async fn a_task_cut_off_waits_and_then_goes_on_in_its_chat(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = at_work(directory.path(), cx).await;
+        feed_events(&session, cut_off_by(InterruptionCause::Network, None), cx);
+        cx.run_until_parked();
+        assert_eq!(status(&driver, cx), Status::Paused);
+        let resume_at = driver.read_with(cx, |driver, cx| {
+            let state = &driver.run.states["a"];
+            assert!(state.error.is_none());
+            let pause = state.pause.as_ref().unwrap();
+            assert_eq!(pause.cause, PauseCause::Network);
+            assert_eq!(pause.message, "no connection");
+            assert!(pause_label(pause, cx).contains("no connection"));
+            pause.resume_at.unwrap()
+        });
+        let saved = Run::load(&directory.path().join("run.json")).unwrap();
+        assert_eq!(saved.status("a"), Some(Status::Paused));
+
+        driver.update(cx, |driver, cx| driver.resume_due(resume_at - 1, cx));
+        assert_eq!(status(&driver, cx), Status::Paused, "not yet");
+        driver.update(cx, |driver, cx| driver.resume_due(resume_at, cx));
+        assert_eq!(status(&driver, cx), Status::Running);
+        session.read_with(cx, |session, _| {
+            assert!(session.is_working());
+            assert!(session.interruption().is_none());
+        });
+
+        feed_events(&session, vec![says("All of it."), turn_done()], cx);
+        assert!(!is_active(&driver, cx));
+        crate::session::tests::run_until(cx, |cx| status(&driver, cx) == Status::Done);
+        driver.read_with(cx, |driver, _| {
+            assert_eq!(driver.run.states["a"].attempts, 1, "it was no failed try");
+        });
+    }
+
+    #[gpui::test]
+    async fn a_paused_task_waits_for_the_user_when_told_to(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = at_work(directory.path(), cx).await;
+        continue_by_itself(false, cx);
+        feed_events(&session, cut_off_by(InterruptionCause::Network, None), cx);
+        driver.update(cx, |driver, cx| driver.resume_due(u64::MAX, cx));
+        assert_eq!(status(&driver, cx), Status::Paused);
+        driver.update(cx, |driver, cx| driver.resume_paused(cx));
+        assert_eq!(status(&driver, cx), Status::Running);
+    }
+
+    #[gpui::test]
+    async fn a_task_that_needs_the_user_is_never_tried_by_itself(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = at_work(directory.path(), cx).await;
+        feed_events(&session, cut_off_by(InterruptionCause::SignIn, None), cx);
+        driver.update(cx, |driver, cx| driver.resume_due(u64::MAX, cx));
+        assert_eq!(status(&driver, cx), Status::Paused);
+    }
+
+    #[gpui::test]
+    async fn the_user_may_go_on_with_a_paused_task_in_its_chat(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = at_work(directory.path(), cx).await;
+        feed_events(&session, cut_off_by(InterruptionCause::Network, None), cx);
+        cx.run_until_parked();
+        feed_events(&session, vec![says("The user's turn.")], cx);
+        driver.update(cx, |driver, cx| driver.resume_due(0, cx));
+        assert_eq!(status(&driver, cx), Status::Running);
+        feed_events(&session, vec![turn_done()], cx);
+        assert!(!is_active(&driver, cx));
+        crate::session::tests::run_until(cx, |cx| status(&driver, cx) == Status::Done);
+    }
+
+    #[gpui::test]
+    async fn a_paused_task_goes_on_after_crab_was_closed(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (driver, session) = at_work(directory.path(), cx).await;
+        feed_events(&session, cut_off_by(InterruptionCause::Network, None), cx);
+        cx.run_until_parked();
+        let run_path = directory.path().join("run.json");
+        let reopened = driver.update(cx, |driver, cx| {
+            driver.active.clear();
+            let mut run = Run::load(&run_path).unwrap();
+            run.recover_after_restart();
+            let (project, store) = (driver.project.clone(), driver.store.clone());
+            cx.new(|_| {
+                Driver::new(run, run_path, None, project, store, WeakEntity::new_invalid())
+            })
+        });
+        reopened.update(cx, |driver, cx| {
+            driver.resume_paused(cx);
+            driver.resume_paused(cx);
+        });
+        crate::session::tests::run_until(cx, |cx| status(&reopened, cx) != Status::Paused);
+        reopened.read_with(cx, |driver, _| {
+            assert!(driver.chats.contains_key("a"));
+            assert!(driver.reopening.is_empty());
+            assert_eq!(driver.run.states["a"].attempts, 1);
+        });
+    }
+
+    #[test]
+    fn a_task_cut_off_is_tried_again_when_that_makes_sense() {
+        let minute = 60_000;
+        let now = 1_000 * minute;
+        let at = |cause, resets_at, pauses| {
+            resume_time(Interruption { cause, resets_at }, pauses, now)
+        };
+        use InterruptionCause::*;
+        assert_eq!(at(Network, None, 0), Some(now + minute));
+        assert_eq!(at(Unavailable, None, 2), Some(now + 5 * minute));
+        assert_eq!(at(Network, None, 99), Some(now + 15 * minute));
+        let resets_at = (now + 30 * minute) / 1_000;
+        assert_eq!(
+            at(UsageLimit, Some(resets_at as i64), 0),
+            Some(now + 31 * minute)
+        );
+        assert_eq!(at(UsageLimit, Some(5), 0), Some(now + 15 * minute));
+        assert_eq!(at(UsageLimit, None, 0), Some(now + 15 * minute));
+        assert_eq!(at(SignIn, None, 0), None);
+        assert_eq!(at(Billing, Some(resets_at as i64), 0), None);
+    }
+
+    #[test]
+    fn only_the_latest_run_of_a_workflow_is_gone_on_with() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut diagram = Diagram::new("Release");
+        diagram.add_node("a", 0., 0.);
+        diagram.nodes[0].prompt = "Do it".into();
+        let save = |name: &str, started_at: u64| {
+            let mut run = Run::new(diagram.to_workflow().unwrap()).unwrap();
+            run.started_at = Some(started_at);
+            run.start("a").unwrap();
+            let pause = Pause {
+                cause: PauseCause::Network,
+                message: String::new(),
+                resume_at: None,
+                conflicted: Vec::new(),
+            };
+            run.pause("a", pause).unwrap();
+            run.save(&directory.path().join(name)).unwrap();
+        };
+        save("earlier.json", 1);
+        save("later.json", 2);
+        let found = paused_runs(directory.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, directory.path().join("later.json"));
     }
 
     #[gpui::test]

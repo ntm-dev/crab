@@ -307,7 +307,7 @@ fn modified_at(path: &Path) -> i64 {
 pub(crate) struct TitleCache(Mutex<HashMap<PathBuf, (SystemTime, u64, Option<String>)>>);
 
 impl TitleCache {
-    fn title(&self, path: &Path) -> Option<String> {
+    pub(crate) fn title(&self, path: &Path) -> Option<String> {
         let metadata = std::fs::metadata(path).ok()?;
         let stamp = (metadata.modified().ok()?, metadata.len());
         let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -410,17 +410,20 @@ pub(crate) fn resume_point(config_dir: &Path, session_id: &str, prompt: &str) ->
     ResumePoint::NotFound
 }
 
+/// Where the CLI saves chat `session_id` of `cwd`.
+pub(crate) fn session_file(config_dir: &Path, cwd: &Path, session_id: &str) -> Option<PathBuf> {
+    valid_session_id(session_id)
+        .then(|| project_dir(config_dir, cwd).join(format!("{session_id}.jsonl")))
+}
+
 pub(crate) fn read_history(
     config_dir: &Path,
     cwd: &Path,
     session_id: &str,
 ) -> Result<Vec<AgentEvent>, HarnessError> {
-    if !valid_session_id(session_id) {
-        return Err(HarnessError::Protocol(format!(
-            "not a Claude Code chat id: {session_id}"
-        )));
-    }
-    let path = project_dir(config_dir, cwd).join(format!("{session_id}.jsonl"));
+    let path = session_file(config_dir, cwd, session_id).ok_or_else(|| {
+        HarnessError::Protocol(format!("not a Claude Code chat id: {session_id}"))
+    })?;
     Ok(history_events(&records(&path)?))
 }
 

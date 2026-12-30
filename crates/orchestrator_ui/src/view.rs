@@ -61,6 +61,7 @@ pub enum NodeStatus {
     Blocked,
     Ready,
     Running,
+    Paused,
     Done,
     Failed,
 }
@@ -80,7 +81,7 @@ pub fn node_status_color(status: NodeStatus, cx: &App) -> Hsla {
     match status {
         NodeStatus::Idle => theme.colors().border,
         NodeStatus::Blocked => theme.colors().text_muted,
-        NodeStatus::Ready => theme.status().warning,
+        NodeStatus::Ready | NodeStatus::Paused => theme.status().warning,
         NodeStatus::Running => theme.status().info,
         NodeStatus::Done => theme.status().success,
         NodeStatus::Failed => theme.status().error,

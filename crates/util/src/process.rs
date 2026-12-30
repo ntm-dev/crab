@@ -13,6 +13,55 @@ pub struct Child {
     process: smol::process::Child,
     #[cfg(windows)]
     job: Option<windows_job::JobObject>,
+    #[cfg(not(windows))]
+    parent_exit_watcher: Option<ParentExitWatcher>,
+}
+
+/// A shell that waits for the pipe to this process to close, which the OS does
+/// however this process ends, and then kills the watched process group.
+#[cfg(not(windows))]
+struct ParentExitWatcher(smol::process::Child);
+
+#[cfg(not(windows))]
+impl ParentExitWatcher {
+    /// With a grace period, the group is first asked to terminate and gets that
+    /// many seconds to do so.
+    fn new(process_group: u32, grace_period_seconds: u32) -> Result<Self> {
+        const SCRIPT: &str = r#"
+            read -r _
+            if [ "$2" -gt 0 ]; then
+                kill -s TERM -- "-$1"
+                sleep "$2"
+            fi
+            kill -s KILL -- "-$1"
+        "#;
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", SCRIPT, "sh"])
+            .arg(process_group.to_string())
+            .arg(grace_period_seconds.to_string())
+            .current_dir("/");
+        // Whatever signals this process's group must not take the watcher with it.
+        crate::set_pre_exec_to_start_new_session(&mut command);
+        let watcher = smol::process::Command::from(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to spawn the parent exit watcher")?;
+        Ok(Self(watcher))
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for ParentExitWatcher {
+    fn drop(&mut self) {
+        // The pipe closes right after this, and a shell that is still alive then
+        // would kill the group.
+        if let Err(error) = self.0.kill() {
+            log::error!("failed to stop the parent exit watcher: {error}");
+        }
+    }
 }
 
 impl std::ops::Deref for Child {
@@ -50,7 +99,21 @@ impl Child {
                     crate::redact::redact_command(&format!("{command:?}"))
                 )
             })?;
-        Ok(Self { process })
+        Ok(Self {
+            process,
+            parent_exit_watcher: None,
+        })
+    }
+
+    /// Makes sure the process group does not outlive this process, even when
+    /// this process crashes or is killed. On Windows, job objects already do
+    /// this for every child.
+    pub fn kill_on_parent_exit(&mut self) -> Result<()> {
+        #[cfg(not(windows))]
+        {
+            self.parent_exit_watcher = Some(ParentExitWatcher::new(self.process.id(), 0)?);
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -117,6 +180,7 @@ impl Child {
         unsafe {
             libc::killpg(pid as i32, libc::SIGKILL);
         }
+        self.parent_exit_watcher = None;
         Ok(())
     }
 
@@ -128,6 +192,179 @@ impl Child {
             self.process.kill()?;
             Ok(())
         }
+    }
+}
+
+/// A process that is killed together with everything it spawned when this is
+/// dropped, and that does not outlive this process, even when this process
+/// crashes or is killed.
+pub struct ProcessTree {
+    process: crate::command::Child,
+    #[cfg(windows)]
+    _job: Option<windows_job::JobObject>,
+    #[cfg(not(windows))]
+    _parent_exit_watcher: Option<ParentExitWatcher>,
+}
+
+impl ProcessTree {
+    /// Time to finish up for a process that this process left behind.
+    #[cfg(not(windows))]
+    const GRACE_PERIOD_SECONDS: u32 = 2;
+
+    /// The command must come from
+    /// [`new_command_in_new_process_group`](crate::command::new_command_in_new_process_group).
+    pub fn spawn(command: &mut crate::command::Command) -> std::io::Result<Self> {
+        let process = command.spawn()?;
+
+        #[cfg(windows)]
+        let _job = windows_job::JobObject::new()
+            .and_then(|job| {
+                job.assign_process(process.id())?;
+                Ok(job)
+            })
+            .map_err(|error| {
+                log::error!("failed to assign spawned process to a job object: {error:#}");
+            })
+            .ok();
+
+        #[cfg(not(windows))]
+        let _parent_exit_watcher = ParentExitWatcher::new(process.id(), Self::GRACE_PERIOD_SECONDS)
+            .map_err(|error| log::error!("{error:#}"))
+            .ok();
+
+        Ok(Self {
+            process,
+            #[cfg(windows)]
+            _job,
+            #[cfg(not(windows))]
+            _parent_exit_watcher,
+        })
+    }
+}
+
+impl std::ops::Deref for ProcessTree {
+    type Target = crate::command::Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.process
+    }
+}
+
+impl std::ops::DerefMut for ProcessTree {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.process
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // This fails when the whole group has already exited, which is fine.
+        unsafe {
+            libc::killpg(self.process.id() as i32, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod unix_tests {
+    use super::*;
+    use crate::command::{Stdio as CommandStdio, new_command_in_new_process_group};
+    use futures::{AsyncBufReadExt as _, io::BufReader};
+    use std::{
+        os::unix::process::ExitStatusExt as _,
+        time::{Duration, Instant},
+    };
+
+    /// Returns a shell that ignores SIGTERM, and the pid of its child, which does too.
+    fn spawn_stubborn_tree() -> (ProcessTree, i32) {
+        let mut command = new_command_in_new_process_group("/bin/sh");
+        command
+            .args(["-c", "trap '' TERM; sleep 60 & echo $!; wait"])
+            .stdin(CommandStdio::null())
+            .stdout(CommandStdio::piped())
+            .stderr(CommandStdio::null());
+        let mut tree = ProcessTree::spawn(&mut command).expect("failed to spawn the tree");
+        let stdout = tree.stdout.take().expect("no stdout");
+        let mut line = String::new();
+        smol::block_on(BufReader::new(stdout).read_line(&mut line))
+            .expect("failed to read the grandchild's pid");
+        let grandchild = line.trim().parse().expect("invalid pid");
+        assert!(is_alive(grandchild));
+        (tree, grandchild)
+    }
+
+    fn is_alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn assert_exits(pid: i32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_alive(pid) {
+            assert!(Instant::now() < deadline, "process {pid} is still alive");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn test_process_tree_is_killed_when_parent_exits() {
+        let (mut tree, grandchild) = spawn_stubborn_tree();
+        let watcher = tree._parent_exit_watcher.as_mut().expect("no watcher");
+        // The OS closes this pipe when the parent exits.
+        drop(watcher.0.stdin.take());
+
+        assert_exits(grandchild);
+        let status = smol::block_on(tree.status()).expect("failed to get the status");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn test_dropping_a_process_tree_kills_grandchildren() {
+        let (tree, grandchild) = spawn_stubborn_tree();
+        let child = tree.id() as i32;
+        drop(tree);
+
+        assert_exits(grandchild);
+        assert_exits(child);
+    }
+
+    fn spawn_sleep() -> Child {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("60");
+        let mut child = Child::spawn(command, Stdio::null(), Stdio::null(), Stdio::null())
+            .expect("failed to spawn sleep");
+        child
+            .kill_on_parent_exit()
+            .expect("failed to watch the parent");
+        child
+    }
+
+    #[test]
+    fn test_child_is_killed_when_parent_exits() {
+        let mut child = spawn_sleep();
+        let watcher = child.parent_exit_watcher.as_mut().expect("no watcher");
+        // The OS closes this pipe when the parent exits.
+        drop(watcher.0.stdin.take());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_status().expect("failed to get the status") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "child outlived its parent");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn test_dropping_the_watcher_leaves_the_child_running() {
+        let mut child = spawn_sleep();
+        child.parent_exit_watcher = None;
+        std::thread::sleep(Duration::from_millis(200));
+        let status = child.try_status().expect("failed to get the status");
+        child.kill().expect("failed to kill the child");
+        assert_eq!(status, None);
     }
 }
 

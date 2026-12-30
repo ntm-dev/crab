@@ -8,6 +8,7 @@ mod image_viewer;
 mod links;
 mod mermaid;
 mod outline;
+mod outside_note;
 mod persistence;
 mod queue_panel;
 mod search;
@@ -194,6 +195,7 @@ pub struct ChatView {
     turn_changes: turn_changes::TurnChangesState,
     todo_panel: todo_panel::TodoPanelState,
     workflow_note: workflow_note::WorkflowNote,
+    taking_over: outside_note::TakingOver,
     known_paths: HashMap<std::path::PathBuf, links::PathState>,
     scanned_sources: HashMap<gpui::EntityId, usize>,
     link_menu: Option<links::LinkMenu>,
@@ -373,6 +375,7 @@ impl ChatView {
             turn_changes: Default::default(),
             todo_panel: Default::default(),
             workflow_note: Default::default(),
+            taking_over: Default::default(),
             known_paths: HashMap::default(),
             scanned_sources: HashMap::default(),
             link_menu: None,
@@ -561,7 +564,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.subagent.is_some() || self.docked {
+        if self.subagent.is_some() || self.docked || self.is_outside(cx) {
             cx.propagate();
             return;
         }
@@ -690,7 +693,7 @@ impl ChatView {
     }
 
     fn rename_chat(&mut self, _: &RenameChat, window: &mut Window, cx: &mut Context<Self>) {
-        if self.subagent.is_some() || self.rename_editor.is_some() {
+        if self.subagent.is_some() || self.rename_editor.is_some() || self.is_outside(cx) {
             return;
         }
         let title = self.title(cx);
@@ -758,6 +761,10 @@ impl ChatView {
             } else {
                 self.steer_newest_queued(cx);
             }
+            return;
+        }
+        if self.is_outside(cx) {
+            self.ask_to_take_over(window, cx);
             return;
         }
         self.composer
@@ -1619,7 +1626,8 @@ impl ChatView {
                 CopySource::Text(text.clone()),
             )
         });
-        let save = (self.subagent.is_none() && !text.trim().is_empty()).then(|| SaveTarget {
+        let can_save = self.subagent.is_none() && !self.is_outside(cx);
+        let save = (can_save && !text.trim().is_empty()).then(|| SaveTarget {
             entry: index,
             source: CopySource::Text(text.clone()),
             from_agent: false,
@@ -2052,7 +2060,7 @@ impl ChatView {
             .unwrap_or_default();
         let save = message_items
             .first()
-            .filter(|_| self.subagent.is_none())
+            .filter(|_| self.subagent.is_none() && !self.is_outside(cx))
             .map(|entry| SaveTarget {
                 entry: *entry,
                 source: CopySource::Messages(message_items.clone()),
@@ -3472,6 +3480,7 @@ impl Render for ChatView {
                         .pb(px(8.))
                         .child(self.render_status_strip(cx))
                         .children(self.render_workflow_note(cx))
+                        .children(self.render_outside_note(cx))
                         .children(self.render_todo_panel(cx))
                         .children(self.render_queue_panel(cx))
                         .child(composer_area)
@@ -3591,9 +3600,9 @@ impl Item for ChatView {
     fn tab_extra_context_menu_actions(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Vec<(SharedString, Box<dyn gpui::Action>)> {
-        if self.subagent.is_some() {
+        if self.subagent.is_some() || self.is_outside(cx) {
             return Vec::new();
         }
         let move_action: (SharedString, Box<dyn gpui::Action>) = if self.docked {
@@ -3608,6 +3617,9 @@ impl Item for ChatView {
         if self.subagent.is_some() {
             return Some(Icon::new(IconName::AgentBot));
         }
+        if self.is_outside(cx) {
+            return Some(Icon::new(IconName::Terminal));
+        }
         Some(agent_icon(self.session.read(cx).kind()))
     }
 
@@ -3615,6 +3627,8 @@ impl Item for ChatView {
         let kind = self.session.read(cx).kind();
         let kind = if self.subagent.is_some() {
             t!("Subagent")
+        } else if self.is_outside(cx) {
+            t!("{agent}, outside Crab", agent = kind.label())
         } else {
             kind.label().into()
         };

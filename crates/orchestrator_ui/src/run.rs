@@ -66,6 +66,16 @@ pub trait RunStarter {
         cx: &mut Context<Workspace>,
     ) -> bool;
 
+    /// Has the paused tasks of `run` go on now.
+    fn continue_paused(
+        &self,
+        workspace: &mut Workspace,
+        run: &RunHandle,
+        cx: &mut Context<Workspace>,
+    ) {
+        agent_chat::continue_paused_run(workspace, run, cx)
+    }
+
     /// Every run of diagram `diagram_id`, newest first.
     fn history(&self, diagram_id: &str, cx: &App) -> gpui::Task<Vec<PastRun>>;
 
@@ -252,6 +262,7 @@ pub(crate) fn node_status(status: Status) -> NodeStatus {
         Status::Blocked => NodeStatus::Blocked,
         Status::Ready => NodeStatus::Ready,
         Status::Running => NodeStatus::Running,
+        Status::Paused => NodeStatus::Paused,
         Status::Done => NodeStatus::Done,
         Status::Failed => NodeStatus::Failed,
     }
@@ -263,6 +274,7 @@ pub(crate) fn status_label(status: NodeStatus) -> SharedString {
         NodeStatus::Blocked => t!("Waiting"),
         NodeStatus::Ready => t!("Ready"),
         NodeStatus::Running => t!("Running"),
+        NodeStatus::Paused => t!("Paused"),
         NodeStatus::Done => t!("Done"),
         NodeStatus::Failed => t!("Failed"),
     }
@@ -271,7 +283,7 @@ pub(crate) fn status_label(status: NodeStatus) -> SharedString {
 fn status_badge_color(status: NodeStatus) -> Color {
     match status {
         NodeStatus::Idle | NodeStatus::Blocked => Color::Muted,
-        NodeStatus::Ready => Color::Warning,
+        NodeStatus::Ready | NodeStatus::Paused => Color::Warning,
         NodeStatus::Running => Color::Info,
         NodeStatus::Done => Color::Success,
         NodeStatus::Failed => Color::Error,
@@ -356,7 +368,10 @@ pub(crate) fn card_border(
     color: Option<Hsla>,
     cx: &App,
 ) -> (Hsla, f32) {
-    if let Some(status @ (NodeStatus::Running | NodeStatus::Done | NodeStatus::Failed)) = status {
+    if let Some(
+        status @ (NodeStatus::Running | NodeStatus::Paused | NodeStatus::Done | NodeStatus::Failed),
+    ) = status
+    {
         return (node_status_color(status, cx), NODE_STATUS_BORDER_WIDTH);
     }
     match (color, selected) {

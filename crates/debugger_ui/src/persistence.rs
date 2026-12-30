@@ -8,7 +8,7 @@ use project::Project;
 use serde::{Deserialize, Serialize};
 use ui::{App, SharedString};
 use util::ResultExt;
-use workspace::{Member, Pane, PaneAxis, Workspace};
+use workspace::{Member, Pane, PaneAxis, Workspace, WorkspaceId};
 
 use crate::session::running::{
     self, DebugTerminal, RunningState, SubView, breakpoint_list::BreakpointList, console::Console,
@@ -161,6 +161,33 @@ pub(crate) async fn serialize_pane_layout(
         serialized_pane_group,
     )
     .await
+}
+
+fn watch_expressions_key(workspace_id: WorkspaceId) -> String {
+    format!("debugger-watch-expressions-{}", i64::from(workspace_id))
+}
+
+pub(crate) async fn save_watch_expressions(
+    workspace_id: WorkspaceId,
+    expressions: Vec<SharedString>,
+    kvp: KeyValueStore,
+) -> anyhow::Result<()> {
+    let expressions =
+        serde_json::to_string(&expressions).context("serializing the watch expressions")?;
+    kvp.write_kvp(watch_expressions_key(workspace_id), expressions)
+        .await
+}
+
+pub(crate) fn load_watch_expressions(
+    workspace_id: WorkspaceId,
+    kvp: &KeyValueStore,
+) -> anyhow::Result<Vec<SharedString>> {
+    match kvp.read_kvp(&watch_expressions_key(workspace_id))? {
+        Some(expressions) => {
+            serde_json::from_str(&expressions).context("deserializing the watch expressions")
+        }
+        None => Ok(Vec::new()),
+    }
 }
 
 pub(crate) fn build_serialized_layout(

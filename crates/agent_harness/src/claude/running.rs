@@ -1,0 +1,256 @@
+//! The Claude Code sessions that go on right now, in a terminal or in the background, as
+//! `claude agents` lists them.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::process::Command;
+use crate::{HarnessError, HarnessId, RunningSession, RunningState, SessionProcess};
+
+const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a session that was told to end gets to do so.
+const END_TIMEOUT: Duration = Duration::from_secs(15);
+const END_INTERVAL: Duration = Duration::from_millis(300);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Listed {
+    session_id: Option<String>,
+    cwd: Option<PathBuf>,
+    kind: Option<String>,
+    id: Option<String>,
+    pid: Option<u32>,
+    name: Option<String>,
+    status: Option<String>,
+    state: Option<String>,
+    waiting_for: Option<String>,
+    /// Milliseconds since the Unix epoch.
+    started_at: Option<i64>,
+}
+
+impl Listed {
+    fn state(&self) -> RunningState {
+        match self.status.as_deref().or(self.state.as_deref()) {
+            Some("busy" | "working") => RunningState::Working,
+            Some("waiting" | "blocked") => RunningState::Waiting {
+                on: self.waiting_for.clone(),
+            },
+            _ => RunningState::Idle,
+        }
+    }
+
+    /// `None` for one that lacks what it takes to read it and to end it.
+    fn into_running(self) -> Option<RunningSession> {
+        let state = self.state();
+        let process = match (self.kind.as_deref(), self.id, self.pid) {
+            (Some("background"), Some(id), _) => SessionProcess::Background(id),
+            (_, _, Some(pid)) => SessionProcess::Foreground(pid),
+            _ => return None,
+        };
+        Some(RunningSession {
+            id: self.session_id?,
+            agent: HarnessId::ClaudeCode,
+            title: self.name.unwrap_or_default(),
+            cwd: self.cwd?,
+            state,
+            process,
+            started_at: self.started_at.unwrap_or_default() / 1_000,
+        })
+    }
+}
+
+fn parse(output: &[u8]) -> Result<Vec<RunningSession>, HarnessError> {
+    let listed: Vec<serde_json::Value> = serde_json::from_slice(output)
+        .map_err(|error| HarnessError::Protocol(format!("`claude agents`: {error}")))?;
+    Ok(listed
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<Listed>(entry).ok()?.into_running())
+        .collect())
+}
+
+async fn output(executable: &Path, arguments: &[&str]) -> Result<Vec<u8>, HarnessError> {
+    let mut command = Command::new(executable);
+    crate::compose_child_path(&mut command, executable);
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let output = tokio::time::timeout(LIST_TIMEOUT, command.output())
+        .await
+        .map_err(|_| {
+            HarnessError::Protocol(format!("`claude {}` did not answer", arguments.join(" ")))
+        })??;
+    if !output.status.success() {
+        return Err(HarnessError::Protocol(format!(
+            "`claude {}` failed: {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+pub(crate) async fn list(executable: &Path) -> Result<Vec<RunningSession>, HarnessError> {
+    parse(&output(executable, &["agents", "--json"]).await?)
+}
+
+#[cfg(unix)]
+async fn end_process(pid: u32) -> Result<(), HarnessError> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 1)
+        .ok_or_else(|| HarnessError::Protocol(format!("not a process: {pid}")))?;
+    crate::send_signal(&pid, crate::Signal::Term);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn end_process(pid: u32) -> Result<(), HarnessError> {
+    let mut command = Command::new("taskkill");
+    command
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let status = command.status().await?;
+    if !status.success() {
+        return Err(HarnessError::Protocol(format!("couldn't end process {pid}")));
+    }
+    Ok(())
+}
+
+/// Ends session `session_id` and returns once it is gone: two processes writing one chat would
+/// spoil it. Its process is looked up right before, as another one may have its number by now.
+pub(crate) async fn end(executable: &Path, session_id: &str) -> Result<(), HarnessError> {
+    let find = || async {
+        let sessions = list(executable).await?;
+        Ok::<_, HarnessError>(
+            sessions
+                .into_iter()
+                .find(|session| session.id == session_id),
+        )
+    };
+    let Some(session) = find().await? else {
+        return Ok(());
+    };
+    match &session.process {
+        SessionProcess::Background(id) => {
+            output(executable, &["stop", id]).await?;
+        }
+        SessionProcess::Foreground(pid) => end_process(*pid).await?,
+        SessionProcess::Service => {
+            return Err(HarnessError::Protocol(
+                "Claude Code has no service that runs its chats".into(),
+            ));
+        }
+    }
+    let deadline = tokio::time::Instant::now() + END_TIMEOUT;
+    while find().await?.is_some() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(HarnessError::Protocol(
+                "the session did not end; close it yourself and try again".into(),
+            ));
+        }
+        tokio::time::sleep(END_INTERVAL).await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LISTING: &str = r#"[
+        {"pid":84481,"id":"8390cf37","cwd":"/app","kind":"background","startedAt":1798545195438,
+         "sessionId":"one","name":"probe","status":"busy","state":"working"},
+        {"pid":89697,"id":"1fe98d62","cwd":"/app","kind":"background","startedAt":1798545304493,
+         "sessionId":"two","name":"asks","status":"waiting","waitingFor":"input needed","state":"blocked"},
+        {"pid":77,"cwd":"/app/web","kind":"interactive","startedAt":1798545304493,
+         "sessionId":"three","name":"web","status":"idle"},
+        {"cwd":"/app","kind":"interactive","sessionId":"no process"},
+        {"pid":"not a number"},
+        "nonsense"
+    ]"#;
+
+    #[test]
+    fn the_listed_sessions_are_read_with_what_they_do() {
+        let sessions = parse(LISTING.as_bytes()).unwrap();
+        let read: Vec<_> = sessions
+            .iter()
+            .map(|session| (session.id.as_str(), &session.state, &session.process))
+            .collect();
+        let on = Some("input needed".to_string());
+        assert_eq!(
+            read,
+            [
+                (
+                    "one",
+                    &RunningState::Working,
+                    &SessionProcess::Background("8390cf37".into())
+                ),
+                (
+                    "two",
+                    &RunningState::Waiting { on },
+                    &SessionProcess::Background("1fe98d62".into())
+                ),
+                ("three", &RunningState::Idle, &SessionProcess::Foreground(77)),
+            ]
+        );
+        assert_eq!(sessions[0].started_at, 1_798_545_195);
+        assert!(parse(b"Usage: claude agents").is_err());
+    }
+
+    /// A stand-in for the CLI in `directory`, with one background session that is listed for as
+    /// long as the file `running` is there. `stop` is what stopping it does.
+    #[cfg(unix)]
+    fn cli(directory: &Path, stop: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let running = directory.join("running");
+        std::fs::write(&running, "").unwrap();
+        let path = directory.join("claude");
+        let script = format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n\
+             'agents --json') [ -e '{running}' ] && echo '[{{\"id\":\"b1\",\"kind\":\"background\",\
+             \"cwd\":\"/app\",\"sessionId\":\"one\",\"status\":\"busy\"}}]' || echo '[]' ;;\n\
+             'stop b1') {stop} ;;\n*) exit 2 ;;\nesac\n",
+            running = running.display(),
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ending_a_session_waits_until_it_is_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let running = directory.path().join("running");
+        let slow = format!("(sleep 1; rm '{}') >/dev/null 2>&1 &", running.display());
+        let executable = cli(directory.path(), &slow);
+        end(&executable, "another").await.unwrap();
+        assert!(running.exists(), "only the session asked for is ended");
+        end(&executable, "one").await.unwrap();
+        assert!(!running.exists());
+        end(&executable, "one").await.expect("already gone");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_that_does_not_end_is_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let refusing = cli(directory.path(), "exit 1");
+        assert!(end(&refusing, "one").await.is_err());
+        let deaf = cli(directory.path(), "true");
+        let error = end(&deaf, "one").await.unwrap_err();
+        assert!(error.to_string().contains("did not end"), "{error}");
+    }
+}

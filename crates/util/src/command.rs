@@ -17,6 +17,25 @@ pub fn new_command(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
 }
 
+/// Like [`new_command`], but on Unix the child leads a process group of its own.
+pub fn new_command_in_new_process_group(program: impl AsRef<OsStr>) -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = Command::new(program);
+        command.new_process_group();
+        command
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = new_std_command(program);
+        command.process_group(0);
+        Command(command.into())
+    }
+    #[cfg(not(unix))]
+    Command::new(program)
+}
+
 #[cfg(not(target_os = "macos"))]
 pub type Child = smol::process::Child;
 

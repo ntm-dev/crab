@@ -144,6 +144,13 @@
     // Removes the git worktrees of a workflow's finished tasks when it ends. Their work is saved
     // first. Those of failed tasks and of the last results stay until the workflow runs again.
     "clean_up_workflow_worktrees": true,
+    // Goes on by itself with a workflow that was paused because the agent's usage limit was used
+    // up or its service could not be reached: when the limit resets, or after a few minutes. When
+    // off, a paused workflow waits until you click Continue.
+    "resume_paused_workflows": true,
+    // Lists the Claude Code and OpenCode 2 sessions running outside Crab, such as in a terminal,
+    // with the chats of their project.
+    "show_outside_sessions": false,
     // Deletes the sessions Claude Code and OpenCode keep of the chats of workflow nodes: 7 days
     // after the last message to a finished node, or with the workflow. Crab keeps its own copy of
     // each chat, and sends it as text when you write to the chat again.
@@ -1175,7 +1182,7 @@
   // - "full": Use LSP semantic tokens exclusively to highlight the text, tree-sitter syntax highlighting is off.
   //
   // May require language server restart to properly apply.
-  "semantic_tokens": "off",
+  "semantic_tokens": "combined",
 
   // Controls whether folding ranges from language servers are used instead of
   // tree-sitter and indent-based folding.

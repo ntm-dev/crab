@@ -10,7 +10,7 @@ use crate::{
     turn_history,
     workflow_run::{
         Driver, Drivers, RunsInUse, StatusSource, agent_id, agent_named, forget_runs, live_driver,
-        missing_agent, runs_directory, show, start_new_run,
+        missing_agent, resume_paused_run, runs_directory, show, start_new_run,
     },
     workflow_worktrees::{Outcome, Scope, Unsaved, chats_to_clean, remove_worktrees, worktrees_of},
 };
@@ -276,6 +276,37 @@ fn start(
     run.diagram = diagram;
     let driver = start_new_run(workspace, run, cx)?;
     Some(RunHandle::live(driver, cx))
+}
+
+/// Has the paused tasks of `run` go on now, or says why they can't.
+pub fn continue_paused_run(
+    workspace: &mut Workspace,
+    run: &RunHandle,
+    cx: &mut Context<Workspace>,
+) {
+    if let Some(path) = run.path() {
+        continue_run_at(workspace, path, cx);
+    }
+}
+
+/// [`continue_paused_run`], for the run saved at `path`.
+pub(crate) fn continue_run_at(
+    workspace: &mut Workspace,
+    path: &Path,
+    cx: &mut Context<Workspace>,
+) {
+    if let Err(error) = resume_paused_run(workspace, path, cx) {
+        log::error!("continuing {}: {error:#}", path.display());
+        show(
+            workspace,
+            t!(
+                "Couldn't continue the workflow: {error}",
+                error = format!("{error:#}")
+            )
+            .to_string(),
+            cx,
+        );
+    }
 }
 
 /// Opens the chat of task `task_id` of the run. Returns whether there is one to open: the task

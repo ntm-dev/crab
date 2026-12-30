@@ -1,8 +1,8 @@
 use agent_harness::{
     AgentEvent, CancellationToken, ClaudeHarness, CodexHarness, DoneStatus, ExternalSession,
-    Harness, HarnessId, Model, OpencodeHarness, PermissionMode, ReasoningLevel, RunControls,
-    RunRequest, SkillRef, SlashCommand, SteerMessage, TOOL_OUTPUT_MAX_CHARS, ToolCall,
-    UserInputAnswer, UserInputQuestion, usage::PlanUsage,
+    Harness, HarnessId, Interruption, Model, OpencodeHarness, PermissionMode, ReasoningLevel,
+    RunControls, RunRequest, RunningSession, RunningState, SkillRef, SlashCommand, SteerMessage,
+    TOOL_OUTPUT_MAX_CHARS, ToolCall, UserInputAnswer, UserInputQuestion, usage::PlanUsage,
 };
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
@@ -12,6 +12,7 @@ use futures::{
 };
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString, Task, TaskExt as _,
+    WeakEntity,
 };
 use i18n::{n, t};
 use language::LanguageRegistry;
@@ -41,6 +42,8 @@ const NEW_CHAT_TITLE: &str = n!("New chat");
 const FORKED_NOTICE: &str = n!("Forked from \"{title}\"");
 const SIDE_CHAT_NOTICE: &str = n!("Side chat of \"{title}\"");
 const CONTINUED_NOTICE: &str = n!("Continued from a saved {source} chat");
+const TAKEN_OVER_NOTICE: &str =
+    n!("This chat ran outside Crab until here. That session was ended, and it goes on in Crab.");
 const KEEPS_LIMITS_NOTICE: &str =
     n!("{agent} keeps its current limits until this turn ends, then uses the new permission mode.");
 
@@ -166,6 +169,14 @@ impl AgentKind {
             AgentKind::Claude => HarnessId::ClaudeCode,
             AgentKind::Codex => HarnessId::Codex,
             AgentKind::Opencode => HarnessId::Opencode,
+        }
+    }
+
+    pub(crate) fn of(harness: HarnessId) -> Self {
+        match harness {
+            HarnessId::ClaudeCode => AgentKind::Claude,
+            HarnessId::Codex => AgentKind::Codex,
+            HarnessId::Opencode => AgentKind::Opencode,
         }
     }
 
@@ -900,10 +911,24 @@ pub enum SessionEvent {
     NeedsInput,
 }
 
+/// See [`crate::outside_sessions`].
+struct Outside {
+    running: RunningSession,
+    ended: bool,
+    /// What the transcript was made from, to add only what is new.
+    events: Vec<AgentEvent>,
+    _following: Task<()>,
+}
+
 pub struct AgentSession {
     directory: Arc<Path>,
     working_since: Option<Instant>,
     run_failed: bool,
+    /// Why the latest turn was cut off, when the chat can carry on from there.
+    interruption: Option<Interruption>,
+    /// Set for a chat that goes on outside Crab and is only read along in: nothing of it is
+    /// saved, and nothing can be sent to it.
+    outside: Option<Outside>,
     harness: Arc<dyn Harness>,
     restart_on_next_send: bool,
     native_fork_prompt: Option<Prompt>,
@@ -977,6 +1002,8 @@ impl AgentSession {
             directory,
             working_since: None,
             run_failed: false,
+            interruption: None,
+            outside: None,
             harness,
             restart_on_next_send: false,
             native_fork_prompt: None,
@@ -1137,6 +1164,112 @@ impl AgentSession {
         self.subagent_watch
     }
 
+    /// The session running outside Crab that this chat only shows, as it was last seen.
+    pub(crate) fn outside(&self) -> Option<&RunningSession> {
+        self.outside.as_ref().map(|outside| &outside.running)
+    }
+
+    pub(crate) fn outside_ended(&self) -> bool {
+        self.outside.as_ref().is_some_and(|outside| outside.ended)
+    }
+
+    pub(crate) fn keep_following(&mut self, following: Task<()>) {
+        if let Some(outside) = &mut self.outside {
+            outside._following = following;
+        }
+    }
+
+    pub(crate) fn running_tools(&self) -> impl Iterator<Item = &ToolCall> {
+        self.transcript.entries.iter().filter_map(|entry| match entry {
+            Entry::Tool(tool) if tool.status == ToolStatus::Running => Some(&tool.call),
+            _ => None,
+        })
+    }
+
+    /// Shows the whole of `events`, the chat outside as it is now.
+    pub(crate) fn show_outside(&mut self, events: Vec<AgentEvent>, cx: &mut Context<Self>) {
+        let Some(outside) = &mut self.outside else {
+            return;
+        };
+        let known = outside.events.len();
+        // A rewind there leaves another conversation behind than the one shown.
+        let goes_on = events.starts_with(&outside.events);
+        outside.events = events.clone();
+        if goes_on {
+            self.replay(events.into_iter().skip(known).collect(), cx);
+        } else {
+            self.replay_anew(events, cx);
+        }
+        self.transcript.forget_tool_times();
+        self.settle_outside();
+        cx.notify();
+    }
+
+    fn replay_anew(&mut self, events: Vec<AgentEvent>, cx: &mut Context<Self>) {
+        self.transcript.entries.clear();
+        self.transcript.text_block_open = false;
+        self.subagents.clear();
+        self.replay(events, cx);
+    }
+
+    /// Takes in how the session outside was last seen; `None` when it is there no more.
+    fn see_outside(&mut self, running: Option<&RunningSession>, cx: &mut Context<Self>) {
+        let Some(outside) = &mut self.outside else {
+            return;
+        };
+        let ended = running.is_none();
+        if outside.ended == ended && running.is_none_or(|running| *running == outside.running) {
+            return;
+        }
+        let was_idle = outside.ended || outside.running.state == RunningState::Idle;
+        outside.ended = ended;
+        if let Some(running) = running {
+            outside.running = running.clone();
+        }
+        // The chat is read more often than the sessions are listed: a tool that began since the
+        // last listing was taken for one that was cut off.
+        if was_idle && !ended && outside.running.state != RunningState::Idle {
+            let events = outside.events.clone();
+            self.replay_anew(events, cx);
+            self.transcript.forget_tool_times();
+        }
+        self.settle_outside();
+        cx.notify();
+    }
+
+    fn settle_outside(&mut self) {
+        let Some(outside) = &self.outside else {
+            return;
+        };
+        let working = !outside.ended && outside.running.state == RunningState::Working;
+        let idle = outside.ended || outside.running.state == RunningState::Idle;
+        if working && !self.working {
+            self.working_since = Some(Instant::now());
+        }
+        self.working = working;
+        // A tool that turns out to have ended after all is still marked so once that is read.
+        if idle {
+            self.cancel_running_tools();
+        }
+    }
+
+    pub(crate) fn interruption(&self) -> Option<Interruption> {
+        self.interruption
+    }
+
+    /// Has the agent go on with a turn that was cut off, ahead of what the user queued.
+    pub(crate) fn carry_on(&mut self, prompt: String, cx: &mut Context<Self>) {
+        // A process that was started signed out does not notice that the user signed in since.
+        self.restart_on_next_send |= self.run.is_some();
+        self.deliver(prompt.into(), cx);
+    }
+
+    /// Whether queued messages must wait: a workflow goes on with the turn that was cut off
+    /// first, and would take the end of another turn for the end of the task.
+    fn queue_waits(&self) -> bool {
+        self.metadata.workflow && self.interruption.is_some()
+    }
+
     /// [`Self::subagent_watch`], which starts afresh.
     pub(crate) fn take_subagent_watch(&mut self) -> SubagentWatch {
         std::mem::take(&mut self.subagent_watch)
@@ -1266,7 +1399,7 @@ impl AgentSession {
     pub fn send_message(&mut self, prompt: impl Into<Prompt>, cx: &mut Context<Self>) {
         let mut prompt = prompt.into();
         prompt.text = prompt.text.trim().to_string();
-        if prompt.is_empty() || self.deleted {
+        if prompt.is_empty() || self.deleted || self.outside.is_some() {
             return;
         }
         let stopping = self
@@ -1510,6 +1643,7 @@ impl AgentSession {
         }
         self.working = true;
         self.run_failed = false;
+        self.interruption = None;
         self.metadata.outcome = None;
         self.touch(cx);
 
@@ -1544,6 +1678,9 @@ impl AgentSession {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.outside.is_some() {
+            return;
+        }
         self.prompt_after_stop = None;
         self.user_stopped = true;
         match &self.run {
@@ -1881,7 +2018,7 @@ impl AgentSession {
     }
 
     fn send_next_queued(&mut self, cx: &mut Context<Self>) {
-        if self.working || self.deleted {
+        if self.working || self.deleted || self.queue_waits() {
             return;
         }
         if let Some(next) = self.take_next_queued() {
@@ -1986,6 +2123,7 @@ impl AgentSession {
                 self.native_fork_errors.push(message);
             }
             AgentEvent::Error { message } => self.push_notice(message, true, cx),
+            AgentEvent::Interruption(interruption) => self.interruption = Some(interruption),
             AgentEvent::Done {
                 status: DoneStatus::Errored,
                 error,
@@ -2185,6 +2323,7 @@ impl AgentSession {
     /// The agent can start a turn on its own after a background command or subagent finishes.
     fn resume_working(&mut self) {
         if !self.working {
+            self.interruption = None;
             self.editable_prompt = None;
             self.working = true;
             self.working_since = Some(Instant::now());
@@ -2249,6 +2388,38 @@ impl AgentSession {
         source: String,
         cx: &mut Context<Self>,
     ) {
+        let notice = i18n::format(
+            SharedString::new_static(CONTINUED_NOTICE),
+            &[("source", &source)],
+        );
+        self.load_history(events, notice, cx);
+        self.metadata.fork_context = fork_context(&self.transcript.serialize(cx));
+        self.save_metadata(cx);
+    }
+
+    /// Fills the chat with what was said before Crab had it, and says so with `notice`.
+    fn load_history(
+        &mut self,
+        events: Vec<AgentEvent>,
+        notice: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.replay(events, cx);
+        self.cancel_running_tools();
+        self.transcript.forget_tool_times();
+        for subagent in self.subagents.values_mut() {
+            subagent.transcript.cancel_running_tools();
+            subagent.transcript.forget_tool_times();
+            subagent.status.get_or_insert(DoneStatus::Completed);
+            subagent.ended_at = None;
+        }
+        self.transcript.push_notice(notice.to_string(), false);
+        self.save_metadata(cx);
+        self.save_entries(cx);
+        cx.notify();
+    }
+
+    fn replay(&mut self, events: Vec<AgentEvent>, cx: &mut Context<Self>) {
         let languages = self.languages.clone();
         for event in events {
             let transcript = &mut self.transcript;
@@ -2278,23 +2449,6 @@ impl AgentSession {
                 _ => {}
             }
         }
-        self.cancel_running_tools();
-        self.transcript.forget_tool_times();
-        for subagent in self.subagents.values_mut() {
-            subagent.transcript.cancel_running_tools();
-            subagent.transcript.forget_tool_times();
-            subagent.status.get_or_insert(DoneStatus::Completed);
-            subagent.ended_at = None;
-        }
-        self.metadata.fork_context = fork_context(&self.transcript.serialize(cx));
-        let notice = i18n::format(
-            SharedString::new_static(CONTINUED_NOTICE),
-            &[("source", &source)],
-        );
-        self.transcript.push_notice(notice.to_string(), false);
-        self.save_metadata(cx);
-        self.save_entries(cx);
-        cx.notify();
     }
 
     fn append_text(&mut self, text: &str, thinking: bool, cx: &mut Context<Self>) {
@@ -2376,7 +2530,7 @@ impl AgentSession {
     }
 
     fn save_metadata(&mut self, cx: &mut Context<Self>) {
-        if self.deleted {
+        if self.deleted || self.outside.is_some() {
             return;
         }
         cx.emit(SessionEvent::MetadataChanged);
@@ -2394,7 +2548,7 @@ impl AgentSession {
     }
 
     fn save_entries(&mut self, cx: &mut Context<Self>) {
-        if self.deleted {
+        if self.deleted || self.outside.is_some() {
             return;
         }
         let directory = self.directory.clone();
@@ -2658,6 +2812,10 @@ pub struct AgentStore {
     clean_up_turn: Arc<futures::lock::Mutex<()>>,
     agent_updates: HashMap<AgentKind, AgentUpdate>,
     idle_sleep_guard: Option<Task<()>>,
+    /// The sessions agents run right now, as last listed (see [`crate::outside_sessions`]).
+    running: Vec<RunningSession>,
+    /// The chats that show one of them.
+    reading_along: Vec<WeakEntity<AgentSession>>,
 }
 
 #[derive(Clone)]
@@ -2905,6 +3063,7 @@ impl AgentStore {
         cx.set_global(GlobalAgentStore(store.clone()));
         crate::notifications::watch(&store, cx);
         crate::workflow_sessions::watch(&store, cx);
+        crate::outside_sessions::watch(&store, cx);
         announce_activity_changes(&store, cx);
         store
     }
@@ -2937,6 +3096,8 @@ impl AgentStore {
             clean_up_turn: Arc::default(),
             agent_updates: HashMap::default(),
             idle_sleep_guard: None,
+            running: Vec::new(),
+            reading_along: Vec::new(),
         };
         cx.observe_self(|store, cx| store.update_idle_sleep_guard(cx)).detach();
         cx.observe_global::<settings::SettingsStore>(|store, cx| {
@@ -3061,6 +3222,13 @@ impl AgentStore {
             this.update(cx, |this, cx| this.open_session(&id, cx))?
                 .await
         })
+    }
+
+    /// Has OpenCode find no running service, rather than the one of whoever runs the tests.
+    #[cfg(test)]
+    pub(crate) fn without_opencode_service(&mut self, directory: &Path) {
+        let harness = OpencodeHarness::new().with_state_dir(directory.join("no-service"));
+        self.harnesses.insert(AgentKind::Opencode, Arc::new(harness));
     }
 
     pub(crate) fn harness(&mut self, kind: AgentKind) -> Arc<dyn Harness> {
@@ -3859,6 +4027,162 @@ impl AgentStore {
                     .into_iter()
                     .filter(|session| !own.contains(session.id.as_str()))
                     .collect()
+            })
+        })
+    }
+
+    /// The sessions an agent runs right now, Crab's own included.
+    pub(crate) fn list_running(
+        &mut self,
+        kind: AgentKind,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<RunningSession>>> {
+        let harness = self.harness(kind);
+        let listing = spawn_agent_work(cx, async move { harness.running_sessions().await });
+        cx.spawn(async move |_, _| Ok(listing.await??))
+    }
+
+    /// Takes in which sessions `kind` runs, and nothing about those of other agents.
+    pub(crate) fn set_running(
+        &mut self,
+        kind: AgentKind,
+        mut running: Vec<RunningSession>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reading_along.retain(|session| {
+            session
+                .update(cx, |session, cx| {
+                    if session.kind() != kind {
+                        return;
+                    }
+                    let id = session.outside().map(|outside| outside.id.clone());
+                    let now = running.iter().find(|running| Some(&running.id) == id.as_ref());
+                    session.see_outside(now, cx);
+                })
+                .is_ok()
+        });
+        let others = self.running.iter();
+        running.extend(others.filter(|other| other.agent != kind.harness_id()).cloned());
+        // Whichever agent was asked last, so that the same sessions compare as equal.
+        running.sort_by_key(|session| session.agent as u8);
+        if self.running != running {
+            self.running = running;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reads_along(&self) -> bool {
+        self.reading_along
+            .iter()
+            .any(|session| session.upgrade().is_some())
+    }
+
+    /// The sessions running outside Crab in or under `roots`, newest first, if the user wants to
+    /// see them.
+    pub(crate) fn outside_sessions_in(&self, roots: &[PathBuf], cx: &App) -> Vec<RunningSession> {
+        let settings = AgentChatSettings::get_global(cx);
+        if !settings.show_outside_sessions {
+            return Vec::new();
+        }
+        let own: HashSet<&str> = self
+            .sessions
+            .iter()
+            .filter_map(|metadata| metadata.native_session_id.as_deref())
+            .collect();
+        let mut sessions: Vec<RunningSession> = self
+            .running
+            .iter()
+            .filter(|session| !own.contains(session.id.as_str()))
+            .filter(|session| settings.agents().contains(&AgentKind::of(session.agent)))
+            .filter(|session| {
+                self.list_prefs.all_projects
+                    || crate::outside_sessions::root_of(session, roots).is_some()
+            })
+            .cloned()
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.started_at));
+        sessions
+    }
+
+    /// What was said so far in `running`.
+    pub(crate) fn read_running(
+        &mut self,
+        kind: AgentKind,
+        running: &RunningSession,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<AgentEvent>>> {
+        let harness = self.harness(kind);
+        let (cwd, id) = (running.cwd.clone(), running.id.clone());
+        let reading =
+            spawn_agent_work(cx, async move { harness.external_history(&cwd, &id).await });
+        cx.spawn(async move |_, _| Ok(reading.await??))
+    }
+
+    /// A chat that shows `running`, which said `events` so far. The store does not list it.
+    pub(crate) fn add_outside(
+        &mut self,
+        kind: AgentKind,
+        running: RunningSession,
+        events: Vec<AgentEvent>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let mut metadata =
+            SessionMetadata::new(kind, running.cwd.clone(), self.new_chat_settings(kind, cx));
+        metadata.title = agent_title(&running.title);
+        let harness = self.harness(kind);
+        let (directory, languages) = (self.directory.clone(), self.languages.clone());
+        let session = cx.new(|cx| {
+            let saved = SavedTranscript::EntriesOnly(Vec::new());
+            let mut session =
+                AgentSession::new(directory, harness, metadata, saved, languages, cx);
+            session.outside = Some(Outside {
+                running,
+                ended: false,
+                events: Vec::new(),
+                _following: Task::ready(()),
+            });
+            session.show_outside(events, cx);
+            session
+        });
+        self.reading_along.push(session.downgrade());
+        session
+    }
+
+    /// Ends the session `shown` shows and goes on with the same chat in Crab. Nothing is made
+    /// here unless that session is known to be gone: two agents must not write one chat.
+    pub(crate) fn take_over(
+        &mut self,
+        shown: &Entity<AgentSession>,
+        project_root: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<AgentSession>>> {
+        let session = shown.read(cx);
+        let Some(running) = session.outside().cloned() else {
+            return Task::ready(Err(anyhow::anyhow!("the chat does not run outside Crab")));
+        };
+        let (kind, settings) = (session.kind(), session.settings().clone());
+        let harness = self.harness(kind);
+        let taking = spawn_agent_work(cx, {
+            let running = running.clone();
+            async move {
+                harness.end_running_session(&running.id).await?;
+                harness.external_history(&running.cwd, &running.id).await
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let events = taking.await??;
+            this.update(cx, |this, cx| {
+                this.running.retain(|other| other.id != running.id);
+                let mut metadata = SessionMetadata::new(kind, running.cwd, settings);
+                metadata.title = agent_title(&running.title);
+                metadata.project_root = project_root.filter(|root| *root != metadata.cwd);
+                metadata.native_session_id = Some(running.id);
+                let session =
+                    this.insert_session(metadata, SavedTranscript::EntriesOnly(Vec::new()), cx);
+                session.update(cx, |session, cx| {
+                    session.load_history(events, SharedString::new_static(TAKEN_OVER_NOTICE), cx)
+                });
+                session
             })
         })
     }

@@ -160,6 +160,40 @@ pub struct ExternalSession {
     pub updated_at: i64,
 }
 
+/// A chat going on right now in a process of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningSession {
+    pub id: String,
+    pub agent: HarnessId,
+    pub title: String,
+    pub cwd: std::path::PathBuf,
+    pub state: RunningState,
+    pub process: SessionProcess,
+    /// Unix seconds.
+    pub started_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningState {
+    Working,
+    /// Its agent needs its user, for `on` in the agent's own words.
+    Waiting {
+        on: Option<String>,
+    },
+    Idle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionProcess {
+    /// The process someone sees in a terminal or another app.
+    Foreground(u32),
+    /// A background session, by the id its agent's own commands take.
+    Background(String),
+    /// A service that runs the chats of all windows of its agent. Ending the chat stops only what
+    /// it is doing: its window stays open.
+    Service,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Skill {
@@ -388,6 +422,41 @@ pub enum DoneStatus {
     Errored,
 }
 
+/// Why the agent could not go on with a turn through no fault of the work: the same chat can carry
+/// on once the cause is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InterruptionCause {
+    UsageLimit,
+    /// The agent's service could not be reached.
+    Network,
+    /// The agent's service was reached, but is overloaded or failing.
+    Unavailable,
+    SignIn,
+    Billing,
+}
+
+impl InterruptionCause {
+    /// What the agent's service says with HTTP status `status`; `None` for one that comes back
+    /// however often the same is asked.
+    pub(crate) fn of_status(status: u64) -> Option<Self> {
+        match status {
+            401 => Some(Self::SignIn),
+            402 => Some(Self::Billing),
+            408 | 429 | 500..=599 => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Interruption {
+    pub cause: InterruptionCause,
+    /// When a usage limit resets, in seconds since the Unix epoch, if the agent said so.
+    pub resets_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BackgroundTaskKind {
@@ -498,6 +567,9 @@ pub enum AgentEvent {
     Error {
         message: String,
     },
+    /// Comes right before the `Done` of a turn that ended with an error, when that error is one
+    /// the chat can carry on from.
+    Interruption(Interruption),
     #[serde(rename_all = "camelCase")]
     InputRequested {
         request_id: String,

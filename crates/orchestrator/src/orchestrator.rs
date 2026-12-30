@@ -547,9 +547,41 @@ pub enum Status {
     /// May start now.
     Ready,
     Running,
+    /// Its agent was cut off through no fault of the task, which goes on in the same chat once
+    /// it can (see [`Pause`]).
+    Paused,
     Done,
     /// Out of attempts.
     Failed,
+}
+
+/// Why the agent of a task was cut off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseCause {
+    UsageLimit,
+    /// The agent's service could not be reached.
+    Network,
+    /// The agent's service is overloaded or failing.
+    Unavailable,
+    SignIn,
+    Billing,
+}
+
+/// How a [`Status::Paused`] task came to stop, and when it may go on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pause {
+    pub cause: PauseCause,
+    /// What the agent said.
+    #[serde(default)]
+    pub message: String,
+    /// When it is worth going on, in milliseconds since the Unix epoch; `None` when only the
+    /// user can do something about the cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<u64>,
+    /// The files the task was still to clear of conflict markers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicted: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,6 +606,16 @@ pub struct TaskState {
     /// it is right away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_at: Option<u64>,
+    /// Set while the task is [`Status::Paused`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<Pause>,
+    /// How many times the latest try was paused.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pauses: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 /// What an agent used: tokens read and written, and what that cost.
@@ -768,6 +810,8 @@ impl Run {
                         result: None,
                         tries: Vec::new(),
                         start_at: None,
+                        pause: None,
+                        pauses: 0,
                     },
                 )
             })
@@ -827,10 +871,14 @@ impl Run {
     pub fn stop(&mut self) {
         self.stopped = true;
         for state in self.states.values_mut() {
-            if matches!(state.status, Status::Running | Status::Ready) {
-                if state.status == Status::Running {
+            if matches!(
+                state.status,
+                Status::Running | Status::Paused | Status::Ready
+            ) {
+                if state.status != Status::Ready {
                     close_try(state, Status::Failed, Some(STOPPED_ERROR));
                 }
+                state.pause = None;
                 state.status = Status::Failed;
                 state.error = Some(STOPPED_ERROR.to_string());
             }
@@ -998,6 +1046,8 @@ impl Run {
             state.status
         );
         state.status = Status::Running;
+        state.pause = None;
+        state.pauses = 0;
         state.attempts += 1;
         state.tries.push(Try {
             started_at: now_ms(),
@@ -1029,6 +1079,8 @@ impl Run {
                 result: None,
                 tries: Vec::new(),
                 start_at: None,
+                pause: None,
+                pauses: 0,
             },
         );
         self.workflow = workflow;
@@ -1062,7 +1114,42 @@ impl Run {
         Ok(())
     }
 
-    /// Whether a task coordinator `coordinator` added is still blocked, ready or running.
+    /// Holds running task `id`, whose agent was cut off. Unlike [`Self::fail`] this uses up no
+    /// retry and leaves its try open: the same chat goes on with it (see [`Self::resume`]).
+    pub fn pause(&mut self, id: &str, pause: Pause) -> Result<()> {
+        self.expect_running(id)?;
+        let state = self.states.get_mut(id).context("unknown task")?;
+        state.status = Status::Paused;
+        state.pause = Some(pause);
+        state.pauses += 1;
+        Ok(())
+    }
+
+    /// Paused task `id` goes on in its chat. Returns what held it.
+    pub fn resume(&mut self, id: &str) -> Result<Pause> {
+        self.spec(id)?;
+        let state = self.states.get_mut(id).context("unknown task")?;
+        ensure!(
+            state.status == Status::Paused,
+            "task `{id}` is {:?}, not paused",
+            state.status
+        );
+        let pause = state.pause.take().context("the pause is not known")?;
+        state.status = Status::Running;
+        Ok(pause)
+    }
+
+    /// The paused tasks and what holds each, in the order the workflow lists them.
+    pub fn paused(&self) -> Vec<(&str, &Pause)> {
+        self.workflow
+            .tasks
+            .iter()
+            .filter(|task| self.status(&task.id) == Some(Status::Paused))
+            .filter_map(|task| Some((task.id.as_str(), self.states.get(&task.id)?.pause.as_ref()?)))
+            .collect()
+    }
+
+    /// Whether a task coordinator `coordinator` added is still blocked, ready, running or paused.
     pub fn waits_on_added(&self, coordinator: &str) -> bool {
         self.added_by
             .iter()
@@ -1070,13 +1157,13 @@ impl Run {
             .any(|(id, _)| {
                 matches!(
                     self.status(id),
-                    Some(Status::Blocked | Status::Ready | Status::Running)
+                    Some(Status::Blocked | Status::Ready | Status::Running | Status::Paused)
                 )
             })
     }
 
     /// Fails every task `coordinator` added that has not ended, with `error` and without a retry,
-    /// and returns the ones that were running, whose agents the caller must stop.
+    /// and returns the ones that were running or paused, whose agents the caller must stop.
     pub fn end_added_by(&mut self, coordinator: &str, error: &str) -> Vec<String> {
         let mut running = Vec::new();
         for (id, _) in self.added_by.iter().filter(|(_, by)| by.as_str() == coordinator) {
@@ -1084,8 +1171,9 @@ impl Run {
                 continue;
             };
             match state.status {
-                Status::Running => {
+                Status::Running | Status::Paused => {
                     close_try(state, Status::Failed, Some(error));
+                    state.pause = None;
                     running.push(id.clone());
                 }
                 Status::Blocked | Status::Ready => {}
@@ -2255,6 +2343,56 @@ depends_on = ["api", "ui"]
         let late = run.workflow.tasks[0].clone();
         assert!(run.add_task(TaskSpec { id: "late".into(), ..late }).is_err());
         assert!(!run.states.contains_key("late"));
+    }
+
+    fn no_network() -> Pause {
+        Pause {
+            cause: PauseCause::Network,
+            message: "no connection".into(),
+            resume_at: Some(1_000),
+            conflicted: vec!["a.rs".into()],
+        }
+    }
+
+    #[test]
+    fn a_paused_task_goes_on_in_its_chat_without_using_up_a_retry() {
+        let mut run = run();
+        run.start("api").unwrap();
+        run.set_chat("api", "chat-1").unwrap();
+        run.pause("api", no_network()).unwrap();
+        assert_eq!(run.paused(), vec![("api", &no_network())]);
+        assert!(!run.is_finished(), "it may go on");
+        assert!(run.stuck().is_empty(), "what waits for it may still start");
+        assert!(ready_ids(&run).is_empty());
+        assert!(run.finish("api").is_err());
+
+        // Saved and read back, as when Crab is closed meanwhile.
+        let mut run: Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        run.recover_after_restart();
+        assert_eq!(run.status("api"), Some(Status::Paused));
+
+        assert_eq!(run.resume("api").unwrap(), no_network());
+        assert!(run.resume("api").is_err(), "it goes on already");
+        assert!(run.paused().is_empty());
+        let state = &run.states["api"];
+        assert_eq!((state.attempts, state.pauses), (1, 1));
+        assert_eq!(state.tries.len(), 1, "the same try");
+        assert_eq!(state.chat.as_deref(), Some("chat-1"));
+        run.finish("api").unwrap();
+        assert_eq!(ready_ids(&run), ["ui"]);
+    }
+
+    #[test]
+    fn a_run_stopped_while_a_task_is_paused_ends() {
+        let mut run = run();
+        run.start("api").unwrap();
+        run.pause("api", no_network()).unwrap();
+        run.stop();
+        assert_eq!(run.status("api"), Some(Status::Failed));
+        assert!(run.paused().is_empty());
+        assert!(run.is_finished());
+        assert!(run.states["api"].tries[0].ended_at.is_some());
+        assert!(run.resume("api").is_err());
     }
 
     #[test]

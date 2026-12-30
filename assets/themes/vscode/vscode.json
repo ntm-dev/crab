@@ -41,6 +41,8 @@
         "icon.placeholder": "#989898",
         "icon.accent": "#4daafc",
         "status_bar.background": "#181818",
+        "status_bar.debugging.background": "#0078d4",
+        "status_bar.debugging.foreground": "#ffffff",
         "title_bar.background": "#181818",
         "title_bar.inactive_background": "#1f1f1f",
         "toolbar.background": "#1f1f1f",
@@ -271,7 +273,7 @@
             "font_weight": null
           },
           "label": {
-            "color": "#9cdcfe",
+            "color": "#c8c8c8",
             "font_style": null,
             "font_weight": null
           },
@@ -411,7 +413,57 @@
             "font_weight": null
           },
           "variable.special": {
-            "color": "#4fc1ff",
+            "color": "#569cd6",
+            "font_style": null,
+            "font_weight": null
+          },
+          "constant.builtin": {
+            "color": "#569cd6",
+            "font_style": null,
+            "font_weight": null
+          },
+          "variable.builtin": {
+            "color": "#569cd6",
+            "font_style": null,
+            "font_weight": null
+          },
+          "storageclass": {
+            "color": "#569cd6",
+            "font_style": null,
+            "font_weight": null
+          },
+          "lifetime": {
+            "color": "#4ec9b0",
+            "font_style": null,
+            "font_weight": null
+          },
+          "keyword.control": {
+            "color": "#c586c0",
+            "font_style": null,
+            "font_weight": null
+          },
+          "keyword.import": {
+            "color": "#c586c0",
+            "font_style": null,
+            "font_weight": null
+          },
+          "module": {
+            "color": "#4ec9b0",
+            "font_style": null,
+            "font_weight": null
+          },
+          "diff.plus": {
+            "color": "#b5cea8",
+            "font_style": null,
+            "font_weight": null
+          },
+          "diff.minus": {
+            "color": "#ce9178",
+            "font_style": null,
+            "font_weight": null
+          },
+          "diff.delta": {
+            "color": "#569cd6",
             "font_style": null,
             "font_weight": null
           },
@@ -458,6 +510,8 @@
         "icon.placeholder": "#767676",
         "icon.accent": "#005fb8",
         "status_bar.background": "#f8f8f8",
+        "status_bar.debugging.background": "#fd716c",
+        "status_bar.debugging.foreground": "#000000",
         "title_bar.background": "#f8f8f8",
         "title_bar.inactive_background": "#ffffff",
         "toolbar.background": "#ffffff",
@@ -674,7 +728,7 @@
             "font_weight": null
           },
           "label": {
-            "color": "#001080",
+            "color": "#000000",
             "font_style": null,
             "font_weight": null
           },
@@ -814,7 +868,57 @@
             "font_weight": null
           },
           "variable.special": {
-            "color": "#0070c1",
+            "color": "#0000ff",
+            "font_style": null,
+            "font_weight": null
+          },
+          "constant.builtin": {
+            "color": "#0000ff",
+            "font_style": null,
+            "font_weight": null
+          },
+          "variable.builtin": {
+            "color": "#0000ff",
+            "font_style": null,
+            "font_weight": null
+          },
+          "storageclass": {
+            "color": "#0000ff",
+            "font_style": null,
+            "font_weight": null
+          },
+          "lifetime": {
+            "color": "#267f99",
+            "font_style": null,
+            "font_weight": null
+          },
+          "keyword.control": {
+            "color": "#af00db",
+            "font_style": null,
+            "font_weight": null
+          },
+          "keyword.import": {
+            "color": "#af00db",
+            "font_style": null,
+            "font_weight": null
+          },
+          "module": {
+            "color": "#267f99",
+            "font_style": null,
+            "font_weight": null
+          },
+          "diff.plus": {
+            "color": "#098658",
+            "font_style": null,
+            "font_weight": null
+          },
+          "diff.minus": {
+            "color": "#a31515",
+            "font_style": null,
+            "font_weight": null
+          },
+          "diff.delta": {
+            "color": "#0451a5",
             "font_style": null,
             "font_weight": null
           },

@@ -690,6 +690,7 @@ fn main() {
         agent_chat::init(Some(agent_shell_env_rx), cx);
         orchestrator_ui::init(cx);
         orchestrator_ui::start_scheduler(cx);
+        agent_chat::watch_paused_workflows(cx);
         tasks_ui::init(cx);
         snippets_ui::init(cx);
         search::init(cx);

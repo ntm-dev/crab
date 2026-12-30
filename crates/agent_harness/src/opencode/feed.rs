@@ -2,7 +2,10 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 
-use crate::{AgentEvent, ExternalSession, TodoItem, TodoStatus, ToolCall, UserInputQuestion};
+use crate::{
+    AgentEvent, ExternalSession, Interruption, InterruptionCause, TodoItem, TodoStatus, ToolCall,
+    UserInputQuestion,
+};
 
 const OUTPUT_CAP: usize = 4096;
 
@@ -222,6 +225,81 @@ pub(super) fn generated_title(session: &Value) -> Option<&str> {
                 && !title.starts_with("New session - ")
                 && !title.starts_with("Child session - ")
         })
+}
+
+/// Why opencode gave a turn up with `error`, seen at `now` in Unix seconds, if the chat can go on
+/// from there. 2.x names every kind of failure; 1.x tells them apart by HTTP status.
+pub(super) fn interruption(error: &Value, now: i64) -> Option<Interruption> {
+    let data = error.get("data").unwrap_or(&Value::Null);
+    let cause = match error.get("name").and_then(Value::as_str)? {
+        "provider.quota"
+        | "provider.budget-limit"
+        | "provider.chatgpt-limit"
+        | "provider.chatgpt-workspace-limit"
+        | "provider.free-limit"
+        | "provider.go-active"
+        | "provider.go-limit" => InterruptionCause::UsageLimit,
+        "provider.go-access" | "provider.model-budget-limit" => InterruptionCause::Billing,
+        "provider.rate-limit" | "provider.internal" => InterruptionCause::Unavailable,
+        "provider.transport" | "provider.timeout" => InterruptionCause::Network,
+        "provider.auth" | "ProviderAuthError" => InterruptionCause::SignIn,
+        "APIError" => {
+            let body = data
+                .get("responseBody")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match data.get("statusCode").and_then(Value::as_u64) {
+                _ if body.contains("FreeUsageLimitError") => InterruptionCause::UsageLimit,
+                _ if body.contains("insufficient_quota") => InterruptionCause::Billing,
+                Some(status) => InterruptionCause::of_status(status)?,
+                // Nothing answered, which 1.x only marks as worth another try.
+                None if data.get("isRetryable") == Some(&Value::Bool(true)) => {
+                    InterruptionCause::Network
+                }
+                None => return None,
+            }
+        }
+        _ => return None,
+    };
+    let wait = data.get("retryAfterMs").and_then(Value::as_i64);
+    Some(Interruption {
+        cause,
+        resets_at: wait
+            .filter(|_| cause == InterruptionCause::UsageLimit)
+            .map(|wait| now.saturating_add(wait / 1_000)),
+    })
+}
+
+/// Why opencode keeps retrying, from its `retry` status. It only retries what may pass, so what
+/// it does not name counts as a failing service.
+pub(super) fn retry_interruption(status: &Value, now: i64) -> Interruption {
+    if let Some(interruption) = status
+        .get("error")
+        .and_then(|error| interruption(error, now))
+    {
+        return interruption;
+    }
+    let message = status
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    let mentions = |words: &[&str]| words.iter().any(|word| message.contains(word));
+    let cause = if mentions(&["free usage", "usage limit"]) {
+        InterruptionCause::UsageLimit
+    } else if mentions(&["cannot connect", "unable to connect", "connection reset", "network"]) {
+        InterruptionCause::Network
+    } else {
+        InterruptionCause::Unavailable
+    };
+    Interruption {
+        cause,
+        resets_at: status
+            .get("next")
+            .and_then(Value::as_i64)
+            .filter(|_| cause == InterruptionCause::UsageLimit)
+            .map(|next| next / 1_000),
+    }
 }
 
 pub(super) fn external_sessions(list: &Value) -> Vec<ExternalSession> {
@@ -495,7 +573,7 @@ pub(super) fn tool_call(name: &str, input: &Value) -> ToolCall {
     };
     let path = || field(&["filePath", "file_path", "path"]);
     match name {
-        "bash" => ToolCall::Exec {
+        "bash" | "shell" => ToolCall::Exec {
             command: field(&["command"]).unwrap_or_default(),
         },
         "read" => ToolCall::ReadFile {

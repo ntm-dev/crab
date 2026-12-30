@@ -2682,7 +2682,7 @@ fn v2_status_retry_and_progress_vocabulary() {
     );
     assert_eq!(
         retry[0],
-        json!({"type":"session.status","properties":{"sessionID":"s","status":{"type":"retry","attempt":3,"next":123,"message":"overloaded"}}})
+        json!({"type":"session.status","properties":{"sessionID":"s","status":{"type":"retry","attempt":3,"next":123,"message":"overloaded","error":{"name":"provider.api","data":{"message":"overloaded"}}}}})
     );
     normalize_v2_frame(
         json!({"type":"session.tool.input.started","data":{"sessionID":"s","assistantMessageID":"m","id":"tool","name":"task"}}),
@@ -2789,6 +2789,98 @@ async fn v2_discovery_settles_and_caches_agents_with_overlapping_models() {
     );
 }
 
+#[test]
+fn a_failure_the_chat_can_go_on_from_says_why() {
+    use crate::InterruptionCause::*;
+    let cause = |name: &str, data: Value| {
+        super::feed::interruption(&json!({"name": name, "data": data}), 1_000)
+            .map(|found| (found.cause, found.resets_at))
+    };
+    let wait = json!({"message": "m", "retryAfterMs": 60_000});
+    assert_eq!(cause("provider.go-limit", wait.clone()), Some((UsageLimit, Some(1_060))));
+    assert_eq!(cause("provider.quota", json!({})), Some((UsageLimit, None)));
+    assert_eq!(cause("provider.rate-limit", wait), Some((Unavailable, None)));
+    assert_eq!(cause("provider.transport", json!({})), Some((Network, None)));
+    assert_eq!(cause("provider.auth", json!({})), Some((SignIn, None)));
+    assert_eq!(cause("provider.invalid-request", json!({})), None);
+
+    assert_eq!(cause("ProviderAuthError", json!({})), Some((SignIn, None)));
+    let answered = |status: u64, body: &str| {
+        cause("APIError", json!({"statusCode": status, "isRetryable": true, "responseBody": body}))
+            .map(|(cause, _)| cause)
+    };
+    assert_eq!(answered(429, ""), Some(Unavailable));
+    assert_eq!(answered(429, "insufficient_quota"), Some(Billing));
+    assert_eq!(answered(429, "FreeUsageLimitError"), Some(UsageLimit));
+    assert_eq!(answered(400, ""), None);
+    assert_eq!(cause("APIError", json!({"isRetryable": true})), Some((Network, None)));
+    assert_eq!(cause("APIError", json!({"isRetryable": false})), None);
+    assert_eq!(cause("UnknownError", json!({"message": "boom"})), None);
+
+    let retry = |status: Value| {
+        let found = super::feed::retry_interruption(&status, 1_000);
+        (found.cause, found.resets_at)
+    };
+    let next = 5_000_000;
+    assert_eq!(
+        retry(json!({"message": "Free usage exceeded", "next": next})),
+        (UsageLimit, Some(5_000))
+    );
+    assert_eq!(
+        retry(json!({"message": "Cannot connect to API", "next": next})),
+        (Network, None)
+    );
+    assert_eq!(
+        retry(json!({"message": "x", "next": next, "error": {"name": "provider.transport"}})),
+        (Network, None)
+    );
+    assert_eq!(retry(json!({"message": "overloaded"})), (Unavailable, None));
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_midway_failed_although_it_said_something() {
+    let failed = json!({"sessionID":"fixture","error":{"type":"provider.transport","message":"offline"}});
+    let text = json!({"sessionID":"fixture","assistantMessageID":"m","ordinal":0,"delta":"half"});
+    for goes_on in [false, true] {
+        let mut wire = TurnWire::start_proto(false, true).await;
+        wire.request("/api/model").await;
+        wire.request("/prompt").await;
+        wire.v2("session.execution.started", json!({"sessionID":"fixture"}));
+        wire.v2(
+            "session.step.started",
+            json!({"sessionID":"fixture","assistantMessageID":"m"}),
+        );
+        wire.v2("session.text.delta", text.clone());
+        if goes_on {
+            wire.v2("session.step.failed", failed.clone());
+            wire.v2("session.text.delta", text.clone());
+            wire.v2("session.execution.succeeded", json!({"sessionID":"fixture"}));
+        } else {
+            wire.v2("session.execution.failed", failed.clone());
+        }
+        let mut cause = None;
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match wire.next_event().await {
+                    AgentEvent::Interruption(interruption) => cause = Some(interruption.cause),
+                    AgentEvent::Done { status, .. } => return status,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if goes_on {
+            assert_eq!((status, cause), (DoneStatus::Completed, None));
+        } else {
+            assert_eq!(
+                (status, cause),
+                (DoneStatus::Errored, Some(crate::InterruptionCause::Network))
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn v2_scheduled_retries_reach_existing_retry_abort() {
     let mut wire = TurnWire::start_proto(false, true).await;
@@ -2805,10 +2897,16 @@ async fn v2_scheduled_retries_reach_existing_retry_abort() {
         json!({"sessionID":"fixture","reason":"user"}),
     );
     let error = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut cause = None;
         loop {
-            if let AgentEvent::Done { status, error, .. } = wire.next_event().await {
-                assert_eq!(status, DoneStatus::Errored);
-                return error;
+            match wire.next_event().await {
+                AgentEvent::Interruption(interruption) => cause = Some(interruption.cause),
+                AgentEvent::Done { status, error, .. } => {
+                    assert_eq!(status, DoneStatus::Errored);
+                    assert_eq!(cause, Some(crate::InterruptionCause::Unavailable));
+                    return error;
+                }
+                _ => {}
             }
         }
     })

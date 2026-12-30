@@ -74,6 +74,7 @@ pub(super) fn normalize_v2_frame_with_session_models(
                 "type": "retry", "attempt": data.get("attempt"), "next": data.get("at"),
                 "message": data.pointer("/error/message").and_then(Value::as_str).filter(|s| !s.is_empty())
                     .or_else(|| data.pointer("/error/type").and_then(Value::as_str)).unwrap_or("provider retry"),
+                "error": error_payload(&data)["properties"]["error"],
             }}
         })],
         "session.tool.progress" => {
@@ -170,17 +171,7 @@ pub(super) fn normalize_v2_frame_with_session_models(
         }
         "session.tool.success" => {
             let name = tool_names.remove(&tool_key()).unwrap_or_default();
-            let output = data
-                .get("content")
-                .and_then(Value::as_array)
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|part| part.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
+            let output = content_text(&data);
             vec![tool_part(
                 &data,
                 str_field(&data, "id"),
@@ -271,16 +262,95 @@ fn error_payload(data: &Value) -> Value {
         Some(message) if !message.is_empty() => message,
         _ => name,
     };
+    let mut details = json!({ "message": message });
+    if let Some(wait) = error.get("retryAfterMs") {
+        details["retryAfterMs"] = wait.clone();
+    }
     json!({
         "type": "session.error",
         "properties": {
             "sessionID": data.get("sessionID").cloned().unwrap_or(Value::Null),
             "error": {
                 "name": name,
-                "data": { "message": message },
+                "data": details,
             },
         }
     })
+}
+
+/// A saved message of `session_id` as 1.x lists it; `None` for one that is neither from the user
+/// nor from the agent. Text that is still being written is left out until it is whole.
+pub(super) fn saved_message(session_id: &str, message: &Value) -> Option<Value> {
+    let message_id = str_field(message, "id");
+    let (role, parts) = match str_field(message, "type") {
+        "user" => (
+            "user",
+            vec![json!({"type": "text", "text": str_field(message, "text")})],
+        ),
+        "assistant" => {
+            let content = message.get("content")?.as_array()?;
+            let goes_on = message.pointer("/time/completed").is_none();
+            let parts = content
+                .iter()
+                .enumerate()
+                .filter_map(|(ordinal, part)| {
+                    let kind = str_field(part, "type");
+                    let data = json!({
+                        "sessionID": session_id, "assistantMessageID": message_id, "ordinal": ordinal,
+                    });
+                    let update = match kind {
+                        "text" | "reasoning" => {
+                            if goes_on && ordinal + 1 == content.len() {
+                                return None;
+                            }
+                            stream_part(&data, kind, json!(str_field(part, "text")))
+                        }
+                        "tool" => tool_part(
+                            &data,
+                            str_field(part, "id"),
+                            str_field(part, "name"),
+                            &saved_tool_state(part.get("state")?),
+                        ),
+                        _ => return None,
+                    };
+                    update.pointer("/properties/part").cloned()
+                })
+                .collect();
+            ("assistant", parts)
+        }
+        _ => return None,
+    };
+    Some(json!({"info": {"id": message_id, "role": role}, "parts": parts}))
+}
+
+fn saved_tool_state(state: &Value) -> Value {
+    // Its input is only half written while it streams.
+    if str_field(state, "status") == "streaming" {
+        return json!({"status": "pending"});
+    }
+    let mut state = state.clone();
+    match str_field(&state, "status") {
+        "completed" => state["output"] = json!(content_text(&state)),
+        "error" => {
+            let message = state.pointer("/error/message").cloned();
+            state["error"] = message.unwrap_or_else(|| json!(""));
+        }
+        _ => {}
+    }
+    state
+}
+
+fn content_text(data: &Value) -> String {
+    data.get("content")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
 }
 
 fn part_id(data: &Value, kind: char) -> String {

@@ -167,6 +167,9 @@ pub(crate) struct RateLimitInfo {
     pub status: String,
     #[serde(rename = "rateLimitType", default)]
     pub rate_limit_type: Option<String>,
+    /// Seconds since the Unix epoch.
+    #[serde(rename = "resetsAt", default)]
+    pub resets_at: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -179,6 +182,9 @@ pub(crate) struct ResultFrame {
     /// used up limit): `result` then says why.
     #[serde(default)]
     pub is_error: bool,
+    /// What kind of API error ended the turn, such as `connection_failed`.
+    #[serde(default)]
+    pub api_error: Option<Value>,
     #[serde(default)]
     pub result: Option<String>,
     #[serde(default)]

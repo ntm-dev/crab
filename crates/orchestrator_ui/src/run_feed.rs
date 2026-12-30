@@ -42,6 +42,7 @@ const ERROR_CHARS: usize = 70;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tone {
     Started,
+    Paused,
     Done,
     Failed,
 }
@@ -245,10 +246,16 @@ impl RunFeed {
                         )),
                         Tone::Failed,
                     )),
+                    Status::Paused => ended.push((
+                        named(t!("{task} is paused", task = task_mark)),
+                        Tone::Paused,
+                    )),
                     _ => {}
                 }
             }
-            if state.status == Status::Running && (was != Status::Running || state.attempts > attempts)
+            if state.status == Status::Running && was == Status::Paused {
+                started.push((named(t!("{task} goes on", task = task_mark)), Tone::Started));
+            } else if state.status == Status::Running && (was != Status::Running || state.attempts > attempts)
             {
                 let text = if state.attempts > 1 {
                     named(t!(
@@ -352,6 +359,7 @@ impl DiagramView {
             let (bottom, opacity) = feed.frame(index, now, still);
             let (icon, color) = match message.tone {
                 Tone::Started => (IconName::PlayFilled, Color::Accent),
+                Tone::Paused => (IconName::DebugPause, Color::Warning),
                 Tone::Done => (IconName::NodeDone, Color::Success),
                 Tone::Failed => (IconName::NodeFailed, Color::Error),
             };

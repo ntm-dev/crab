@@ -287,19 +287,14 @@ impl VariableList {
         if expression.is_empty() {
             return;
         }
-        let Some(stack_frame_id) = self.selected_stack_frame_id else {
-            return;
-        };
         input.update(cx, |editor, cx| editor.set_text("", window, cx));
 
-        let add_watcher_task = self.session.update(cx, |session, cx| {
-            session.add_watcher(expression.into(), stack_frame_id, cx)
-        });
-        cx.spawn(async move |this, cx| {
-            add_watcher_task.await?;
-            this.update(cx, |this, cx| this.build_entries(cx))
-        })
-        .detach_and_log_err(cx);
+        let stack_frame_id = self.selected_stack_frame_id;
+        self.session
+            .update(cx, |session, cx| {
+                session.add_watcher(expression.into(), stack_frame_id, cx)
+            })
+            .detach_and_log_err(cx);
     }
 
     pub(super) fn disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
@@ -315,19 +310,18 @@ impl VariableList {
     }
 
     fn build_entries(&mut self, cx: &mut Context<Self>) {
-        let Some(stack_frame_id) = self.selected_stack_frame_id else {
-            return;
-        };
-
-        let mut entries = vec![];
-
         let scopes: Vec<_> = if self.mode == VariableListMode::Watch {
             Vec::new()
         } else {
+            let Some(stack_frame_id) = self.selected_stack_frame_id else {
+                return;
+            };
             self.session.update(cx, |session, cx| {
                 session.scopes(stack_frame_id, cx).to_vec()
             })
         };
+
+        let mut entries = vec![];
 
         let mut contains_local_scope = false;
 
@@ -367,6 +361,7 @@ impl VariableList {
         stack.extend(
             watches
                 .into_values()
+                .rev()
                 .map(|watcher| {
                     (
                         watcher.variables_reference,
@@ -415,7 +410,7 @@ impl VariableList {
                 path: path.clone(),
             });
 
-            if var_state.is_expanded {
+            if var_state.is_expanded && variables_reference != 0 {
                 let children = self
                     .session
                     .update(cx, |session, cx| session.variables(variables_reference, cx));
@@ -1011,17 +1006,9 @@ impl VariableList {
                 .clone()
                 .unwrap_or_else(|| variable.name.clone());
 
-            session.add_watcher(expression.into(), stack_frame_id, cx)
+            session.add_watcher(expression.into(), Some(stack_frame_id), cx)
         });
-
-        cx.spawn(async move |this, cx| {
-            add_watcher_task.await?;
-
-            this.update(cx, |this, cx| {
-                this.build_entries(cx);
-            })
-        })
-        .detach_and_log_err(cx);
+        add_watcher_task.detach_and_log_err(cx);
     }
 
     fn remove_watcher(&mut self, _: &RemoveWatch, _: &mut Window, cx: &mut Context<Self>) {
@@ -1037,8 +1024,8 @@ impl VariableList {
             return;
         };
 
-        self.session.update(cx, |session, _| {
-            session.remove_watcher(watcher.expression.clone());
+        self.session.update(cx, |session, cx| {
+            session.remove_watcher(watcher.expression.clone(), cx);
         });
         self.build_entries(cx);
     }
