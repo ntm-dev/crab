@@ -79,6 +79,37 @@ async fn initialize_is_shared_and_curated_metadata_survives_the_live_union() {
 }
 
 #[tokio::test]
+async fn models_keep_claudes_order_and_the_default_has_its_own_name() {
+    let (_dir, harness) = fixture(json!({"subtype":"success", "response":{"models":[
+        {"value":"default", "resolvedModel":"claude-opus-9", "displayName":"Default (recommended)"},
+        {"value":"sonnet", "resolvedModel":"claude-sonnet-9", "displayName":"Sonnet 9"},
+        {"value":"opus", "resolvedModel":"claude-opus-9", "displayName":"Opus 9", "description":"Newest"},
+        {"value":"claude-opus-5-5", "resolvedModel":"claude-opus-5-5", "displayName":"Opus 5.5"},
+        {"value":"claude-haiku-4-5-20251001", "resolvedModel":"claude-haiku-4-5-20251001", "displayName":"Haiku 4.5"},
+        {"value":"claude-fable-5", "resolvedModel":"claude-fable-5", "displayName":"Fable 5"}
+    ]}}));
+    let models = harness.model_catalog(true).await.unwrap().models;
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(
+        ids[..6],
+        [
+            "claude-opus-9",
+            "claude-sonnet-9",
+            "claude-opus-5-5",
+            "claude-haiku-4-5",
+            "claude-fable-5",
+            "claude-fable-5-1",
+        ]
+    );
+    assert_eq!(models[0].label, "Opus 9");
+    assert_eq!(models[0].description.as_deref(), Some("Newest"));
+    let dated = "claude-haiku-4-5-20251001";
+    assert!(!ids.contains(&dated), "one model is listed once");
+    let selected = agent_harness::view::selected_catalog_model(&models, Some(dated));
+    assert_eq!(selected.map(|model| model.label.as_str()), Some("Haiku 4.5"));
+}
+
+#[tokio::test]
 async fn failed_or_logged_out_initialize_falls_back_to_curated_catalog() {
     for error in ["transport failed", "not logged in: authentication required"] {
         let (_dir, harness) = fixture(json!({"subtype":"error","error":error}));

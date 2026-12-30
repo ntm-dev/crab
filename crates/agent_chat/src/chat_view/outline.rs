@@ -1,8 +1,9 @@
-use super::{ChatView, ui};
+use super::{COMPOSER_WIDTH, ChatView, sent_at, ui};
 use crate::{
     chat_style::{ink, popover_card},
     session::Entry,
 };
+use chrono::{DateTime, Local};
 use gpui::{
     Anchor, AnyElement, Context, IntoElement, ListOffset, ParentElement, SharedString, Styled,
     anchored, deferred, div, px,
@@ -18,9 +19,23 @@ const TICK_GAP: f32 = 3.;
 const RAIL_VERTICAL_MARGIN: f32 = 24.;
 const MAX_RAIL_TICKS: usize = 12;
 const READING_INSET: f32 = 16.;
+const TICK_WIDTH: f32 = 26.;
+const TIME_WIDTH: f32 = 54.;
+/// The room beside the composer that ticks with their times take.
+const RAIL_ROOM: f32 = 16. + TICK_WIDTH + TIME_WIDTH;
+
+/// The time of day, or the day when it was not today.
+fn short_time(at: DateTime<Local>, now: DateTime<Local>) -> String {
+    if at.date_naive() == now.date_naive() {
+        at.format("%H:%M").to_string()
+    } else {
+        at.format(&t!("%b %-d")).to_string()
+    }
+}
 
 struct Tick {
     entry_index: usize,
+    at: Option<DateTime<Local>>,
     prompt: String,
     reply: Option<String>,
 }
@@ -40,9 +55,13 @@ fn ticks(entries: &[Entry], cx: &gpui::App) -> Vec<Tick> {
     for (index, entry) in entries.iter().enumerate() {
         match entry {
             Entry::User {
-                text, attachments, ..
+                text,
+                attachments,
+                at,
+                ..
             } => ticks.push(Tick {
                 entry_index: index,
+                at: sent_at(*at),
                 prompt: if text.trim().is_empty() && !attachments.is_empty() {
                     t!("Attached images").to_string()
                 } else {
@@ -111,6 +130,14 @@ impl ChatView {
         )
     }
 
+    /// Whether the ticks fit beside the composer, and not only beside the messages: they then
+    /// stand in the middle of the whole chat and say when each message was sent.
+    pub(super) fn outline_fits_beside_composer(&self) -> bool {
+        self.container_bounds.get().is_some_and(|container| {
+            f32::from(container.size.width) >= COMPOSER_WIDTH + 2. * RAIL_ROOM
+        })
+    }
+
     pub(super) fn render_outline(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let container = self.container_bounds.get()?;
         if f32::from(container.size.width) < MIN_CONTAINER_WIDTH {
@@ -131,13 +158,20 @@ impl ChatView {
         let hovered = self.outline_hover;
         let rest_color = ink(0.16, cx);
         let lit_color = colors.text.opacity(0.8);
+        let now = Local::now();
+        let shows_times = self.outline_fits_beside_composer();
+        let rail_width = px(if shows_times {
+            TICK_WIDTH + TIME_WIDTH
+        } else {
+            TICK_WIDTH
+        });
         Some(
             v_flex()
                 .absolute()
                 .left(px(16.))
                 .top_0()
                 .bottom_0()
-                .w(px(26.))
+                .w(rail_width)
                 .items_start()
                 .justify_center()
                 .gap(px(TICK_GAP))
@@ -152,6 +186,12 @@ impl ChatView {
                     let is_active = active_bucket == Some(bucket);
                     let preview_prompt: SharedString = tick.prompt.clone().into();
                     let preview_reply = tick.reply.clone().map(SharedString::from);
+                    let preview_time =
+                        tick.at.map(|at| at.format(&t!("%b %-d, %-I:%M %p")).to_string());
+                    let time = tick
+                        .at
+                        .filter(|_| shows_times)
+                        .map(|at| short_time(at, now));
                     div()
                         .id(("agent-outline", bucket))
                         .relative()
@@ -161,16 +201,31 @@ impl ChatView {
                         .items_center()
                         .cursor_pointer()
                         .child(
+                            div().w(px(TICK_WIDTH)).flex_none().child(
+                                div()
+                                    .h(px(2.))
+                                    .w(px(if is_hovered { 20. } else { 12. }))
+                                    .rounded(px(1.))
+                                    .bg(if is_active || is_hovered {
+                                        lit_color
+                                    } else {
+                                        rest_color
+                                    }),
+                            ),
+                        )
+                        .children(time.map(|time| {
                             div()
-                                .h(px(2.))
-                                .w(px(if is_hovered { 20. } else { 12. }))
-                                .rounded(px(1.))
-                                .bg(if is_active || is_hovered {
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_size(px(9.5))
+                                .line_height(px(TICK_SLOT))
+                                .text_color(if is_active || is_hovered {
                                     lit_color
                                 } else {
-                                    rest_color
-                                }),
-                        )
+                                    colors.text_muted.opacity(0.6)
+                                })
+                                .child(time)
+                        }))
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                             if *hovering {
                                 this.outline_hover = Some(bucket);
@@ -188,7 +243,7 @@ impl ChatView {
                                     .anchor(Anchor::LeftCenter)
                                     .snap_to_window_with_margin(px(8.))
                                     .child(
-                                        div().pl(px(26.)).child(
+                                        div().pl(rail_width).child(
                                             popover_card(cx)
                                                 .w(px(280.))
                                                 .p(px(8.))
@@ -205,6 +260,14 @@ impl ChatView {
                                                             .text_size(ui(11.))
                                                             .text_color(colors.text_muted)
                                                             .child(reply),
+                                                    )
+                                                })
+                                                .when_some(preview_time, |this, time| {
+                                                    this.child(
+                                                        div()
+                                                            .text_size(ui(10.))
+                                                            .text_color(colors.text_muted)
+                                                            .child(time),
                                                     )
                                                 })
                                                 .when(bucket_len > 1, |this| {

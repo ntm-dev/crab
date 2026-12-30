@@ -275,6 +275,29 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
         _ = (workspace_id, window, cx);
         unimplemented!("clone_on_split() must be implemented if can_split() returns true")
     }
+    /// Whether the item can go to another window. One that can't be split still can when it
+    /// implements [`Item::move_to_window`].
+    fn can_move_to_window(&self) -> bool {
+        self.can_split()
+    }
+    /// The item to show in `window` in place of this one, which its own window then lets go of.
+    /// An item bound to its window, as anything with an editor in it is, makes a new one that
+    /// takes over its state.
+    fn move_to_window(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>>
+    where
+        Self: Sized,
+    {
+        if self.can_split() {
+            self.clone_on_split(workspace_id, window, cx)
+        } else {
+            Task::ready(None)
+        }
+    }
     fn is_dirty(&self, _: &App) -> bool {
         false
     }
@@ -405,8 +428,9 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
         false
     }
 
-    /// Returns `true` to take the dragged item anywhere over the item, so the pane never splits for it.
-    fn claims_drop(&self, _dragged: &dyn Any, _cx: &App) -> bool {
+    /// Returns `true` to take what is dragged over `position` in the window, so the pane neither
+    /// splits nor marks itself as the place it goes to.
+    fn claims_drop(&self, _dragged: &dyn Any, _position: Point<Pixels>, _cx: &App) -> bool {
         false
     }
 
@@ -526,6 +550,13 @@ pub trait ItemHandle: 'static + Send {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Option<Box<dyn ItemHandle>>>;
+    fn can_move_to_window(&self, cx: &App) -> bool;
+    fn move_to_window(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<Box<dyn ItemHandle>>>;
     fn added_to_pane(
         &self,
         workspace: &mut Workspace,
@@ -593,7 +624,7 @@ pub trait ItemHandle: 'static + Send {
         window: &mut Window,
         cx: &mut App,
     ) -> bool;
-    fn claims_drop(&self, dragged: &dyn Any, cx: &App) -> bool;
+    fn claims_drop(&self, dragged: &dyn Any, position: Point<Pixels>, cx: &App) -> bool;
     fn tab_extra_context_menu_actions(
         &self,
         window: &mut Window,
@@ -750,6 +781,23 @@ impl<T: Item> ItemHandle for Entity<T> {
         cx: &mut App,
     ) -> Task<Option<Box<dyn ItemHandle>>> {
         let task = self.update(cx, |item, cx| item.clone_on_split(workspace_id, window, cx));
+        cx.background_spawn(async move {
+            task.await
+                .map(|handle| Box::new(handle) as Box<dyn ItemHandle>)
+        })
+    }
+
+    fn can_move_to_window(&self, cx: &App) -> bool {
+        self.read(cx).can_move_to_window()
+    }
+
+    fn move_to_window(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<Box<dyn ItemHandle>>> {
+        let task = self.update(cx, |item, cx| item.move_to_window(workspace_id, window, cx));
         cx.background_spawn(async move {
             task.await
                 .map(|handle| Box::new(handle) as Box<dyn ItemHandle>)
@@ -1119,8 +1167,8 @@ impl<T: Item> ItemHandle for Entity<T> {
         })
     }
 
-    fn claims_drop(&self, dragged: &dyn Any, cx: &App) -> bool {
-        self.read(cx).claims_drop(dragged, cx)
+    fn claims_drop(&self, dragged: &dyn Any, position: Point<Pixels>, cx: &App) -> bool {
+        self.read(cx).claims_drop(dragged, position, cx)
     }
 
     fn tab_extra_context_menu_actions(

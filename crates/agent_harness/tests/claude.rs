@@ -54,6 +54,167 @@ fn request(prompt: &str) -> RunRequest {
         chrome: false,
         drop_prompt: None,
         ephemeral: false,
+        prompt_id: None,
+    }
+}
+
+fn labels_of(events: &[AgentEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::RemoteControlChanged(now) => Some(format!("{:?}", now.state)),
+            AgentEvent::UserMessage { text } => Some(format!("user: {text}")),
+            AgentEvent::TextDelta { text } => Some(format!("said: {}", text.trim())),
+            AgentEvent::PromptRecorded { id } => Some(format!("recorded: {id}")),
+            AgentEvent::InputResolved { .. } => Some("no longer asked".into()),
+            AgentEvent::Error { message } => Some(format!("error: {message}")),
+            AgentEvent::Done { status, .. } => Some(format!("{status:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_agent_with_remote_control_shows_what_is_said_and_done_elsewhere() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    std::fs::write(directory.path().join(".remote-control-fixture"), "").expect("fixture");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (steering, steer_rx) = mpsc::channel(8);
+    let (remote, remote_rx) = tokio::sync::watch::channel(None);
+    let answers = asked.clone();
+    let controls = RunControls {
+        request_input: Box::new(move |_| {
+            let (answer, waiting) = oneshot::channel::<Vec<UserInputAnswer>>();
+            answers.lock().unwrap().push(answer);
+            waiting
+        }),
+        steering: steer_rx,
+        interrupt: CancellationToken::new(),
+        permission: tokio::sync::watch::channel(PermissionMode::Ask).1,
+        remote_control: remote_rx,
+    };
+    let mut request = request("");
+    request.permission = PermissionMode::Ask;
+    request.cwd = directory.path().to_string_lossy().into_owned();
+    let mut stream = harness().run(request, controls).await.expect("run starts");
+    remote.send(Some("My chat".into())).expect("the run listens");
+    let mut events = Vec::new();
+    let mut said = false;
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("in time")
+    {
+        let event = event.expect("stream event");
+        if matches!(event, AgentEvent::InputResolved { .. }) {
+            let asked = asked.lock().unwrap();
+            assert!(asked[0].is_closed(), "no one waits for the answer any more");
+        }
+        let turned_off = matches!(&event, AgentEvent::RemoteControlChanged(now) if now.state == agent_harness::RemoteControlState::Off);
+        let done = matches!(event, AgentEvent::Done { .. });
+        events.push(event);
+        if done && !std::mem::replace(&mut said, true) {
+            steering
+                .send(SteerMessage {
+                    prompt: "from here".into(),
+                    message_id: Some("mine".into()),
+                    attachments: Vec::new(),
+                    skills: Vec::new(),
+                })
+                .await
+                .expect("the run listens");
+        } else if done {
+            remote.send(None).expect("the run listens");
+        }
+        if turned_off {
+            break;
+        }
+    }
+    assert_eq!(
+        labels_of(&events),
+        [
+            "Connecting",
+            // Again, with the address of the page.
+            "Connecting",
+            "Connected",
+            "user: from my phone",
+            "no longer asked",
+            "Interrupted",
+            "recorded: mine",
+            "Completed",
+            "Off",
+        ]
+    );
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(10), remote.closed())
+        .await
+        .expect("closed once the process has ended");
+}
+
+#[tokio::test]
+async fn an_agent_that_was_only_started_ends_without_a_word() {
+    let mut request = request("");
+    let directory = tempfile::tempdir().expect("temporary directory");
+    std::fs::write(directory.path().join(".remote-control-fixture"), "").expect("fixture");
+    request.cwd = directory.path().to_string_lossy().into_owned();
+    let (controls, steering, _) = controls("Allow");
+    drop(steering);
+    assert_eq!(run_to_end(&harness(), request, controls).await, []);
+}
+
+#[tokio::test]
+async fn a_plan_is_always_put_to_the_user() {
+    for (answer, expected) in [
+        ("Approve and start", "said: approved"),
+        ("Keep planning", "said: The user wants to keep planning. Stop here and wait for their next message."),
+        ("Use Rust", "said: The user wants the plan changed: Use Rust"),
+    ] {
+        let mut request = request("scenario:plan");
+        request.permission = PermissionMode::FullAccess;
+        request.prompt_id = Some("the-prompt".into());
+        let events = run_to_end(&harness(), request, controls(answer).0).await;
+        assert_eq!(
+            labels_of(&events),
+            ["recorded: the-prompt", "said: # The plan", expected, "Completed"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn files_are_put_back_beside_the_chat() {
+    let rewind = |prompt: &str, dry_run: bool| {
+        let mut request = request("");
+        request.resume = Some("sess-1".into());
+        let prompt = prompt.to_owned();
+        async move { harness().rewind_files(request, prompt, dry_run).await }
+    };
+    assert_eq!(rewind("first", true).await.expect("files"), ["/tmp/a.txt"]);
+    assert!(rewind("first", false).await.expect("files").is_empty());
+    let error = rewind("unknown", true).await.expect_err("no copy");
+    assert!(error.to_string().contains("No file checkpoint"), "{error}");
+}
+
+#[tokio::test]
+async fn a_side_question_is_asked_beside_the_chat() {
+    let ask = |question: &str, history: Vec<agent_harness::SideExchange>| {
+        let mut request = request("");
+        request.resume = Some("sess-1".into());
+        let question = question.to_owned();
+        async move { harness().side_question(request, question, history).await }
+    };
+    let earlier = agent_harness::SideExchange {
+        question: "Which fruit?".into(),
+        response: "Papaya".into(),
+    };
+    assert_eq!(
+        ask("Why?", vec![earlier]).await.expect("an answer"),
+        "chat sess-1, unsaved, 1 earlier"
+    );
+    for (question, reason) in [
+        ("scenario:side-error", "no side questions here"),
+        ("scenario:side-synthetic", "No answer available"),
+    ] {
+        let error = ask(question, Vec::new()).await.expect_err("no answer");
+        assert!(error.to_string().contains(reason), "{error}");
     }
 }
 
@@ -78,6 +239,7 @@ fn controls(
         steering: steer_rx,
         interrupt: token.clone(),
         permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
+        remote_control: tokio::sync::watch::channel(None).1,
     };
     (controls, steer_tx, token)
 }
@@ -384,6 +546,7 @@ async fn ask_user_question_round_trips_through_the_control_channel() {
         steering: steer_rx,
         interrupt: token.clone(),
         permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
+        remote_control: tokio::sync::watch::channel(None).1,
     };
     let events = run_to_end(&harness(), request("scenario:askuser"), controls).await;
 
@@ -870,6 +1033,7 @@ fn permission_controls(
         steering: steer_rx,
         interrupt: CancellationToken::new(),
         permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
+        remote_control: tokio::sync::watch::channel(None).1,
     };
     (controls, steer_tx)
 }

@@ -14,6 +14,8 @@ use gpui::{
     MouseMoveEvent, Pixels, canvas, fill, outline, point, px, size,
 };
 use i18n::t;
+use orchestrator::Viewport;
+use std::{cell::Cell, rc::Rc};
 use ui::{Tooltip, prelude::*};
 
 pub(crate) const MINIMAP_WIDTH: f32 = 200.;
@@ -93,11 +95,39 @@ fn pixels(origin: gpui::Point<Pixels>, rect: &Rect) -> Bounds<Pixels> {
     )
 }
 
-impl DiagramView {
+#[derive(Default)]
+pub(crate) struct MinimapState {
+    /// Whether the map is hidden, leaving the button that shows it.
+    pub(crate) hidden: bool,
+    /// Where the map was last drawn, to read a press in it.
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// While the map is dragged: how it drew the diagram when the drag began.
+    drag: Option<MapScale>,
+}
+
+/// A node as the map draws it.
+pub(crate) struct MapNode {
+    /// Where it is, in world units.
+    pub(crate) rect: Rect,
+    /// Its own color, if it has one.
+    pub(crate) color: Option<Hsla>,
+    /// Whether it is drawn fainter than the others.
+    pub(crate) faint: bool,
+}
+
+/// A view of a diagram that has a mini map.
+pub(crate) trait MinimapView: Sized + 'static {
+    fn minimap(&self) -> &MinimapState;
+    fn minimap_mut(&mut self) -> &mut MinimapState;
+    fn map_nodes(&self) -> Vec<MapNode>;
+    /// What the diagram is drawn through, and the size it is drawn at.
+    fn map_viewport(&self) -> (Viewport, gpui::Size<Pixels>);
+    /// Moves the diagram, as a press in the map asks.
+    fn move_from_map(&mut self, viewport: Viewport, cx: &mut Context<Self>);
+
     /// The part of the diagram in view, in world units.
-    pub(crate) fn visible_world(&self) -> Rect {
-        let area = self.bounds.get().size;
-        let view = self.diagram.viewport;
+    fn visible_world(&self) -> Rect {
+        let (view, area) = self.map_viewport();
         Rect {
             origin: to_world(&view, Point { x: 0., y: 0. }),
             size: Size {
@@ -108,38 +138,33 @@ impl DiagramView {
     }
 
     /// How the map draws the diagram now: every node and the part in view. None without nodes.
-    pub(crate) fn map_scale(&self) -> Option<MapScale> {
+    fn map_scale(&self) -> Option<MapScale> {
         let nodes = self
-            .shown_diagram()
-            .nodes
-            .iter()
-            .chain(self.subagent_nodes())
-            .map(node_rect)
+            .map_nodes()
+            .into_iter()
+            .map(|node| node.rect)
             .reduce(|a, b| bounds_of_rects(&a, &b))?;
         let world = bounds_of_rects(&nodes, &self.visible_world());
         Some(MapScale::fit(&world, map_size()))
     }
 
-    pub(crate) fn minimap_hidden(&self) -> bool {
-        self.editing.minimap_hidden
-    }
-
-    pub(crate) fn set_minimap_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        self.editing.minimap_hidden = hidden;
-        self.editing.minimap_drag = None;
+    fn set_minimap_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        let minimap = self.minimap_mut();
+        minimap.hidden = hidden;
+        minimap.drag = None;
         cx.notify();
     }
 
     /// Moves the view so the point under `position` (in the map) is in its middle. A drag keeps
     /// the scale it began with, so the map does not shift under the pointer.
-    pub(crate) fn move_view_from_map(&mut self, position: Point, cx: &mut Context<Self>) {
-        let Some(scale) = self.editing.minimap_drag.or_else(|| self.map_scale()) else {
+    fn move_view_from_map(&mut self, position: Point, cx: &mut Context<Self>) {
+        let Some(scale) = self.minimap().drag.or_else(|| self.map_scale()) else {
             return;
         };
         let world = scale.to_world(position);
-        let area = self.bounds.get().size;
+        let (view, area) = self.map_viewport();
         let viewport = centered_on(
-            &self.diagram.viewport,
+            &view,
             &Rect {
                 origin: world,
                 size: Size::default(),
@@ -149,12 +174,11 @@ impl DiagramView {
                 height: f32::from(area.height),
             },
         );
-        self.stop_following(cx);
-        self.set_viewport(viewport, cx);
+        self.move_from_map(viewport, cx);
     }
 
     fn map_point(&self, position: gpui::Point<Pixels>) -> Point {
-        let origin = self.editing.minimap_bounds.get().origin;
+        let origin = self.minimap().bounds.get().origin;
         Point {
             x: f32::from(position.x - origin.x),
             y: f32::from(position.y - origin.y),
@@ -162,19 +186,19 @@ impl DiagramView {
     }
 
     fn press_map(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        self.editing.minimap_drag = self.map_scale();
+        self.minimap_mut().drag = self.map_scale();
         let position = self.map_point(event.position);
         self.move_view_from_map(position, cx);
         cx.stop_propagation();
     }
 
     fn drag_map(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.editing.minimap_drag.is_none() {
+        if self.minimap().drag.is_none() {
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
             // Released outside the map: the drag is over, and the hide button shows again.
-            self.editing.minimap_drag = None;
+            self.minimap_mut().drag = None;
             cx.notify();
             return;
         }
@@ -183,9 +207,9 @@ impl DiagramView {
     }
 
     /// The mini map, or, hidden, the button that shows it. Nothing for a diagram without nodes.
-    pub(crate) fn render_minimap(&self, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_minimap(&self, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let scale = self.map_scale()?;
-        if self.minimap_hidden() {
+        if self.minimap().hidden {
             return Some(
                 div()
                     .debug_selector(|| "diagram-minimap-show".into())
@@ -208,23 +232,22 @@ impl DiagramView {
                     .into_any_element(),
             );
         }
-        let settings = self.shown_diagram().settings.clone();
         let nodes: Vec<(Rect, Hsla)> = self
-            .shown_diagram()
-            .nodes
-            .iter()
+            .map_nodes()
+            .into_iter()
             .map(|node| {
-                let color = node_color(node, &settings).unwrap_or(palette.node_muted);
-                (scale.rect_to_map(&node_rect(node)), color.opacity(NODE_OPACITY))
+                let color = node.color.unwrap_or(palette.node_muted);
+                let opacity = if node.faint {
+                    NODE_OPACITY / 2.
+                } else {
+                    NODE_OPACITY
+                };
+                (scale.rect_to_map(&node.rect), color.opacity(opacity))
             })
-            .chain(self.subagent_nodes().iter().map(|node| {
-                let color = palette.node_muted.opacity(NODE_OPACITY / 2.);
-                (scale.rect_to_map(&node_rect(node)), color)
-            }))
             .collect();
         let visible = scale.rect_to_map(&self.visible_world());
         let frame = palette.node_text;
-        let drawn_at = self.editing.minimap_bounds.clone();
+        let drawn_at = self.minimap().bounds.clone();
         let map = canvas(
             move |bounds, _, _| drawn_at.set(bounds),
             move |bounds, _, window, _| {
@@ -263,12 +286,12 @@ impl DiagramView {
                 }))
                 .on_mouse_move(cx.listener(|view, event, _, cx| view.drag_map(event, cx)))
                 .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                    view.editing.minimap_drag = None;
+                    view.minimap_mut().drag = None;
                     cx.notify();
                 }))
                 .child(map)
                 // Shown only while the pointer is over the map, and not while it is dragged.
-                .when(self.editing.minimap_drag.is_none(), |minimap| {
+                .when(self.minimap().drag.is_none(), |minimap| {
                     minimap.child(
                     div()
                         .debug_selector(|| "diagram-minimap-hide".into())
@@ -295,6 +318,43 @@ impl DiagramView {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+impl MinimapView for DiagramView {
+    fn minimap(&self) -> &MinimapState {
+        &self.editing.minimap
+    }
+
+    fn minimap_mut(&mut self) -> &mut MinimapState {
+        &mut self.editing.minimap
+    }
+
+    fn map_nodes(&self) -> Vec<MapNode> {
+        let diagram = self.shown_diagram();
+        diagram
+            .nodes
+            .iter()
+            .map(|node| MapNode {
+                rect: node_rect(node),
+                color: node_color(node, &diagram.settings),
+                faint: false,
+            })
+            .chain(self.subagent_nodes().iter().map(|node| MapNode {
+                rect: node_rect(node),
+                color: None,
+                faint: true,
+            }))
+            .collect()
+    }
+
+    fn map_viewport(&self) -> (Viewport, gpui::Size<Pixels>) {
+        (self.diagram.viewport, self.bounds.get().size)
+    }
+
+    fn move_from_map(&mut self, viewport: Viewport, cx: &mut Context<Self>) {
+        self.stop_following(cx);
+        self.set_viewport(viewport, cx);
     }
 }
 
@@ -352,7 +412,7 @@ mod tests {
         };
         let on_map = scale.to_map(middle);
         // The map draws inside its border.
-        let drawn = view.read_with(cx, |view, _| view.editing.minimap_bounds.get().origin);
+        let drawn = view.read_with(cx, |view, _| view.minimap().bounds.get().origin);
         let at = drawn + point(px(on_map.x), px(on_map.y));
         let hide = cx.debug_bounds("diagram-minimap-hide").unwrap();
         assert_eq!(

@@ -203,6 +203,7 @@ pub(super) async fn list(state_dir: &Path) -> Result<Vec<RunningSession>, Harnes
                 state,
                 process: SessionProcess::Service,
                 started_at: number("/time/created").unwrap_or_default() / 1_000,
+                web_id: None,
             });
         }
     }

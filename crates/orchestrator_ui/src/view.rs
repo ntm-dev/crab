@@ -17,6 +17,7 @@ use crate::{
     events::{self, ChangeKind, DiagramEvents},
     geometry::{self, HANDLE_RADIUS, Position, Rect, Size, fit, node_rect, to_screen},
     interaction::{Pan, SAVE_DELAY, ZOOM_STEP},
+    minimap::MinimapView as _,
     run::{
         NODE_BADGE_GAP, NODE_BADGE_INSET, NODE_MARK_INSET, NODE_MARK_SIZE,
         NODE_STATUS_BORDER_WIDTH, NodeRun, Running, card_border, render_corner_mark,
@@ -32,8 +33,8 @@ use crate::{
     },
 };
 use gpui::{
-    App, BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, EventEmitter, FocusHandle,
-    Focusable, FontWeight, Hsla, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
+    App, BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, Hsla, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
     PathBuilder, Pixels, Render, Subscription, Task, WeakEntity, Window, canvas, fill, outline,
     point, size,
 };
@@ -46,7 +47,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use ui::{Tooltip, prelude::*, rems_from_px};
 use util::ResultExt as _;
 use workspace::{
-    Toast, Workspace,
+    ItemNavHistory, Toast, Workspace, WorkspaceId,
     item::{Item, ItemEvent},
     notifications::NotificationId,
 };
@@ -276,6 +277,7 @@ pub struct DiagramView {
     /// Shows a toast when a save fails, and starts runs. Unset until the view is added to a
     /// workspace.
     pub(crate) workspace: Option<WeakEntity<Workspace>>,
+    nav_history: Option<ItemNavHistory>,
     /// The run shown on the nodes, and how a new one starts (see [`crate::run`]).
     pub(crate) running: Running,
     /// The selection, the gesture under way, the inspector and the rest of [`crate::edit`].
@@ -321,6 +323,7 @@ impl DiagramView {
             store: Arc::new(store),
             focus_handle: cx.focus_handle(),
             workspace: None,
+            nav_history: None,
             running: Running::default(),
             editing: Editing::default(),
             pan: None,
@@ -705,7 +708,47 @@ impl Item for DiagramView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        self.workspace = Some(workspace.weak_handle());
+        let workspace = Some(workspace.weak_handle());
+        if self.workspace != workspace {
+            self.workspace = workspace;
+            // It opens files in the workspace it was made with; the next frame makes it again.
+            self.running.activity = None;
+        }
+    }
+
+    fn set_nav_history(&mut self, history: ItemNavHistory, _: &mut Window, _: &mut Context<Self>) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(history) = &mut self.nav_history {
+            history.push::<()>(None, None, cx);
+        }
+    }
+
+    fn can_move_to_window(&self) -> bool {
+        true
+    }
+
+    fn move_to_window(
+        &mut self,
+        _: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        self.pan = None;
+        self.editing.gesture = None;
+        self.editing.icon_grid = None;
+        self.editing.picker = None;
+        self.editing.context_menu = None;
+        // Editors only work in the window they were made in. The next frame makes these again
+        // from the diagram, which has all that was typed in them.
+        self.editing.inspector = None;
+        self.editing.loop_field = None;
+        self.editing.wait_field = None;
+        self.remake_schedule_fields(window, cx);
+        self.remake_drawer_fields(window, cx);
+        Task::ready(Some(cx.entity()))
     }
 }
 
@@ -1374,6 +1417,7 @@ pub(crate) fn render_card(
         .pr(px(mark_room * zoom))
         .overflow_hidden()
         .line_clamp(title_line_limit(card, zoom, &node_text))
+        .text_ellipsis()
         .font_weight(FontWeight::BOLD)
         .text_size(px(node_text.title * zoom))
         .line_height(px(node_text.title_line * zoom))
@@ -2033,7 +2077,7 @@ impl DiagramView {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use std::path::PathBuf;
 
     pub(crate) fn init(cx: &mut TestAppContext) {

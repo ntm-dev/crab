@@ -60,6 +60,9 @@ pub struct RunControls {
     pub interrupt: CancellationToken,
     /// Permission mode changes made while the run is going.
     pub permission: watch::Receiver<PermissionMode>,
+    /// The name to turn Remote Control on under, or `None` to have it off. Only a change counts,
+    /// not the value the run starts with. Closed once the agent's process has ended.
+    pub remote_control: watch::Receiver<Option<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +153,63 @@ pub trait Harness: Send + Sync {
         Err(HarnessError::Protocol(
             "this agent's running chats can't be ended".into(),
         ))
+    }
+
+    /// The chats of the user's account that have a page on the web, archived ones too.
+    async fn cloud_sessions(&self) -> Result<Vec<CloudSession>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    /// Archives one of [`Self::cloud_sessions`], or takes it out of the archive.
+    async fn archive_cloud_session(
+        &self,
+        _session_id: &str,
+        _archived: bool,
+    ) -> Result<(), HarnessError> {
+        Err(HarnessError::Protocol(
+            "this agent has no chats in the cloud".into(),
+        ))
+    }
+
+    /// What fills the context window of the chat `request` would go on with. Takes no turn and
+    /// changes nothing in the chat. `None` when the agent does not say.
+    async fn context_breakdown(
+        &self,
+        _request: RunRequest,
+    ) -> Result<Option<ContextBreakdown>, HarnessError> {
+        Ok(None)
+    }
+
+    /// Asks about the chat `request` would go on with, also while a turn of it runs. The agent
+    /// answers without tools, and nothing of it gets into the chat. `history` is what was asked
+    /// this way before.
+    async fn side_question(
+        &self,
+        _request: RunRequest,
+        _question: String,
+        _history: Vec<SideExchange>,
+    ) -> Result<String, HarnessError> {
+        Err(HarnessError::Protocol(
+            "this agent takes no side questions".into(),
+        ))
+    }
+
+    /// Puts the files the agent edited in the chat `request` resumes back to how they were before
+    /// the message `prompt_id`, and says which those are. A `dry_run` only says so.
+    async fn rewind_files(
+        &self,
+        _request: RunRequest,
+        _prompt_id: String,
+        _dry_run: bool,
+    ) -> Result<Vec<String>, HarnessError> {
+        Err(HarnessError::Protocol(
+            "this agent can't put files back".into(),
+        ))
+    }
+
+    /// The program and arguments that open `chat` in a terminal; `None` when it can't be.
+    fn terminal_command(&self, _chat: TerminalChat) -> Option<(std::path::PathBuf, Vec<String>)> {
+        None
     }
 
     /// Whether [`Self::delete_saved_session`] works for this agent.

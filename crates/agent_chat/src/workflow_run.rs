@@ -1463,8 +1463,9 @@ fn start_driver(
 ) -> Entity<Driver> {
     let project = workspace.project().clone();
     let store = store_for(workspace, cx);
-    let weak = cx.entity().downgrade();
-    let driver = cx.new(|_| Driver::new(run, run_path, lock, project, store, weak));
+    // The run goes on after the window it was started in, if that is not the main one, is closed.
+    let main = workspace.main_handle();
+    let driver = cx.new(|_| Driver::new(run, run_path, lock, project, store, main));
     if !cx.has_global::<Drivers>() {
         cx.set_global(Drivers::default());
     }

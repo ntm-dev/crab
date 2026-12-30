@@ -5,7 +5,9 @@
 
 use crate::{
     AgentChatSettings,
-    agent_panel::{agent_chat_enabled, chat_view_for, create_session, open_chat, store_for},
+    agent_panel::{
+        agent_chat_enabled, chat_view_for, create_session, open_chat, show_outside_chat, store_for,
+    },
     session::AgentStore,
     turn_history,
     workflow_run::{
@@ -340,6 +342,10 @@ pub fn open_chat_by_id(
         return false;
     }
     let store = store_for(workspace, cx);
+    if let Some(session) = store.read(cx).outside_session(chat, cx) {
+        show_outside_chat(workspace, session, window, cx);
+        return true;
+    }
     let opening = store.update(cx, |store, cx| store.open_session(chat, cx));
     cx.spawn_in(window, async move |workspace, cx| {
         let session = opening.await?;
@@ -373,8 +379,21 @@ pub fn open_task_terminal(
     else {
         return false;
     };
+    // Only the window with the panels has terminals.
+    workspace.in_main_window(window, cx, move |workspace, window, cx| {
+        open_chat_terminal(workspace, &chat, window, cx)
+    });
+    true
+}
+
+fn open_chat_terminal(
+    workspace: &mut Workspace,
+    chat: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let store = store_for(workspace, cx);
-    let opening = store.update(cx, |store, cx| store.open_session(&chat, cx));
+    let opening = store.update(cx, |store, cx| store.open_session(chat, cx));
     cx.spawn_in(window, async move |workspace, cx| {
         let session = opening.await?;
         let working_directory = session.read_with(cx, |session, _| session.metadata().cwd.clone());
@@ -403,7 +422,6 @@ pub fn open_task_terminal(
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
-    true
 }
 
 /// Deletes the saved runs of diagram `diagram_id`, which was deleted, with the chats of their

@@ -17,6 +17,8 @@ read -r first || exit 1
 
 emit() { printf '%s\n' "$1"; }
 
+request_id() { printf '%s\n' "$1" | sed 's/.*"request_id":"\([^"]*\)".*/\1/'; }
+
 # Permission mode changes can arrive between any two replies.
 read_reply() {
   while read -r line; do
@@ -29,6 +31,89 @@ read_reply() {
 }
 
 case "$first" in
+
+# Started without a prompt. With the fixture file, a turn goes on elsewhere once it is on.
+*'"subtype":"remote_control"'*)
+  emit '{"type":"system","subtype":"bridge_state","state":"ready"}'
+  emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$(request_id "$first")\",\"response\":{\"session_url\":\"https://claude.ai/code/session_fake\"}}}"
+  emit '{"type":"system","subtype":"bridge_state","state":"connected"}'
+  if [ -f .remote-control-fixture ]; then
+    emit '{"type":"system","subtype":"init","model":"claude-fable-5","tools":[],"cwd":"/tmp","session_id":"sess-remote"}'
+    emit '{"type":"user","uuid":"made-up","isSynthetic":true,"parent_tool_use_id":null,"message":{"role":"user","content":"not the user"}}'
+    emit '{"type":"user","uuid":"theirs","parent_tool_use_id":null,"message":{"role":"user","content":"from my phone"}}'
+    emit '{"type":"control_request","request_id":"cr-remote","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}'
+    # Long enough for the user to be asked first.
+    sleep 0.3
+    emit '{"type":"control_cancel_request","request_id":"cr-remote"}'
+    emit '{"type":"user","uuid":"stop","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}'
+    emit '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["[ede_diagnostic] stopped"],"usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-remote"}'
+  fi
+  while read -r line; do
+    case "$line" in
+    *'"subtype":"remote_control"'*'"enabled":true'*|*'"enabled":true'*'"subtype":"remote_control"'*)
+      emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$(request_id "$line")\",\"response\":{\"session_url\":\"https://claude.ai/code/session_fake\"}}}"
+      emit '{"type":"system","subtype":"bridge_state","state":"connected"}' ;;
+    *'"subtype":"remote_control"'*)
+      emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$(request_id "$line")\"}}" ;;
+    *'"type":"user"'*)
+      uuid=$(printf '%s\n' "$line" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
+      emit '{"type":"system","subtype":"init","model":"claude-fable-5","tools":[],"cwd":"/tmp","session_id":"sess-remote"}'
+      emit "{\"type\":\"user\",\"uuid\":\"$uuid\",\"parent_tool_use_id\":null,\"message\":{\"role\":\"user\",\"content\":\"from here\"}}"
+      emit '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-remote"}' ;;
+    esac
+  done
+  ;;
+
+*'"subtype":"rewind_files"'*)
+  id=$(request_id "$first")
+  case "$first" in
+  *'"user_message_id":"unknown"'*)
+    emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{\"canRewind\":false,\"error\":\"No file checkpoint found for this message.\"}}}" ;;
+  *'"dry_run":true'*)
+    emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{\"canRewind\":true,\"filesChanged\":[\"/tmp/a.txt\"]}}}" ;;
+  *)
+    emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{\"canRewind\":true}}}" ;;
+  esac
+  ;;
+
+*scenario:plan*)
+  uuid=$(printf '%s\n' "$first" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
+  emit '{"type":"system","subtype":"init","model":"claude-fable-5","tools":[],"cwd":"/tmp","session_id":"sess-plan"}'
+  emit "{\"type\":\"user\",\"uuid\":\"$uuid\",\"parent_tool_use_id\":null,\"message\":{\"role\":\"user\",\"content\":\"scenario:plan\"}}"
+  emit '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"tool-plan","name":"ExitPlanMode","input":{"plan":"# The plan"}}]}}'
+  emit '{"type":"control_request","request_id":"cr-plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"# The plan"}}}'
+  read_reply reply
+  case "$reply" in
+  *'"behavior":"allow"'*) said=approved; failed=false ;;
+  *) said=$(printf '%s\n' "$reply" | sed 's/.*"message":"\([^"]*\)".*/\1/'); failed=true ;;
+  esac
+  emit "{\"type\":\"user\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-plan\",\"is_error\":$failed}]}}"
+  emit "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$said\"}}}"
+  emit '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-plan"}'
+  ;;
+
+# Answers with the chat it knows, whether it saves anything and how much was asked before.
+*'"subtype":"side_question"'*)
+  chat=none
+  saved=saved
+  for arg in "$@"; do
+    case "$arg" in
+      --resume=*) chat=${arg#--resume=} ;;
+      --no-session-persistence) saved=unsaved ;;
+    esac
+  done
+  id=$(printf '%s\n' "$first" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+  earlier=$(printf '%s\n' "$first" | grep -o '"response":' | wc -l | tr -d ' ')
+  case "$first" in
+  *scenario:side-error*)
+    emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"$id\",\"error\":\"no side questions here\"}}" ;;
+  *scenario:side-synthetic*)
+    emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{\"response\":\"No answer available\",\"synthetic\":true}}}" ;;
+  *scenario:side-slow*) sleep 30 ;;
+  *)
+    emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{\"response\":\"chat $chat, $saved, $earlier earlier\",\"synthetic\":false}}}" ;;
+  esac
+  ;;
 
 *scenario:fork-fallback*)
   for arg in "$@"; do [ "$arg" = "--fork-session" ] && exit 1; done

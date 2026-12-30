@@ -6,13 +6,13 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use super::normalize::decode_tool_use;
-use crate::{AgentEvent, ExternalSession, HarnessError, proto::tool_output_text};
+use super::normalize::{decode_tool_use, handed_back, model_reported, plan_text};
+use crate::{AgentEvent, DoneStatus, ExternalSession, HarnessError, proto::tool_output_text};
 
 const TITLE_LIMIT: usize = 120;
 
 /// The CLI names each project folder after its path with every other character turned into `-`.
-fn project_dir(config_dir: &Path, cwd: &Path) -> PathBuf {
+pub(crate) fn project_dir(config_dir: &Path, cwd: &Path) -> PathBuf {
     let encoded: String = cwd
         .to_string_lossy()
         .chars()
@@ -88,7 +88,11 @@ fn user_text(record: &Value) -> Option<String> {
     {
         return None;
     }
-    let content = record.pointer("/message/content")?;
+    message_text(record.pointer("/message/content")?)
+}
+
+/// What the user said in the `content` of a message.
+pub(crate) fn message_text(content: &Value) -> Option<String> {
     if let Some(text) = content.as_str() {
         return typed_text(text);
     }
@@ -102,24 +106,32 @@ fn user_text(record: &Value) -> Option<String> {
     (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
-fn is_conversation(record: &Value) -> bool {
+/// Whose conversation a record belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Speaker {
+    Main,
+    Subagent,
+}
+
+fn is_conversation(record: &Value, speaker: Speaker) -> bool {
+    let of_subagent = record.get("isSidechain").and_then(Value::as_bool) == Some(true);
     matches!(
         record.get("type").and_then(Value::as_str),
         Some("user" | "assistant" | "system" | "attachment")
-    ) && record.get("isSidechain").and_then(Value::as_bool) != Some(true)
+    ) && of_subagent == (speaker == Speaker::Subagent)
 }
 
 /// Rewinds leave old branches in the file, so follow the newest message back to the start.
-fn active_branch(records: &[Value]) -> Vec<&Value> {
+fn active_branch(records: &[Value], speaker: Speaker) -> Vec<&Value> {
     let by_id: HashMap<&str, &Value> = records
         .iter()
-        .filter(|record| is_conversation(record))
+        .filter(|record| is_conversation(record, speaker))
         .filter_map(|record| Some((record.get("uuid")?.as_str()?, record)))
         .collect();
     let Some(mut current) = records
         .iter()
         .rev()
-        .find(|record| is_conversation(record) && record.get("uuid").is_some())
+        .find(|record| is_conversation(record, speaker) && record.get("uuid").is_some())
     else {
         return Vec::new();
     };
@@ -185,16 +197,23 @@ fn assistant_events(content: &Value) -> Vec<AgentEvent> {
                 }
             }
             Some("tool_use") => {
-                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let input = block.get("input").unwrap_or(&Value::Null);
+                if let Some(text) = handed_back(name, input) {
+                    events.push(AgentEvent::TextDelta { text });
+                    events.push(AgentEvent::AssistantMessageCompleted {
+                        assistant_message_id: String::new(),
+                    });
+                } else if let Some(id) = block.get("id").and_then(Value::as_str) {
+                    if let Some(text) = plan_text(name, input) {
+                        events.push(AgentEvent::TextDelta { text });
+                    }
                     events.push(AgentEvent::ToolCall {
                         id: id.to_owned(),
-                        call: decode_tool_use(
-                            block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default(),
-                            block.get("input").unwrap_or(&Value::Null),
-                        ),
+                        call: decode_tool_use(name, input),
                     });
                 }
             }
@@ -204,22 +223,252 @@ fn assistant_events(content: &Value) -> Vec<AgentEvent> {
     events
 }
 
-fn history_events(records: &[Value]) -> Vec<AgentEvent> {
+fn written_at(record: &Value) -> Option<&str> {
+    record.get("timestamp")?.as_str()
+}
+
+fn happened_at(timestamp: &str) -> Option<AgentEvent> {
+    let time = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
+    let at_ms = u64::try_from(time.timestamp_millis()).ok()?;
+    Some(AgentEvent::HappenedAt { at_ms })
+}
+
+const STANDARD_CONTEXT_WINDOW: u64 = 200_000;
+const LARGE_CONTEXT_WINDOW: u64 = 1_000_000;
+
+/// The file does not say how much the conversation may hold. Newer models hold more unless the
+/// user chose otherwise, and one that holds more than the standard size has the larger one.
+fn context_window(model: &str, tokens: u64) -> u64 {
+    let mut parts = model.trim_start_matches("claude-").split('-');
+    let family = parts.next().unwrap_or_default();
+    let major = parts.next().and_then(|major| major.parse::<u32>().ok());
+    let is_large = matches!(family, "fable" | "opus" | "sonnet")
+        && major.is_some_and(|major| (5..100).contains(&major));
+    if is_large || tokens > STANDARD_CONTEXT_WINDOW {
+        LARGE_CONTEXT_WINDOW
+    } else {
+        STANDARD_CONTEXT_WINDOW
+    }
+}
+
+/// How many tokens the conversation holds after `record`, what was read from the cache included.
+fn context_usage(record: &Value) -> Option<AgentEvent> {
+    let usage = record.pointer("/message/usage")?;
+    let tokens: u64 = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .filter_map(|key| usage.get(key).and_then(Value::as_u64))
+    .sum();
+    let model = record.pointer("/message/model").and_then(Value::as_str);
+    // Messages the CLI makes up itself, such as for an error, count none.
+    (tokens > 0).then(|| AgentEvent::ContextUsage {
+        tokens: Some(tokens),
+        window: model.map(|model| context_window(model, tokens)),
+    })
+}
+
+/// Only ever grows at its end while the chat goes on, which tells what is new in it.
+fn history_events(records: &[Value], speaker: Speaker) -> Vec<AgentEvent> {
     let mut events = Vec::new();
-    for record in active_branch(records) {
+    let mut known_model = None;
+    for record in active_branch(records, speaker) {
         let content = record.pointer("/message/content").unwrap_or(&Value::Null);
-        match record.get("type").and_then(Value::as_str) {
+        let mut said = match record.get("type").and_then(Value::as_str) {
             Some("user") => {
-                events.extend(tool_result_events(content));
-                if let Some(text) = user_text(record) {
-                    events.push(AgentEvent::UserMessage { text });
-                }
+                let mut said = tool_result_events(content);
+                said.extend(user_text(record).map(|text| AgentEvent::UserMessage { text }));
+                said
             }
-            Some("assistant") => events.extend(assistant_events(content)),
-            _ => {}
+            Some("assistant") => assistant_events(content),
+            _ => continue,
+        };
+        said.extend(context_usage(record));
+        let model = record
+            .pointer("/message/model")
+            .and_then(Value::as_str)
+            .filter(|_| speaker == Speaker::Subagent)
+            .and_then(model_reported);
+        if model.is_some() && model != known_model {
+            said.extend(model.clone());
+            known_model = model;
+        }
+        if !said.is_empty() {
+            events.extend(written_at(record).and_then(happened_at));
+            events.append(&mut said);
         }
     }
     events
+}
+
+/// A subagent has a file of its own in a folder named after the chat, and another beside it that
+/// says which tool call started it.
+struct SavedSubagent {
+    agent_id: String,
+    spawn: String,
+    finished: bool,
+    records: Vec<Value>,
+}
+
+fn subagents_dir(session_file: &Path) -> PathBuf {
+    session_file.with_extension("").join("subagents")
+}
+
+fn read_subagents(session_file: &Path) -> Vec<SavedSubagent> {
+    let Ok(entries) = std::fs::read_dir(subagents_dir(session_file)) else {
+        return Vec::new();
+    };
+    let mut subagents: Vec<SavedSubagent> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?.strip_suffix(".meta.json")?;
+            let about: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            Some(SavedSubagent {
+                agent_id: name.strip_prefix("agent-")?.to_owned(),
+                spawn: about.get("toolUseId")?.as_str()?.to_owned(),
+                finished: about.get("finished").and_then(Value::as_bool) == Some(true),
+                records: records(&path.with_file_name(format!("{name}.jsonl"))).ok()?,
+            })
+        })
+        .collect();
+    subagents.sort_by(|left, right| left.agent_id.cmp(&right.agent_id));
+    subagents
+}
+
+/// How and when work ended, by the id of its tool call or of the subagent that did it.
+#[derive(Default)]
+struct Endings(HashMap<String, (String, DoneStatus)>);
+
+impl Endings {
+    fn add(&mut self, id: &str, at: &str, status: DoneStatus) {
+        let is_newer = self
+            .0
+            .get(id)
+            .is_none_or(|(known_at, _)| known_at.as_str() <= at);
+        if is_newer {
+            self.0.insert(id.to_owned(), (at.to_owned(), status));
+        }
+    }
+
+    fn read(&mut self, records: &[Value]) {
+        for record in records {
+            let Some(at) = written_at(record) else {
+                continue;
+            };
+            let content = record
+                .pointer("/message/content")
+                .or_else(|| record.get("content"))
+                .unwrap_or(&Value::Null);
+            // The result of a subagent sent to the background only says that it started.
+            let started = record
+                .pointer("/toolUseResult/isAsync")
+                .and_then(Value::as_bool)
+                == Some(true);
+            for block in content.as_array().into_iter().flatten() {
+                if let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
+                    && !started
+                {
+                    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let status = if failed {
+                        DoneStatus::Errored
+                    } else {
+                        DoneStatus::Completed
+                    };
+                    self.add(id, at, status);
+                }
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    self.read_notifications(text, at);
+                }
+            }
+            if let Some(text) = content.as_str() {
+                self.read_notifications(text, at);
+            }
+        }
+    }
+
+    fn read_notifications(&mut self, text: &str, at: &str) {
+        for notification in text.split("<task-notification>").skip(1) {
+            let status = match tag_value(notification, "status") {
+                Some("completed") => DoneStatus::Completed,
+                Some("failed") => DoneStatus::Errored,
+                Some("killed" | "stopped") => DoneStatus::Interrupted,
+                _ => continue,
+            };
+            if let Some(id) = tag_value(notification, "task-id") {
+                self.add(id, at, status);
+            }
+        }
+    }
+
+    /// The end of `subagent`, unless it was sent on with more work since.
+    fn of(&self, subagent: &SavedSubagent) -> Option<(String, DoneStatus)> {
+        let last = subagent
+            .records
+            .iter()
+            .filter(|record| is_conversation(record, Speaker::Subagent))
+            .filter_map(written_at)
+            .max()?;
+        let known = [&subagent.agent_id, &subagent.spawn]
+            .into_iter()
+            .filter_map(|id| self.0.get(id))
+            .max_by(|(left, _), (right, _)| left.cmp(right));
+        match known {
+            Some((at, status)) if at.as_str() >= last => Some((at.clone(), *status)),
+            _ if subagent.finished => Some((last.to_owned(), DoneStatus::Completed)),
+            _ => None,
+        }
+    }
+}
+
+fn subagent_events(records: &[Value], subagents: &[SavedSubagent]) -> Vec<AgentEvent> {
+    if subagents.is_empty() {
+        return Vec::new();
+    }
+    let mut endings = Endings::default();
+    endings.read(records);
+    for subagent in subagents {
+        endings.read(&subagent.records);
+    }
+    let mut all = Vec::new();
+    for subagent in subagents {
+        let mut events = history_events(&subagent.records, Speaker::Subagent);
+        if let Some((at, status)) = endings.of(subagent) {
+            events.extend(happened_at(&at));
+            events.push(AgentEvent::Done {
+                status,
+                result: None,
+                error: None,
+                session_id: None,
+            });
+        }
+        all.extend(events.into_iter().map(|event| AgentEvent::Subagent {
+            parent_tool_use_id: subagent.spawn.clone(),
+            event: Box::new(event),
+        }));
+    }
+    all
+}
+
+/// When the chat saved in `session_file` or one of its subagents last changed, and how long they
+/// are together.
+pub(crate) fn stamp(session_file: &Path) -> Option<(SystemTime, u64)> {
+    let metadata = std::fs::metadata(session_file).ok()?;
+    let mut stamp = (metadata.modified().ok()?, metadata.len());
+    let subagents = std::fs::read_dir(subagents_dir(session_file))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|metadata| metadata.is_file());
+    for metadata in subagents {
+        stamp.0 = stamp.0.max(metadata.modified().ok()?);
+        stamp.1 += metadata.len();
+    }
+    Some(stamp)
 }
 
 fn clip_title(text: &str) -> String {
@@ -379,7 +628,7 @@ pub(crate) fn resume_point(config_dir: &Path, session_id: &str, prompt: &str) ->
     };
     let by_id: HashMap<&str, &Value> = records
         .iter()
-        .filter(|record| is_conversation(record))
+        .filter(|record| is_conversation(record, Speaker::Main))
         .filter_map(|record| Some((record.get("uuid")?.as_str()?, record)))
         .collect();
     let parent_of = |record: &Value| {
@@ -424,7 +673,10 @@ pub(crate) fn read_history(
     let path = session_file(config_dir, cwd, session_id).ok_or_else(|| {
         HarnessError::Protocol(format!("not a Claude Code chat id: {session_id}"))
     })?;
-    Ok(history_events(&records(&path)?))
+    let records = records(&path)?;
+    let mut events = history_events(&records, Speaker::Main);
+    events.extend(subagent_events(&records, &read_subagents(&path)));
+    Ok(events)
 }
 
 /// Deletes the chat `session_id` the CLI saved: its file, and the folder of the same name with
@@ -550,7 +802,7 @@ mod tests {
             ),
             json!({"type": "user", "uuid": "side", "parentUuid": "meta", "isSidechain": true, "message": {"content": "subagent prompt"}}),
         ];
-        let events = history_events(&records);
+        let events = history_events(&records, Speaker::Main);
         let summary: Vec<String> = events
             .iter()
             .map(|event| match event {
@@ -575,6 +827,135 @@ mod tests {
                 "user:/model sonnet",
             ]
         );
+    }
+
+    #[test]
+    fn a_saved_chat_says_how_full_its_context_is() {
+        let mut reply = assistant("a1", "u1", json!([{"type": "text", "text": "Hi"}]));
+        reply["message"]["model"] = json!("claude-opus-5-6");
+        reply["message"]["usage"] = json!({"input_tokens": 1_000, "cache_read_input_tokens": 9_000, "output_tokens": 500});
+        let events = history_events(&[user("u1", None, json!("Hi")), reply], Speaker::Main);
+        assert_eq!(
+            events.last(),
+            Some(&AgentEvent::ContextUsage {
+                tokens: Some(10_500),
+                window: Some(LARGE_CONTEXT_WINDOW),
+            })
+        );
+        assert_eq!(context_window("claude-haiku-5-5", 10), STANDARD_CONTEXT_WINDOW);
+        assert_eq!(context_window("claude-opus-4-8", 10), STANDARD_CONTEXT_WINDOW);
+        assert_eq!(context_window("claude-3-5-sonnet-20241022", 10), STANDARD_CONTEXT_WINDOW);
+        assert_eq!(context_window("claude-opus-4-8", 250_000), LARGE_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn what_a_subagent_handed_back_is_text() {
+        let content = json!([{"type": "tool_use", "id": "t1", "name": "SubagentHandback",
+            "input": {"message": "4 entries"}}]);
+        let events = assistant_events(&content);
+        assert_eq!(
+            events.first(),
+            Some(&AgentEvent::TextDelta {
+                text: "4 entries".into()
+            })
+        );
+        assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn a_chat_is_read_with_its_subagents() {
+        let config = tempfile::tempdir().expect("config folder");
+        let cwd = Path::new("/work/app");
+        let id = "66666666-ffff";
+        let at = |mut record: Value, second: u32| {
+            record["timestamp"] = json!(format!("2026-12-29T01:23:{second:02}.000Z"));
+            record
+        };
+        let aside = |mut record: Value, second: u32| {
+            record["isSidechain"] = json!(true);
+            at(record, second)
+        };
+        let spawn = |id: &str| json!([{"type": "tool_use", "id": id, "name": "Agent", "input": {"description": "Scan"}}]);
+        let launched = |uuid: &str, parent: &str, tool: &str| {
+            let mut record = user(
+                uuid,
+                Some(parent),
+                json!([{"type": "tool_result", "tool_use_id": tool, "content": "launched"}]),
+            );
+            record["toolUseResult"] = json!({"isAsync": true, "status": "async_launched"});
+            record
+        };
+        let notice = "<task-notification>\n<task-id>done</task-id>\n<status>killed</status>\n</task-notification>";
+        write_session(
+            config.path(),
+            cwd,
+            id,
+            &[
+                at(user("u1", None, json!("Scan the gaps")), 1),
+                at(assistant("a1", "u1", spawn("spawn-done")), 2),
+                at(launched("r1", "a1", "spawn-done"), 3),
+                at(assistant("a2", "r1", spawn("spawn-live")), 4),
+                at(launched("r2", "a2", "spawn-live"), 5),
+                at(json!({"type": "queue-operation", "content": notice}), 20),
+            ],
+        );
+        let session = session_file(config.path(), cwd, id).unwrap();
+        let dir = subagents_dir(&session);
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = stamp(&session).unwrap();
+        for name in ["done", "live"] {
+            let mut reply = assistant("s2", "s1", json!([{"type": "text", "text": name}]));
+            reply["message"]["usage"] = json!({"input_tokens": 2, "cache_read_input_tokens": 40});
+            reply["message"]["model"] = json!("claude-haiku-5-5");
+            let records = [
+                aside(user("s1", None, json!("Look")), 6),
+                aside(reply, 7),
+            ];
+            let body: String = records.iter().map(|record| format!("{record}\n")).collect();
+            std::fs::write(dir.join(format!("agent-{name}.jsonl")), body).unwrap();
+            let about = json!({"toolUseId": format!("spawn-{name}")});
+            std::fs::write(dir.join(format!("agent-{name}.meta.json")), about.to_string()).unwrap();
+        }
+        assert_ne!(stamp(&session).unwrap(), before);
+
+        let of = |spawn: &str| -> Vec<AgentEvent> {
+            read_history(config.path(), cwd, id)
+                .unwrap()
+                .into_iter()
+                .filter_map(|event| match event {
+                    AgentEvent::Subagent {
+                        parent_tool_use_id,
+                        event,
+                    } if parent_tool_use_id == spawn => Some(*event),
+                    _ => None,
+                })
+                .collect()
+        };
+        let live = of("spawn-live");
+        assert_eq!(live[0], AgentEvent::HappenedAt { at_ms: 1_798_507_386_000 });
+        assert_eq!(live[1], AgentEvent::UserMessage { text: "Look".into() });
+        assert!(live.contains(&AgentEvent::TextDelta { text: "live".into() }));
+        assert!(live.contains(&AgentEvent::ContextUsage {
+            tokens: Some(42),
+            window: Some(STANDARD_CONTEXT_WINDOW)
+        }));
+        assert!(live.contains(&AgentEvent::ModelReported {
+            model: "claude-haiku-5-5".into()
+        }));
+        let ending = |events: &[AgentEvent]| {
+            events.iter().find_map(|event| match event {
+                AgentEvent::Done { status, .. } => Some(*status),
+                _ => None,
+            })
+        };
+        assert_eq!(ending(&live), None, "it was only launched");
+        assert_eq!(ending(&of("spawn-done")), Some(DoneStatus::Interrupted));
+
+        let about = json!({"toolUseId": "spawn-live", "finished": true});
+        std::fs::write(dir.join("agent-live.meta.json"), about.to_string()).unwrap();
+        let finished = of("spawn-live");
+        assert!(finished.starts_with(&live), "what was read stays as it was");
+        assert_eq!(ending(&finished), Some(DoneStatus::Completed));
     }
 
     #[test]

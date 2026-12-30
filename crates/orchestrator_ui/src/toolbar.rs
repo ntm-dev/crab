@@ -42,7 +42,7 @@ pub(crate) struct Sidebar {
     width: Option<f32>,
     /// While its left edge is dragged: where the pointer was at the press, and the width then.
     resizing: Option<(f32, f32)>,
-    scroll: ScrollHandle,
+    pub(crate) scroll: ScrollHandle,
     /// What it showed when last drawn, to start at the top of something else.
     shown: Option<SidebarContent>,
 }
@@ -56,9 +56,79 @@ enum SidebarContent {
 }
 
 impl Sidebar {
-    fn width(&self) -> f32 {
+    pub(crate) fn width(&self) -> f32 {
         self.width.unwrap_or(SIDEBAR_WIDTH)
     }
+
+    pub(crate) fn is_resizing(&self) -> bool {
+        self.resizing.is_some()
+    }
+
+    pub(crate) fn start_resize(&mut self, pointer: gpui::Point<Pixels>) {
+        self.resizing = Some((f32::from(pointer.x), self.width()));
+    }
+
+    /// Follows the pointer dragging the left edge, leaving the diagram beside it, `canvas` wide
+    /// now, at least [`CANVAS_MIN_WIDTH`]. Returns whether the width changed.
+    pub(crate) fn resize_to(&mut self, pointer: gpui::Point<Pixels>, canvas: Pixels) -> bool {
+        let Some((from, width)) = self.resizing else {
+            return false;
+        };
+        let current = self.width();
+        let most = (f32::from(canvas) + current - CANVAS_MIN_WIDTH)
+            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        let width = (width + from - f32::from(pointer.x)).clamp(SIDEBAR_MIN_WIDTH, most);
+        if width == current {
+            return false;
+        }
+        self.width = Some(width);
+        true
+    }
+
+    /// Returns whether it was being resized.
+    pub(crate) fn end_resize(&mut self) -> bool {
+        self.resizing.take().is_some()
+    }
+}
+
+/// The left edge of a sidebar, where a press starts resizing it.
+pub(crate) fn sidebar_grip(selector: &'static str) -> Div {
+    div()
+        .debug_selector(move || selector.into())
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(-RESIZE_GRIP / 2.))
+        .w(px(RESIZE_GRIP))
+        .cursor(CursorStyle::ResizeColumn)
+}
+
+/// The box the buttons over a diagram are in.
+pub(crate) fn toolbar_box(palette: &Palette) -> Div {
+    h_flex()
+        // Beside a wide sidebar the buttons take a second row.
+        .flex_wrap()
+        .justify_end()
+        .occlude()
+        .p(px(TOOLBAR_PADDING))
+        .gap(px(TOOLBAR_PADDING))
+        .bg(palette.controls_background)
+        .border(px(CONTROL_SEPARATOR_WIDTH))
+        .border_color(palette.controls_separator)
+}
+
+pub(crate) fn follow_button(following: bool, tooltip: SharedString) -> Button {
+    Button::new("diagram-follow", t!("Follow live"))
+        .label_size(LabelSize::Small)
+        .start_icon(Icon::new(IconName::Crosshair).size(IconSize::Small))
+        .toggle_state(following)
+        .tooltip(Tooltip::text(tooltip))
+}
+
+pub(crate) fn fit_view_button() -> Button {
+    Button::new("diagram-fit-view", t!("Fit view"))
+        .label_size(LabelSize::Small)
+        .start_icon(Icon::new(IconName::Maximize).size(IconSize::Small))
 }
 
 /// `viewing`: a past run is looked at, so the buttons that edit or run the diagram are left
@@ -95,11 +165,7 @@ fn render_toolbar(
             .on_click(cx.listener(|view, _, _, cx| view.toggle_drawer(cx)))
     });
     // On while the view follows runs; it can be turned on before a run starts.
-    let follow = Button::new("diagram-follow", t!("Follow live"))
-        .label_size(LabelSize::Small)
-        .start_icon(Icon::new(IconName::Crosshair).size(IconSize::Small))
-        .toggle_state(following)
-        .tooltip(Tooltip::text(t!("Keep the running tasks in view")))
+    let follow = follow_button(following, t!("Keep the running tasks in view"))
         .on_click(cx.listener(|view, _, _, cx| view.toggle_follow(cx)));
     let undo = Button::new("diagram-undo", t!("Undo"))
         .label_size(LabelSize::Small)
@@ -143,10 +209,8 @@ fn render_toolbar(
         .label_size(LabelSize::Small)
         .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
         .on_click(cx.listener(|view, _, _, cx| view.add_node(cx)));
-    let fit_view = Button::new("diagram-fit-view", t!("Fit view"))
-        .label_size(LabelSize::Small)
-        .start_icon(Icon::new(IconName::Maximize).size(IconSize::Small))
-        .on_click(cx.listener(|view, _, _, cx| view.fit_to_window(cx)));
+    let fit_view =
+        fit_view_button().on_click(cx.listener(|view, _, _, cx| view.fit_to_window(cx)));
     let auto_layout = Button::new("diagram-auto-layout", t!("Auto layout"))
         .label_size(LabelSize::Small)
         .start_icon(Icon::new(IconName::Layout).size(IconSize::Small))
@@ -182,17 +246,8 @@ fn render_toolbar(
             view.toggle_settings(cx)
         }));
     let editing = !viewing;
-    h_flex()
-        // Beside a wide sidebar the buttons take a second row.
-        .flex_wrap()
-        .justify_end()
+    toolbar_box(palette)
         .debug_selector(|| "diagram-toolbar".into())
-        .occlude()
-        .p(px(TOOLBAR_PADDING))
-        .gap(px(TOOLBAR_PADDING))
-        .bg(palette.controls_background)
-        .border(px(CONTROL_SEPARATOR_WIDTH))
-        .border_color(palette.controls_separator)
         .when(editing, |toolbar| {
             toolbar
                 .child(div().debug_selector(|| "diagram-undo".into()).child(undo))
@@ -340,30 +395,20 @@ impl DiagramView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sidebar = &mut self.editing.sidebar;
-        sidebar.resizing = Some((f32::from(event.position.x), sidebar.width()));
+        self.editing.sidebar.start_resize(event.position);
         cx.stop_propagation();
         cx.notify();
     }
 
-    /// Follows the pointer dragging the sidebar's left edge, leaving the diagram at least
-    /// [`CANVAS_MIN_WIDTH`].
     fn resize_sidebar(&mut self, pointer: gpui::Point<Pixels>, cx: &mut Context<Self>) {
-        let Some((from, width)) = self.editing.sidebar.resizing else {
-            return;
-        };
-        let current = self.editing.sidebar.width();
-        let canvas = f32::from(self.bounds.get().size.width);
-        let most = (canvas + current - CANVAS_MIN_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-        let width = (width + from - f32::from(pointer.x)).clamp(SIDEBAR_MIN_WIDTH, most);
-        if width != current {
-            self.editing.sidebar.width = Some(width);
+        let canvas = self.bounds.get().size.width;
+        if self.editing.sidebar.resize_to(pointer, canvas) {
             cx.notify();
         }
     }
 
     fn end_sidebar_resize(&mut self, cx: &mut Context<Self>) {
-        if self.editing.sidebar.resizing.take().is_some() {
+        if self.editing.sidebar.end_resize() {
             cx.notify();
         }
     }
@@ -427,16 +472,9 @@ impl DiagramView {
             window,
             cx,
         );
-        let grip = div()
-            .debug_selector(|| "diagram-sidebar-resize".into())
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(-RESIZE_GRIP / 2.))
-            .w(px(RESIZE_GRIP))
-            .cursor(CursorStyle::ResizeColumn)
+        let grip = sidebar_grip("diagram-sidebar-resize")
             .on_mouse_down(MouseButton::Left, cx.listener(Self::start_sidebar_resize));
-        let resizing = sidebar.resizing.is_some().then(|| {
+        let resizing = sidebar.is_resizing().then(|| {
             chrome::follow_drag(
                 cx.entity().downgrade(),
                 Self::resize_sidebar,

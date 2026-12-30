@@ -187,8 +187,8 @@ impl AgentPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(ui(13.))
-                            .line_height(px(18.))
+                            .text_size(ui(14.))
+                            .line_height(ui(18.))
                             .line_clamp(PREVIEW_LINES)
                             .text_ellipsis()
                             .child(preview(&message.text)),
@@ -211,8 +211,8 @@ impl AgentPanel {
                         SharedString::from(format!("agent-saved-details-{position}")),
                         true,
                         div()
-                            .text_size(ui(11.))
-                            .line_height(px(14.))
+                            .text_size(ui(12.))
+                            .line_height(ui(16.))
                             .text_color(subline)
                             .child(details),
                     )),

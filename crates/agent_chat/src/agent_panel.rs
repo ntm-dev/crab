@@ -5,15 +5,22 @@ use crate::{
     ShowWorkflowCanvas, ShowWorkflowStatus, ToggleFocus, TraceLineToChat,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash},
     chat_view::ChatView,
-    outside_sessions,
-    session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ForkWorktree, SessionSummary},
+    cloud_sessions, outside_sessions,
+    session::{
+        AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ChatStatusFilter, ForkWorktree,
+        SessionSummary,
+    },
     session_worktree::{
         RemovalOutcome, changed_file_count, create_session_worktree, create_session_worktree_at,
         orphaned_session_worktrees, remove_session_worktree,
     },
+    terminal_chats,
     workflow_worktrees::{self, TaskWorktree},
 };
-use agent_harness::{RunningSession, RunningState};
+use agent_harness::{
+    CloudSession, ExternalSession, RunningSession, RunningState, SessionProcess, TerminalChat,
+    claude::cloud::web_url,
+};
 use anyhow::{Result, anyhow};
 use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
@@ -48,6 +55,7 @@ mod saved_messages;
 
 const AGENT_PANEL_KEY: &str = "AgentPanel";
 const OUTSIDE_KEY: &str = "outside";
+const CLOUD_KEY: &str = "cloud";
 
 const SPACE_SM: f32 = 8.0;
 const LIST_GAP: f32 = 2.0;
@@ -57,7 +65,7 @@ const DISCLOSURE_HEADER_HEIGHT: f32 = 28.0;
 const DISCLOSURE_BODY_INSET: f32 = 4.0;
 pub(crate) const HEADER_CONTROL_SIZE: f32 = 29.0;
 const HARNESS_ICON_SIZE: f32 = 13.0;
-const COMPACT_TIME_WIDTH: f32 = 30.0;
+const COMPACT_TIME_WIDTH: f32 = 33.0;
 const LABEL_FADE_BAND: f32 = 20.0;
 const LIST_FADE_BAND: f32 = 24.0;
 const CLAUDE_BRAND: u32 = 0xD97757;
@@ -757,13 +765,34 @@ pub(crate) fn chat_view_for(
     session: &Entity<AgentSession>,
     cx: &App,
 ) -> Option<Entity<ChatView>> {
+    let docked = |workspace| crate::chat_panel::docked_chat_for(workspace, session, cx);
     workspace
-        .items_of_type::<ChatView>(cx)
-        .find(|view| {
-            let view = view.read(cx);
+        .find_item_in_windows::<ChatView>(cx, |view, _| {
             view.session() == session && !view.is_subagent()
         })
-        .or_else(|| crate::chat_panel::docked_chat_for(workspace, session, cx))
+        .or_else(|| docked(workspace))
+        .or_else(|| {
+            let main = workspace
+                .is_auxiliary()
+                .then(|| workspace.main_handle().upgrade())??;
+            docked(main.read(cx))
+        })
+}
+
+/// Goes to the open chat `view`, in whichever window of the project it is.
+fn go_to_chat(
+    workspace: &mut Workspace,
+    view: Entity<ChatView>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if view.read(cx).is_docked() {
+        workspace.in_main_window(window, cx, move |workspace, window, cx| {
+            crate::chat_panel::reveal_chat(workspace, &view, window, cx)
+        });
+    } else {
+        workspace.activate_item_in_windows(&view, window, cx);
+    }
 }
 
 pub(crate) fn open_chat(
@@ -788,16 +817,8 @@ fn open_chat_in(
     let kind = session.read(cx).kind();
     let store = store_for(workspace, cx);
     store.update(cx, |store, cx| store.update_agent_if_due(kind, cx));
-    if !split && crate::chat_panel::should_open_in_panel(workspace, cx) {
-        crate::chat_panel::show_chat_in_panel(workspace, session, store, window, cx);
-        return;
-    }
     if let Some(view) = chat_view_for(workspace, &session, cx) {
-        if view.read(cx).is_docked() {
-            crate::chat_panel::reveal_chat(workspace, &view, window, cx);
-        } else {
-            workspace.activate_item(&view, true, true, window, cx);
-        }
+        go_to_chat(workspace, view, window, cx);
         return;
     }
     let project = workspace.project().clone();
@@ -810,38 +831,109 @@ fn open_chat_in(
     }
 }
 
-/// Shows `running`, a session outside Crab, in a tab to read along in.
-fn open_outside(
+/// Goes to the tab that shows the session `running` outside Crab. Returns whether there is one.
+fn activate_outside(
     workspace: &mut Workspace,
-    running: RunningSession,
+    running: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let open = store_for(workspace, cx)
+        .read(cx)
+        .chat_showing(running, cx)
+        .and_then(|session| chat_view_for(workspace, &session, cx));
+    let Some(view) = open else {
+        return false;
+    };
+    go_to_chat(workspace, view, window, cx);
+    true
+}
+
+/// Shows `session`, which reads along in a session outside Crab, in a tab unless it is open.
+pub(crate) fn show_outside_chat(
+    workspace: &mut Workspace,
+    session: Entity<AgentSession>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let shows = |view: &Entity<ChatView>, cx: &App| {
-        let session = view.read(cx).session().read(cx);
-        session.outside().is_some_and(|shown| shown.id == running.id)
-    };
-    let open = workspace
-        .items_of_type::<ChatView>(cx)
-        .find(|view| shows(view, cx) && !view.read(cx).is_subagent());
-    if let Some(view) = open {
-        workspace.activate_item(&view, true, true, window, cx);
+    let running = session.read(cx).outside().map(|running| running.id.clone());
+    if running.is_some_and(|running| activate_outside(workspace, &running, window, cx)) {
         return;
     }
     let store = store_for(workspace, cx);
-    let following = outside_sessions::follow(&store, running, cx);
+    let project = workspace.project().clone();
+    let weak_workspace = cx.entity().downgrade();
+    let view = cx.new(|cx| ChatView::new(session, store, project, weak_workspace, window, cx));
+    workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+}
+
+/// What the chat list can do with a session outside Crab.
+#[derive(Clone, Copy)]
+enum OutsideAction {
+    Open,
+    OpenInPanel,
+    WatchLive,
+    Fork,
+}
+
+impl OutsideAction {
+    fn apply(
+        self,
+        workspace: &mut Workspace,
+        session: Entity<AgentSession>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        match self {
+            Self::Open | Self::Fork => show_outside_chat(workspace, session, window, cx),
+            Self::OpenInPanel => {
+                let store = store_for(workspace, cx);
+                crate::chat_panel::show_chat_in_panel(workspace, session, store, window, cx);
+            }
+            Self::WatchLive => {
+                let chat = session.read(cx).metadata().id.clone();
+                window.dispatch_action(Box::new(crate::OpenChatLive { chat }), cx);
+                // Nothing else may show it yet: kept until the live view does.
+                window.defer(cx, move |window, cx| window.defer(cx, move |_, _| drop(session)));
+            }
+        }
+    }
+}
+
+/// Has a chat read along in `running`, a session outside Crab, and does `action` with it.
+fn open_outside(
+    workspace: &mut Workspace,
+    running: RunningSession,
+    action: OutsideAction,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let store = store_for(workspace, cx);
+    let is_fork = matches!(action, OutsideAction::Fork);
+    if !is_fork && let Some(session) = store.read(cx).chat_showing(&running.id, cx) {
+        action.apply(workspace, session, window, cx);
+        return;
+    }
+    let opening = if is_fork {
+        let root = outside_sessions::root_of(&running, &chat_roots(workspace.project(), cx));
+        let saved = ExternalSession {
+            id: running.id,
+            title: running.title,
+            updated_at: running.started_at,
+        };
+        let kind = AgentKind::of(running.agent);
+        store.update(cx, |store, cx| {
+            store.continue_external(kind, running.cwd, root, saved, cx)
+        })
+    } else {
+        outside_sessions::follow(&store, running, cx)
+    };
     cx.spawn_in(window, async move |workspace, cx| {
-        let followed = following.await;
+        let opened = opening.await;
         workspace
-            .update_in(cx, |workspace, window, cx| match followed {
-                Ok(session) => {
-                    let project = workspace.project().clone();
-                    let weak_workspace = cx.entity().downgrade();
-                    let view = cx.new(|cx| {
-                        ChatView::new(session, store, project, weak_workspace, window, cx)
-                    });
-                    workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
-                }
+            .update_in(cx, |workspace, window, cx| match opened {
+                Ok(session) if is_fork => open_chat(workspace, session, window, cx),
+                Ok(session) => action.apply(workspace, session, window, cx),
                 Err(error) => crate::workflow_run::show(
                     workspace,
                     t!(
@@ -949,7 +1041,7 @@ impl AgentPanel {
                     let mut editor = Editor::single_line(window, cx);
                     editor.set_placeholder_text(&t!("Search chats…"), window, cx);
                     editor.set_text_style_refinement(TextStyleRefinement {
-                        font_size: Some(ui(13.).into()),
+                        font_size: Some(ui(14.).into()),
                         ..Default::default()
                     });
                     editor
@@ -961,6 +1053,7 @@ impl AgentPanel {
                             cx.notify()
                         }),
                         cx.observe(&project, |_, _, cx| cx.notify()),
+                        cx.observe_global::<settings::SettingsStore>(|_, cx| cx.notify()),
                         cx.subscribe(&search, |_, _, event: &EditorEvent, cx| {
                             if matches!(event, EditorEvent::BufferEdited) {
                                 cx.notify();
@@ -1175,7 +1268,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let font_size = match target {
-            Renaming::Chat(_) => ui(13.),
+            Renaming::Chat(_) => ui(14.),
         };
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
@@ -1230,6 +1323,17 @@ impl AgentPanel {
         let title = session.title.clone();
         let pinned = session.pinned;
         let native_id = session.native_session_id.clone();
+        let web_page = session.web_id.as_deref().and_then(web_url);
+        let opens_in_terminal = session.kind == terminal_chats::KIND
+            && native_id.is_some()
+            && !session.busy
+            && !session.in_terminal;
+        let (working, has_agent) = (session.working, session.has_agent);
+        // One that waits for an answer would wait unseen.
+        let can_archive = session.archived || !session.busy;
+        let archived = session.archived;
+        let summary = session.clone();
+        let workspace = self.workspace.clone();
         let panel = cx.entity().downgrade();
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
             let action = |panel: &WeakEntity<AgentPanel>,
@@ -1283,6 +1387,62 @@ impl AgentPanel {
                         )
                     }
                 })
+                .when(opens_in_terminal, |menu| {
+                    let (id, workspace) = (id.clone(), workspace.clone());
+                    menu.entry(t!("Open in Terminal"), None, move |window, cx| {
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                terminal_chats::open_own(workspace, &id, window, cx)
+                            })
+                            .log_err();
+                    })
+                })
+                .when_some(web_page, open_on_web)
+                .separator()
+                .when(working, |menu| {
+                    let id = id.clone();
+                    menu.entry(
+                        t!("Stop"),
+                        None,
+                        action(
+                            &panel,
+                            Box::new(move |panel, _, cx| {
+                                let session = panel.store.read(cx).live_session(&id);
+                                if let Some(session) = session {
+                                    session.update(cx, |session, cx| session.stop(cx));
+                                }
+                            }),
+                        ),
+                    )
+                })
+                .when(has_agent, |menu| {
+                    let summary = summary.clone();
+                    menu.entry(
+                        t!("End Session"),
+                        None,
+                        action(
+                            &panel,
+                            Box::new(move |panel, window, cx| {
+                                panel.end_chat(&summary, window, cx)
+                            }),
+                        ),
+                    )
+                })
+                .when(can_archive, |menu| {
+                    let id = id.clone();
+                    menu.entry(
+                        archive_label(archived),
+                        None,
+                        action(
+                            &panel,
+                            Box::new(move |panel, _, cx| {
+                                panel
+                                    .store
+                                    .update(cx, |store, cx| store.set_archived(&id, !archived, cx))
+                            }),
+                        ),
+                    )
+                })
                 .separator()
                 .entry(t!("Fork Chat"), None, {
                     let id = id.clone();
@@ -1316,6 +1476,275 @@ impl AgentPanel {
                 )
             })
         });
+        self.show_menu(menu, position, window, cx);
+    }
+
+    /// The entries of a chat's menu that make sense for a session Crab does not run: its name and
+    /// whether it is kept are up to the agent.
+    fn show_outside_menu(
+        &mut self,
+        running: &RunningSession,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity().downgrade();
+        let shown_in = terminal_chats::terminal_of(&self.workspace, running, cx)
+            .map(|terminal| terminal.downgrade());
+        let menu = ContextMenu::build(window, cx, |menu, _, _| {
+            let entry = |menu: ContextMenu, label: SharedString, action: OutsideAction| {
+                let (workspace, running) = (self.workspace.clone(), running.clone());
+                menu.entry(label, None, move |window, cx| {
+                    let running = running.clone();
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            open_outside(workspace, running, action, window, cx)
+                        })
+                        .log_err();
+                })
+            };
+            let menu = entry(menu, t!("Open"), OutsideAction::Open);
+            let menu = entry(menu, t!("Open in Side Panel"), OutsideAction::OpenInPanel);
+            let menu = entry(menu, t!("Watch Live"), OutsideAction::WatchLive);
+            // One that a terminal shows already must not be written from a second one.
+            let menu = if let SessionProcess::Background(_) = &running.process {
+                let (workspace, running) = (self.workspace.clone(), running.clone());
+                menu.entry(t!("Open in Terminal"), None, move |window, cx| {
+                    let SessionProcess::Background(id) = &running.process else {
+                        return;
+                    };
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            terminal_chats::open(
+                                workspace,
+                                TerminalChat::Background(id),
+                                &running.title,
+                                running.cwd.clone(),
+                                window,
+                                cx,
+                            )
+                        })
+                        .log_err();
+                })
+            } else {
+                menu.when_some(shown_in, |menu, terminal| {
+                    let workspace = self.workspace.clone();
+                    menu.entry(t!("Show Terminal"), None, move |window, cx| {
+                        terminal_chats::show_terminal(&workspace, &terminal, window, cx)
+                    })
+                })
+            };
+            let page = running.web_id.as_deref().and_then(web_url);
+            let menu = menu.when_some(page, open_on_web).separator();
+            let is_service = running.process == SessionProcess::Service;
+            let end_label = if is_service {
+                t!("Stop")
+            } else {
+                t!("End Session")
+            };
+            let menu = menu.entry(end_label, None, {
+                let running = running.clone();
+                move |window, cx| {
+                    panel
+                        .update(cx, |panel, cx| panel.end_outside(&running, window, cx))
+                        .log_err();
+                }
+            });
+            let menu = entry(menu.separator(), t!("Fork Chat"), OutsideAction::Fork);
+            let id = running.id.clone();
+            menu.entry(t!("Copy Agent Session ID"), None, move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))
+            })
+        });
+        self.show_menu(menu, position, window, cx);
+    }
+
+    fn show_cloud_menu(
+        &mut self,
+        session: &CloudSession,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity().downgrade();
+        let folder = chat_roots(&self.project, cx)
+            .into_iter()
+            .next()
+            .filter(|_| !session.is_remote_control && !session.archived);
+        let workspace = self.workspace.clone();
+        let session = session.clone();
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            let menu = menu.when_some(web_url(&session.id), open_on_web);
+            let menu = menu.when_some(folder, |menu, folder| {
+                let session = session.clone();
+                menu.entry(t!("Open in Terminal"), None, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            terminal_chats::open(
+                                workspace,
+                                TerminalChat::Cloud(&session.id),
+                                &session.title,
+                                folder.clone(),
+                                window,
+                                cx,
+                            )
+                        })
+                        .log_err();
+                })
+            });
+            let id = session.id.clone();
+            menu.separator()
+                .entry(archive_label(session.archived), None, move |window, cx| {
+                    panel
+                        .update(cx, |panel, cx| panel.archive_cloud(&session, window, cx))
+                        .log_err();
+                })
+                .entry(t!("Copy Agent Session ID"), None, move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))
+                })
+        });
+        self.show_menu(menu, position, window, cx);
+    }
+
+    /// Does `action` once the user agreed to it.
+    fn confirm(
+        &self,
+        question: SharedString,
+        detail: SharedString,
+        button: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &question,
+            Some(&detail),
+            &[
+                PromptButton::new(button),
+                PromptButton::cancel(t!("Cancel")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() == Some(0) {
+                this.update(cx, action).log_err();
+            }
+        })
+        .detach();
+    }
+
+    /// Says so when `task` fails.
+    fn report_failure(&self, task: Task<Result<()>>, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
+            let Err(error) = task.await else {
+                return;
+            };
+            let message = t!("That didn't work: {error}", error = format!("{error:#}"));
+            workspace
+                .update(cx, |workspace, cx| {
+                    crate::workflow_run::show(workspace, message.to_string(), cx)
+                })
+                .log_err();
+        })
+        .detach();
+    }
+
+    fn end_chat(&mut self, chat: &SessionSummary, window: &mut Window, cx: &mut Context<Self>) {
+        let id = chat.id.clone();
+        let end = move |this: &mut Self, cx: &mut Context<Self>| {
+            let session = this.store.read(cx).live_session(&id);
+            if let Some(session) = session {
+                session.update(cx, |session, cx| session.end_agent(cx));
+            }
+        };
+        if !chat.busy {
+            end(self, cx);
+            return;
+        }
+        self.confirm(
+            t!("End \"{title}\"?", title = chat.title),
+            t!("What the agent is doing is cut off, and so are the tasks it left running in the background. The conversation stays, and your next message starts the agent again."),
+            t!("End Session"),
+            window,
+            cx,
+            end,
+        );
+    }
+
+    fn end_outside(
+        &mut self,
+        running: &RunningSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ended = running.clone();
+        let end = move |this: &mut Self, cx: &mut Context<Self>| {
+            let ending = outside_sessions::end(&this.store, &ended, cx);
+            this.report_failure(ending, cx);
+        };
+        if running.process == SessionProcess::Service {
+            end(self, cx);
+            return;
+        }
+        let detail = match running.state {
+            RunningState::Idle => t!(
+                "It is closed where it runs. The conversation is kept, and the agent can go on with it later."
+            ),
+            RunningState::Working | RunningState::Waiting { .. } => t!(
+                "It is closed where it runs, and what it is doing is cut off. The conversation is kept, and the agent can go on with it later."
+            ),
+        };
+        self.confirm(
+            t!(
+                "End \"{title}\"?",
+                title = crate::session::display_title(&running.title)
+            ),
+            detail,
+            t!("End Session"),
+            window,
+            cx,
+            end,
+        );
+    }
+
+    fn archive_cloud(
+        &mut self,
+        session: &CloudSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let archived = session.clone();
+        let archive = move |this: &mut Self, cx: &mut Context<Self>| {
+            let archiving =
+                cloud_sessions::archive(&this.store, &archived, !archived.archived, cx);
+            this.report_failure(archiving, cx);
+        };
+        if session.state == RunningState::Idle {
+            archive(self, cx);
+            return;
+        }
+        self.confirm(
+            t!(
+                "Archive \"{title}\"?",
+                title = crate::session::display_title(&session.title)
+            ),
+            t!("It is still at work, which may be cut off."),
+            t!("Archive"),
+            window,
+            cx,
+            archive,
+        );
+    }
+
+    fn show_menu(
+        &mut self,
+        menu: Entity<ContextMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.row_menu = None;
             cx.notify();
@@ -1327,6 +1756,33 @@ impl AgentPanel {
             _dismiss: dismiss,
         });
         cx.notify();
+    }
+
+    fn filter_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let store = self.store.clone();
+        PopoverMenu::new("agent-panel-filter")
+            .trigger(
+                HeaderButton::new(
+                    "agent-panel-filter-trigger",
+                    IconName::Filter,
+                    t!("Filter Chats"),
+                )
+                .in_use(self.store.read(cx).list_prefs().is_filtering()),
+            )
+            .anchor(gpui::Anchor::TopRight)
+            .menu(move |window, cx| Some(build_filter_menu(store.clone(), window, cx)))
+    }
+
+    fn options_menu(&self) -> impl IntoElement {
+        let store = self.store.clone();
+        PopoverMenu::new("agent-panel-options")
+            .trigger(HeaderButton::new(
+                "agent-panel-options-trigger",
+                IconName::Ellipsis,
+                t!("Options"),
+            ))
+            .anchor(gpui::Anchor::TopRight)
+            .menu(move |window, cx| Some(build_options_menu(store.clone(), window, cx)))
     }
 
     fn new_chat_menu(&self) -> impl IntoElement {
@@ -1401,7 +1857,7 @@ impl AgentPanel {
                             .h(px(HEADER_CONTROL_SIZE))
                             .gap(px(SPACE_SM))
                             .px(px(SPACE_SM))
-                            .text_size(ui(13.))
+                            .text_size(ui(14.))
                             .text_color(colors.text)
                             .child(faded_label(
                                 "agent-panel-title",
@@ -1430,6 +1886,9 @@ impl AgentPanel {
                             }),
                         ),
                     )
+                    .when(!self.showing_saved, |this| {
+                        this.child(self.filter_menu(cx)).child(self.options_menu())
+                    })
                     .child(self.new_chat_menu()),
             )
             .child(
@@ -1440,7 +1899,7 @@ impl AgentPanel {
                         .py(px(6.))
                         .rounded(px(7.))
                         .bg(ink(0.04, cx))
-                        .text_size(ui(13.))
+                        .text_size(ui(14.))
                         .child(glyph(IconName::AgentMagnifer, 16., colors.text_muted))
                         .child(div().flex_1().min_w_0().child(self.search.clone())),
                 ),
@@ -1462,7 +1921,7 @@ impl AgentPanel {
                 .gap(px(10.))
                 .px(px(SPACE_SM))
                 .rounded(px(6.))
-                .text_size(ui(13.))
+                .text_size(ui(14.))
                 .text_color(muted)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover).text_color(text))
@@ -1722,7 +2181,7 @@ impl AgentPanel {
             None => faded_label(
                 SharedString::from(format!("agent-session-title-{id}")),
                 true,
-                div().text_size(ui(13.)).line_height(px(17.)).child(title),
+                div().text_size(ui(14.)).line_height(ui(18.)).child(title),
             )
             .into_any_element(),
         };
@@ -1731,19 +2190,18 @@ impl AgentPanel {
         } else {
             colors.element_hover
         };
-        let rest_text = if selected { text } else { text.opacity(0.8) };
         let row = div()
             .id(SharedString::from(format!("agent-session-row-{id}")))
-            .h(px(row_height))
+            .h(ui(row_height))
             .flex()
             .flex_col()
             .gap(px(2.))
             .rounded(px(8.))
             .px(px(SPACE_SM))
             .py(px(6.))
-            .text_color(rest_text)
+            .text_color(text)
             .when(selected, |this| this.bg(selected_row(cx)))
-            .hover(move |style| style.bg(hover_bg).text_color(text))
+            .hover(move |style| style.bg(hover_bg))
             .cursor_pointer()
             .on_hover(cx.listener({
                 let id = id.clone();
@@ -1766,6 +2224,7 @@ impl AgentPanel {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
                     this.show_row_menu(&menu_session, event.position, window, cx)
                 }),
             )
@@ -1780,15 +2239,31 @@ impl AgentPanel {
                         harness_tint.map_or(colors.text_muted, |tint| tint.opacity(0.8)),
                     ))
                     .child(title_content)
+                    .when(session.in_terminal, |this| {
+                        this.child(
+                            div()
+                                .id(SharedString::from(format!("agent-in-terminal-{}", session.id)))
+                                .flex_none()
+                                .child(glyph(
+                                    IconName::Terminal,
+                                    HARNESS_ICON_SIZE,
+                                    cx.theme().status().warning,
+                                ))
+                                .tooltip(Tooltip::text(t!("Open in a terminal"))),
+                        )
+                    })
+                    .when(session.web_id.is_some(), |this| {
+                        this.child(remote_mark(&session.id, cx))
+                    })
                     .when(!compact || hovered, |this| this.children(corner.take()))
                     .when(compact, |this| {
                         this.child(
                             div()
-                                .w(px(COMPACT_TIME_WIDTH))
+                                .w(ui(COMPACT_TIME_WIDTH))
                                 .flex_none()
                                 .whitespace_nowrap()
                                 .text_right()
-                                .text_size(ui(11.))
+                                .text_size(ui(12.))
                                 .text_color(time_color)
                                 .child(time_ago.clone()),
                         )
@@ -1804,8 +2279,8 @@ impl AgentPanel {
                             SharedString::from(format!("agent-session-branch-{id}")),
                             false,
                             div()
-                                .text_size(ui(11.))
-                                .line_height(px(14.))
+                                .text_size(ui(12.))
+                                .line_height(ui(16.))
                                 .text_color(subline)
                                 .child(branch),
                         ))
@@ -1815,7 +2290,7 @@ impl AgentPanel {
                                 div()
                                     .flex_none()
                                     .whitespace_nowrap()
-                                    .text_size(ui(11.))
+                                    .text_size(ui(12.))
                                     .text_color(subline)
                                     .child(t!("{count} changed", count = count).to_string()),
                             )
@@ -1845,9 +2320,8 @@ impl AgentPanel {
             SharedString::from(format!("{key}-label")),
             false,
             div()
-                .text_size(ui(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(faint)
+                .text_size(ui(14.))
+                .text_color(colors.text_muted)
                 .child(label),
         );
         h_flex()
@@ -1913,6 +2387,58 @@ impl AgentPanel {
     /// border and a terminal, so none is taken for a chat of Crab.
     fn render_outside_sessions(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let sessions = self.outside_sessions(cx);
+        let shown = self.workspace.upgrade().and_then(|workspace| {
+            let workspace = workspace.read(cx);
+            let view = workspace
+                .active_item(cx)
+                .and_then(|item| item.downcast::<ChatView>())
+                .or_else(|| crate::chat_panel::visible_chat(workspace, cx))?;
+            Some(view.read(cx).session().read(cx).outside()?.id.clone())
+        });
+        self.render_elsewhere(OUTSIDE_KEY, t!("Running outside"), sessions, cx, |session| {
+            let selected = shown.as_ref() == Some(&session.id);
+            self.render_outside_session(session, selected, cx)
+        })
+    }
+
+    /// The owners and names of the project's repositories.
+    fn repositories(&self, cx: &App) -> Vec<(String, String)> {
+        self.project
+            .read(cx)
+            .repositories(cx)
+            .values()
+            .filter_map(|repository| {
+                cloud_sessions::repository_of(repository.read(cx).remote_origin_url.as_deref()?)
+            })
+            .collect()
+    }
+
+    fn render_cloud_sessions(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let query = self.search.read(cx).text(cx).trim().to_lowercase();
+        let mut sessions =
+            cloud_sessions::listed(self.store.read(cx), &self.repositories(cx), cx);
+        sessions.retain(|session| {
+            query.is_empty()
+                || session.title.to_lowercase().contains(&query)
+                || session
+                    .branch
+                    .as_ref()
+                    .is_some_and(|branch| branch.to_lowercase().contains(&query))
+        });
+        self.render_elsewhere(CLOUD_KEY, t!("On claude.ai"), sessions, cx, |session| {
+            self.render_cloud_session(session, cx)
+        })
+    }
+
+    /// A section of sessions that are not Crab's; `None` when there are none.
+    fn render_elsewhere<T>(
+        &self,
+        key: &'static str,
+        label: SharedString,
+        sessions: Vec<T>,
+        cx: &Context<Self>,
+        render: impl Fn(T) -> AnyElement,
+    ) -> Option<AnyElement> {
         if sessions.is_empty() {
             return None;
         }
@@ -1922,23 +2448,13 @@ impl AgentPanel {
             .list_prefs()
             .collapsed_sections
             .iter()
-            .any(|key| key == OUTSIDE_KEY);
-        let label = disclosure_label(&t!("Running outside Crab"), collapsed, sessions.len());
-        let header = self.section_header(OUTSIDE_KEY.into(), label, collapsed, cx);
-        let shown = self.workspace.upgrade().and_then(|workspace| {
-            let view = workspace.read(cx).active_item(cx)?.downcast::<ChatView>()?;
-            Some(view.read(cx).session().read(cx).outside()?.id.clone())
-        });
-        let rows = sessions
-            .into_iter()
-            .filter(|_| !collapsed)
-            .map(|session| {
-                let selected = shown.as_ref() == Some(&session.id);
-                self.render_outside_session(session, selected, cx)
-            });
+            .any(|collapsed| collapsed == key);
+        let label = disclosure_label(&label, collapsed, sessions.len());
+        let header = self.section_header(key.into(), label, collapsed, cx);
+        let rows = sessions.into_iter().filter(|_| !collapsed).map(render);
         Some(
             v_flex()
-                .debug_selector(|| "agent-outside-sessions".into())
+                .debug_selector(move || format!("agent-{key}-sessions"))
                 .w_full()
                 .pt(px(SECTION_GAP))
                 .child(header)
@@ -1959,80 +2475,95 @@ impl AgentPanel {
         selected: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let colors = cx.theme().colors();
-        let status = cx.theme().status();
-        let (state, state_color) = match session.state {
-            RunningState::Working => (t!("Working"), accent(cx)),
-            RunningState::Waiting { .. } => (t!("Needs input"), status.warning),
-            RunningState::Idle => (t!("Idle"), colors.text_muted.opacity(0.8)),
-        };
-        let id = SharedString::from(session.id.clone());
         let folder = project_name(&session.cwd);
         let place = outside_sessions::place(&session);
-        let title = crate::session::display_title(&session.title);
-        let subline = colors.text_muted.opacity(0.7);
-        let hover = colors.element_hover;
-        div()
-            .id(SharedString::from(format!("agent-outside-row-{id}")))
-            .debug_selector(move || format!("agent-outside-{id}"))
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .rounded(px(8.))
-            .border_1()
-            .border_dashed()
-            .border_color(colors.border)
-            .px(px(SPACE_SM))
-            .py(px(6.))
-            .cursor_pointer()
-            .when(selected, |this| this.bg(selected_row(cx)))
-            .hover(move |style| style.bg(hover))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(SPACE_SM))
-                    .child(glyph(IconName::Terminal, HARNESS_ICON_SIZE, status.warning))
-                    .child(faded_label(
-                        SharedString::from(format!("agent-outside-title-{}", session.id)),
-                        true,
-                        div()
-                            .text_size(ui(13.))
-                            .line_height(px(17.))
-                            .text_color(colors.text.opacity(0.8))
-                            .child(title),
-                    ))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(ui(10.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(state_color)
-                            .child(state),
-                    ),
+        let menu_session = session.clone();
+        elsewhere_row(
+            ElsewhereRow {
+                id: session.id.clone().into(),
+                title: &session.title,
+                icon: glyph(
+                    IconName::Terminal,
+                    HARNESS_ICON_SIZE,
+                    cx.theme().status().warning,
+                ),
+                state: &session.state,
+                idle: t!("Idle"),
+                is_remote: session.web_id.is_some(),
+                subline: format!("{place} · {folder}"),
+                selected,
+            },
+            cx,
+        )
+        .tooltip(Tooltip::text(t!(
+            "Runs outside. Click to read along, and to continue it here."
+        )))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.show_outside_menu(&menu_session, event.position, window, cx)
+            }),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            let workspace = this.workspace.clone();
+            let session = session.clone();
+            window.defer(cx, move |window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        open_outside(workspace, session, OutsideAction::Open, window, cx)
+                    })
+                    .log_err();
+            });
+        }))
+        .into_any_element()
+    }
+
+    fn render_cloud_session(&self, session: CloudSession, cx: &Context<Self>) -> AnyElement {
+        let mut subline = cloud_sessions::place(&session).to_string();
+        let repository = session.repository.as_ref().map(|(_, name)| name);
+        for part in repository.into_iter().chain(&session.branch) {
+            subline.push_str(" · ");
+            subline.push_str(part);
+        }
+        let idle = if session.archived {
+            t!("Archived")
+        } else {
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            format_time_ago(session.updated_at, now).into()
+        };
+        let row = elsewhere_row(
+            ElsewhereRow {
+                id: session.id.clone().into(),
+                title: &session.title,
+                icon: glyph(
+                    IconName::Cloud,
+                    HARNESS_ICON_SIZE,
+                    rgb(CLAUDE_BRAND).into(),
+                ),
+                state: &session.state,
+                idle,
+                is_remote: session.is_remote_control && session.is_connected,
+                subline,
+                selected: false,
+            },
+            cx,
+        );
+        let said = session.detail.clone().unwrap_or_else(|| session.title.clone());
+        let page = web_url(&session.id);
+        row.tooltip(move |_, cx| {
+                Tooltip::with_meta(said.clone(), None, t!("Click to open it on claude.ai."), cx)
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.show_cloud_menu(&session, event.position, window, cx)
+                }),
             )
-            .child(
-                div()
-                    .text_size(ui(11.))
-                    .line_height(px(14.))
-                    .text_color(subline)
-                    .truncate()
-                    .child(format!("{place} · {folder}")),
-            )
-            .tooltip(Tooltip::text(t!(
-                "Runs outside Crab. Click to read along, and to continue it here."
-            )))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                let workspace = this.workspace.clone();
-                let session = session.clone();
-                window.defer(cx, move |window, cx| {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            open_outside(workspace, session, window, cx)
-                        })
-                        .log_err();
-                });
-            }))
+            .when_some(page, |this, page| {
+                this.on_click(move |_, _, cx| cx.open_url(&page))
+            })
             .into_any_element()
     }
 
@@ -2041,11 +2572,19 @@ impl AgentPanel {
         let store = self.store.read(cx);
         let prefs = store.list_prefs().clone();
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
-        let searching = !query.is_empty();
+        let searching = !query.is_empty() || prefs.is_filtering();
         let sessions: Vec<SessionSummary> = store
             .listed_sessions_in(&roots, cx)
             .into_iter()
             .filter(|session| Self::matches_search(session, &query))
+            .filter(|session| {
+                prefs.admits(
+                    session.kind,
+                    session.working,
+                    session.needs_input,
+                    session.archived,
+                )
+            })
             .collect();
         let layout = layout_list(&sessions, &prefs, searching);
         let rendered_rows: HashSet<String> = layout
@@ -2132,6 +2671,119 @@ impl AgentPanel {
             .child(section)
             .into_any_element()
     }
+}
+
+fn archive_label(archived: bool) -> SharedString {
+    if archived {
+        t!("Take Out of Archive")
+    } else {
+        t!("Archive")
+    }
+}
+
+fn open_on_web(menu: ContextMenu, page: String) -> ContextMenu {
+    menu.entry(t!("Open in Web"), None, move |_, cx| cx.open_url(&page))
+}
+
+/// The mark of a session that has Remote Control on.
+fn remote_mark(id: &str, cx: &App) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("agent-remote-{id}")))
+        .debug_selector({
+            let id = id.to_string();
+            move || format!("agent-remote-{id}")
+        })
+        .flex_none()
+        .child(glyph(
+            IconName::RemoteControl,
+            HARNESS_ICON_SIZE,
+            accent(cx),
+        ))
+        .tooltip(Tooltip::text(t!(
+            "Remote Control is on: this session can also be used on claude.ai."
+        )))
+}
+
+/// A session that is not Crab's, which its dashed border shows.
+struct ElsewhereRow<'a> {
+    id: SharedString,
+    title: &'a str,
+    icon: Svg,
+    state: &'a RunningState,
+    /// What is said of its state while it does nothing.
+    idle: SharedString,
+    is_remote: bool,
+    subline: String,
+    selected: bool,
+}
+
+fn elsewhere_row(row: ElsewhereRow, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let colors = cx.theme().colors();
+    let (state, state_color) = match row.state {
+        RunningState::Working => (t!("Working"), accent(cx)),
+        RunningState::Waiting { .. } => (t!("Needs input"), cx.theme().status().warning),
+        RunningState::Idle => (row.idle, colors.text_muted.opacity(0.8)),
+    };
+    let id = row.id;
+    let hover = colors.element_hover;
+    div()
+        .id(SharedString::from(format!("agent-outside-row-{id}")))
+        .debug_selector({
+            let id = id.clone();
+            move || format!("agent-outside-{id}")
+        })
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .rounded(px(8.))
+        .border_1()
+        .border_dashed()
+        .border_color(colors.border)
+        .px(px(SPACE_SM))
+        .py(px(6.))
+        .cursor_pointer()
+        .when(row.selected, |this| this.bg(selected_row(cx)))
+        .hover(move |style| style.bg(hover))
+        .child(
+            h_flex()
+                .w_full()
+                .gap(px(SPACE_SM))
+                .child(row.icon)
+                .child(faded_label(
+                    SharedString::from(format!("agent-outside-title-{id}")),
+                    true,
+                    div()
+                        .text_size(ui(14.))
+                        .line_height(ui(18.))
+                        .text_color(colors.text)
+                        .child(crate::session::display_title(row.title)),
+                ))
+                .when(row.is_remote, |this| this.child(remote_mark(&id, cx)))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap(px(4.))
+                        .text_size(ui(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(state_color)
+                        .when(*row.state == RunningState::Working, |this| {
+                            this.child(mini_spinner(
+                                format!("agent-outside-working-{id}").into(),
+                                cx,
+                            ))
+                        })
+                        .child(state),
+                ),
+        )
+        .child(
+            div()
+                .text_size(ui(12.))
+                .line_height(ui(16.))
+                .text_color(colors.text_muted.opacity(0.7))
+                .truncate()
+                .child(row.subline),
+        )
 }
 
 struct ChatList {
@@ -2296,7 +2948,7 @@ pub(crate) fn glyph(icon: IconName, size: f32, color: Hsla) -> Svg {
 }
 
 fn row_height(compact: bool, shows_branch: bool) -> f32 {
-    if shows_branch && !compact { 45. } else { 29. }
+    if shows_branch && !compact { 48. } else { 30. }
 }
 
 pub(crate) fn format_time_ago(then: i64, now: i64) -> String {
@@ -2403,7 +3055,7 @@ fn spinner_opacity(phase: f32) -> f32 {
     }
 }
 
-fn mini_spinner(id: SharedString, cx: &App) -> impl IntoElement {
+pub(crate) fn mini_spinner(id: SharedString, cx: &App) -> impl IntoElement {
     let ring_length = (SPINNER_RING.len() * 2) as f32;
     v_flex().flex_none().gap(px(SPINNER_CELL / 2.)).children(
         SPINNER_RING
@@ -2593,6 +3245,7 @@ pub(crate) struct HeaderButton {
     icon: IconName,
     tooltip: SharedString,
     open: bool,
+    in_use: bool,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
@@ -2607,8 +3260,15 @@ impl HeaderButton {
             icon,
             tooltip: tooltip.into(),
             open: false,
+            in_use: false,
             on_click: None,
         }
+    }
+
+    /// Whether what its menu sets is in effect. The menu itself sets whether it is open.
+    fn in_use(mut self, in_use: bool) -> Self {
+        self.in_use = in_use;
+        self
     }
 }
 
@@ -2634,6 +3294,11 @@ impl RenderOnce for HeaderButton {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.theme().colors();
         let hover = colors.element_hover;
+        let color = if self.in_use {
+            accent(cx)
+        } else {
+            colors.text_muted.opacity(0.8)
+        };
         div()
             .id(self.id)
             .size(px(HEADER_CONTROL_SIZE))
@@ -2649,8 +3314,122 @@ impl RenderOnce for HeaderButton {
             .when_some(self.on_click, |this, on_click| {
                 this.on_click(move |event, window, cx| on_click(event, window, cx))
             })
-            .child(glyph(self.icon, 16., colors.text_muted.opacity(0.8)))
+            .child(glyph(self.icon, 16., color))
     }
+}
+
+/// What the chat list shows, for its options button and a right click beside the chats.
+fn build_options_menu(
+    store: Entity<AgentStore>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    let settings = AgentChatSettings::get_global(cx);
+    let shown = settings.show_outside_sessions;
+    let shows_cloud = settings.show_cloud_sessions;
+    let has_cloud = settings.agents().contains(&AgentKind::Claude);
+    ContextMenu::build(window, cx, move |menu, _, _| {
+        menu.toggleable_entry(
+            t!("Show Sessions Outside Crab"),
+            shown,
+            IconPosition::Start,
+            None,
+            {
+                let store = store.clone();
+                move |_, cx| {
+                    settings::update_settings_file(<dyn Fs>::global(cx), cx, move |content, _| {
+                        content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .show_outside_sessions = Some(!shown);
+                    });
+                    if !shown {
+                        outside_sessions::refresh_all(&store, cx);
+                    }
+                }
+            },
+        )
+        .when(has_cloud, |menu| {
+            menu.toggleable_entry(
+                t!("Show Cloud Sessions"),
+                shows_cloud,
+                IconPosition::Start,
+                None,
+                move |_, cx| {
+                    settings::update_settings_file(<dyn Fs>::global(cx), cx, move |content, _| {
+                        content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .show_cloud_sessions = Some(!shows_cloud);
+                    });
+                    if !shows_cloud {
+                        cloud_sessions::refresh(&store, cx).detach_and_log_err(cx);
+                    }
+                },
+            )
+        })
+    })
+}
+
+fn build_filter_menu(
+    store: Entity<AgentStore>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    let prefs = store.read(cx).list_prefs().clone();
+    let agents = AgentChatSettings::get_global(cx).agents().to_vec();
+    ContextMenu::build(window, cx, move |menu, _, _| {
+        let choice = |menu: ContextMenu,
+                      label: SharedString,
+                      chosen: bool,
+                      change: Box<dyn Fn(&mut ChatListPrefs)>| {
+            let store = store.clone();
+            menu.toggleable_entry(label, chosen, IconPosition::Start, None, move |_, cx| {
+                store.update(cx, |store, cx| store.update_list_prefs(&change, cx))
+            })
+        };
+        let mut menu = menu.header(t!("Status"));
+        for (label, status) in [
+            (t!("All"), ChatStatusFilter::All),
+            (t!("Working"), ChatStatusFilter::Working),
+            (t!("Needs input"), ChatStatusFilter::NeedsInput),
+            (t!("Archived"), ChatStatusFilter::Archived),
+        ] {
+            menu = choice(
+                menu,
+                label,
+                prefs.status_filter == status,
+                Box::new(move |prefs| prefs.status_filter = status),
+            );
+        }
+        if agents.len() > 1 {
+            menu = menu.separator().header(t!("Agent"));
+            menu = choice(
+                menu,
+                t!("All Agents"),
+                prefs.agent_filter.is_none(),
+                Box::new(|prefs| prefs.agent_filter = None),
+            );
+            for kind in agents {
+                menu = choice(
+                    menu,
+                    kind.label().into(),
+                    prefs.agent_filter == Some(kind),
+                    Box::new(move |prefs| prefs.agent_filter = Some(kind)),
+                );
+            }
+        }
+        menu = menu.separator().header(t!("Project"));
+        for (label, all_projects) in [(t!("This Project"), false), (t!("All Projects"), true)] {
+            menu = choice(
+                menu,
+                label,
+                prefs.all_projects == all_projects,
+                Box::new(move |prefs| prefs.all_projects = all_projects),
+            );
+        }
+        menu
+    })
 }
 
 fn project_name(path: &Path) -> String {
@@ -2691,7 +3470,9 @@ impl Render for AgentPanel {
             .listed_sessions_in(&chat_roots(&self.project, cx), cx)
             .is_empty();
         let outside = self.render_outside_sessions(cx);
-        let has_any = has_any || outside.is_some();
+        let cloud = self.render_cloud_sessions(cx);
+        let is_filtering = self.store.read(cx).list_prefs().is_filtering();
+        let has_any = has_any || outside.is_some() || cloud.is_some() || is_filtering;
         let body: AnyElement = if self.showing_saved {
             self.render_saved_messages(cx)
         } else if has_any {
@@ -2706,6 +3487,22 @@ impl Render for AgentPanel {
                             t!("No matching chats")
                         } else {
                             t!("No chats yet")
+                        })
+                        .when(is_filtering, |this| {
+                            this.child(
+                                div()
+                                    .id("agent-clear-filters")
+                                    .debug_selector(|| "agent-clear-filters".into())
+                                    .pt(px(4.))
+                                    .text_color(accent(cx))
+                                    .cursor_pointer()
+                                    .child(t!("Clear Filters"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |store, cx| {
+                                            store.update_list_prefs(ChatListPrefs::clear_filters, cx)
+                                        })
+                                    })),
+                            )
                         })
                         .into_any_element(),
                 )
@@ -2728,7 +3525,8 @@ impl Render for AgentPanel {
                     .px(px(SPACE_SM))
                     .pt(px(LIST_PAD_TOP))
                     .children(active)
-                    .children(outside),
+                    .children(outside)
+                    .children(cloud),
             )
             .into_any_element()
         } else {
@@ -2741,7 +3539,22 @@ impl Render for AgentPanel {
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .debug_selector(|| "agent-panel-body".into())
+                    .flex_1()
+                    .min_h_0()
+                    .when(!self.showing_saved, |this| {
+                        this.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                let menu = build_options_menu(this.store.clone(), window, cx);
+                                this.show_menu(menu, event.position, window, cx);
+                            }),
+                        )
+                    })
+                    .child(body),
+            )
             .when_some(self.row_menu.as_ref(), |this, row_menu| {
                 this.child(
                     deferred(
@@ -2791,7 +3604,7 @@ impl Panel for AgentPanel {
     }
 
     fn icon(&self, _: &Window, cx: &App) -> Option<IconName> {
-        agent_chat_enabled(cx).then_some(IconName::AgentBot)
+        agent_chat_enabled(cx).then_some(IconName::AgentChatSparkle)
     }
 
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
@@ -2847,7 +3660,7 @@ mod tests {
         });
         let panel = loading.await.unwrap();
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_panel(panel, window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
             workspace.open_panel::<AgentPanel>(window, cx);
         });
         cx.run_until_parked();
@@ -2861,8 +3674,22 @@ mod tests {
             state: RunningState::Working,
             process: agent_harness::SessionProcess::Foreground(77),
             started_at: 1,
+            web_id: Some("session_1".into()),
         };
         store.update(cx, |store, cx| store.set_running(AgentKind::Claude, vec![running], cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-remote-ended").is_some(), "Remote Control is on");
+        let filter = |status: ChatStatusFilter, cx: &mut gpui::VisualTestContext| {
+            store.update(cx, |store, cx| {
+                store.update_list_prefs(|prefs| prefs.status_filter = status, cx)
+            });
+            cx.run_until_parked();
+            cx.debug_bounds("agent-outside-ended").is_some()
+        };
+        assert!(filter(ChatStatusFilter::Working, cx));
+        assert!(!filter(ChatStatusFilter::Archived, cx));
+        let clear = cx.debug_bounds("agent-clear-filters").expect("nothing is listed");
+        cx.simulate_click(clear.center(), gpui::Modifiers::none());
         for _ in 0..2 {
             cx.run_until_parked();
             let row = cx.debug_bounds("agent-outside-ended").expect("it is listed");
@@ -2886,6 +3713,96 @@ mod tests {
                 assert!(said.contains("Looking at it."), "{said}");
             });
         }
+
+        let chats = cx.new_window_entity(|window, cx| {
+            crate::chat_panel::ChatPanel::for_test(&workspace, window, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(chats.clone(), window, cx)
+        });
+        let view = workspace.read_with(cx, |workspace, cx| {
+            workspace.items_of_type::<ChatView>(cx).next().unwrap()
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.set_draft("/btw how is it going?".into(), window, cx);
+            view.send_for_test(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "it does not end the session there");
+        view.read_with(cx, |view, cx| {
+            assert!(view.is_outside(cx));
+            assert_eq!(view.side_answers_for_test(cx).len(), 1);
+            assert_eq!(view.draft_for_test(cx).0, "");
+            let request = view.session().read(cx).context_request(cx);
+            assert_eq!(request.and_then(|request| request.resume).as_deref(), Some("ended"));
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.move_to_panel(&crate::MoveChatToPanel, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.is_docked()));
+
+        let row = cx.debug_bounds("agent-outside-ended").expect("it is listed");
+        cx.simulate_mouse_down(row.center(), MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let menu = panel.read_with(cx, |panel, _| {
+            panel.row_menu.as_ref().expect("the menu is open").menu.clone()
+        });
+        menu.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            chats.read_with(cx, |chats, cx| chats.active_chat(cx)),
+            Some(view),
+            "it goes to the one open already"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_right_click_beside_the_chats_shows_sessions_outside(cx: &mut gpui::TestAppContext) {
+        let files = cx.update(|cx| {
+            let files = workspace::AppState::test(cx).fs.clone();
+            editor::init(cx);
+            crate::chat_panel::init(cx);
+            files
+        });
+        let directory = tempfile::tempdir().unwrap();
+        crate::session::tests::new_global_store(directory.path(), cx);
+        let project = Project::test(files.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project, window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let loading = workspace.update_in(cx, |_, window, cx| {
+            cx.spawn_in(window, async move |workspace, cx| {
+                AgentPanel::load(workspace, cx.clone()).await
+            })
+        });
+        let panel = loading.await.unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+
+        let body = cx.debug_bounds("agent-panel-body").expect("the panel is open");
+        let below_the_list = point(body.center().x, body.bottom() - px(10.));
+        cx.simulate_mouse_down(below_the_list, MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let menu = panel.read_with(cx, |panel, _| {
+            panel.row_menu.as_ref().expect("the menu is open").menu.clone()
+        });
+        menu.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(panel.read_with(cx, |panel, _| panel.row_menu.is_none()));
+        let settings = files.load(paths::settings_file()).await.unwrap();
+        assert!(settings.contains("\"show_outside_sessions\": true"), "{settings}");
     }
 
     #[test]
@@ -2945,6 +3862,11 @@ mod tests {
             worktree: None,
             native_session_id: None,
             workflow: false,
+            archived: false,
+            busy: false,
+            has_agent: false,
+            in_terminal: false,
+            web_id: None,
         }
     }
 
@@ -3008,9 +3930,9 @@ mod tests {
 
     #[test]
     fn row_height_tracks_visible_lines() {
-        assert_eq!(row_height(true, true), 29.);
-        assert_eq!(row_height(false, false), 29.);
-        assert_eq!(row_height(false, true), 45.);
+        assert_eq!(row_height(true, true), 30.);
+        assert_eq!(row_height(false, false), 30.);
+        assert_eq!(row_height(false, true), 48.);
     }
 
     mod worktree_chat {

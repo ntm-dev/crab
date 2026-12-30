@@ -1,5 +1,6 @@
 mod attachments;
 mod background_tasks;
+mod command_cards;
 mod completion;
 mod composer;
 mod dictation;
@@ -13,6 +14,7 @@ mod persistence;
 mod queue_panel;
 mod search;
 mod side_pane;
+mod side_questions;
 mod todo_panel;
 mod turn_changes;
 mod workflow_note;
@@ -21,12 +23,12 @@ use crate::{
     AgentChatSettings, MoveChatToPanel, MoveChatToTab, RenameChat, Send, Stop, SubmitAnswer,
     chat_style::{
         Chip, accent, flavour_seed, flavour_word, format_elapsed, gradient_spinner, hairline, ink,
-        mix, page, text_faint, ui, wash,
+        mix, page, text_faint, ui,
     },
     model_picker::{ModelPicker, Selection, agent_icon},
     session::{AgentSession, AgentStore, Entry, PendingQuestion, Prompt, ToolEntry, ToolStatus},
-    slash_commands::{CommandToken, app_command_for_text},
-    usage_rings::{ContextCard, UsageCard, context_chip, usage_chip},
+    slash_commands::{CommandToken, app_command_for_text, side_question_in},
+    usage_rings::{ContextCard, UsageCard, load_context, usage_chip},
 };
 use agent_harness::{ToolCall, UserInputAnswer, UserInputQuestion, view};
 use i18n::{t, tc};
@@ -47,7 +49,10 @@ use markdown::{
     CodeBlockRenderer, HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, MarkdownOptions,
     MarkdownStyle, TABLE_GROUP, TableActionsFn, parser::CodeBlockKind,
 };
-use project::Project;
+use project::{
+    Project,
+    git_store::{GitStoreEvent, RepositoryEvent},
+};
 use gpui::{FollowMode, ListAlignment, ListState, list};
 #[cfg(test)]
 use gpui::ListOffset;
@@ -82,6 +87,7 @@ const USER_COLLAPSED_LINES: usize = 5;
 const USER_COLLAPSE_CHARS: usize = 400;
 const USER_LINE_HEIGHT: f32 = 22.;
 const USER_TOGGLE_GAP: f32 = 8.;
+const TAB_TITLE_MAX_WIDTH: f32 = 220.;
 const ATTACHMENT_THUMB_WIDTH: f32 = 112.;
 const ATTACHMENT_THUMB_HEIGHT: f32 = 80.;
 const GENERATED_IMAGE_MAX_WIDTH: f32 = 512.;
@@ -138,6 +144,8 @@ const GLIDE_FRAME: Duration = Duration::from_millis(16);
 struct SubagentRef {
     id: String,
     title: SharedString,
+    /// The model it was started with, when the call says.
+    asked_model: Option<String>,
 }
 
 pub struct ChatView {
@@ -147,8 +155,11 @@ pub struct ChatView {
     docked: bool,
     side_pane: Option<side_pane::SidePane>,
     side_pane_openings: usize,
+    /// The width the details of the chat were dragged to.
+    details_width: Option<f32>,
     _side_pane_load: Task<()>,
     workspace: WeakEntity<Workspace>,
+    nav_history: Option<workspace::ItemNavHistory>,
     focus_handle: FocusHandle,
     store: Entity<AgentStore>,
     project: Entity<Project>,
@@ -183,6 +194,8 @@ pub struct ChatView {
     _glide: Task<()>,
     container_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     root_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// `None` while the message box is not shown.
+    composer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     painted_turns: Rc<std::cell::RefCell<HashMap<usize, Bounds<Pixels>>>>,
     this: WeakEntity<ChatView>,
     rename_editor: Option<Entity<Editor>>,
@@ -210,6 +223,12 @@ pub struct ChatView {
     dismissed_command: Option<CommandToken>,
     command_scroll: ScrollHandle,
     model_picker: PopoverMenuHandle<ModelPicker>,
+    picker_opens_at_permissions: Rc<Cell<bool>>,
+    context_card: PopoverMenuHandle<ContextCard>,
+    usage_card: PopoverMenuHandle<UsageCard>,
+    tasks_card: PopoverMenuHandle<background_tasks::BackgroundTasksCard>,
+    side_questions_scroll: ScrollHandle,
+    command_card: Option<command_cards::CommandCard>,
     copied: Option<SharedString>,
     revealed_turn: Option<usize>,
     flavour_seed: u64,
@@ -313,6 +332,19 @@ impl ChatView {
             }),
             cx.on_release(|this, cx| this.clear_search_highlights(cx)),
             cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            cx.subscribe(
+                &project.read(cx).git_store().clone(),
+                |_, _, event: &GitStoreEvent, cx| {
+                    if matches!(
+                        event,
+                        GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::HeadChanged, _)
+                            | GitStoreEvent::RepositoryAdded
+                            | GitStoreEvent::RepositoryRemoved(_)
+                    ) {
+                        cx.notify();
+                    }
+                },
+            ),
             cx.observe(&store, |this, _, cx| {
                 if this.subagent.is_none() {
                     this.pin_default_settings(cx);
@@ -327,8 +359,10 @@ impl ChatView {
             docked: false,
             side_pane: None,
             side_pane_openings: 0,
+            details_width: None,
             _side_pane_load: Task::ready(()),
             workspace,
+            nav_history: None,
             focus_handle: cx.focus_handle(),
             store,
             project,
@@ -363,6 +397,7 @@ impl ChatView {
             _glide: Task::ready(()),
             container_bounds: Default::default(),
             root_bounds: Default::default(),
+            composer_bounds: Default::default(),
             painted_turns: Default::default(),
             this: cx.entity().downgrade(),
             rename_editor: None,
@@ -390,6 +425,12 @@ impl ChatView {
             dismissed_command: None,
             command_scroll: ScrollHandle::new(),
             model_picker: PopoverMenuHandle::default(),
+            picker_opens_at_permissions: Default::default(),
+            context_card: PopoverMenuHandle::default(),
+            usage_card: PopoverMenuHandle::default(),
+            tasks_card: PopoverMenuHandle::default(),
+            side_questions_scroll: ScrollHandle::new(),
+            command_card: None,
             copied: None,
             revealed_turn: None,
             flavour_seed: flavour,
@@ -545,6 +586,35 @@ impl ChatView {
         window.focus(&self.composer.focus_handle(cx), cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn attach_for_test(&mut self, path: std::path::PathBuf) {
+        self.attachments.push(path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_for_test(&self, cx: &App) -> (String, Vec<std::path::PathBuf>) {
+        (self.composer.read(cx).text(cx), self.attachments.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(&Send, window, cx);
+    }
+
+    /// The answers to what was asked beside the chat; empty for one still awaited.
+    #[cfg(test)]
+    pub(crate) fn side_answers_for_test(&self, cx: &App) -> Vec<String> {
+        use crate::session::SideAnswer;
+        let asked = self.session.read(cx).side_questions().iter();
+        asked
+            .map(|asked| match &asked.answer {
+                SideAnswer::Awaited => String::new(),
+                SideAnswer::Given(markdown) => markdown.read(cx).source().to_string(),
+                SideAnswer::Failed(reason) => format!("failed: {reason}"),
+            })
+            .collect()
+    }
+
     pub(crate) fn set_docked(
         &mut self,
         docked: bool,
@@ -564,7 +634,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.subagent.is_some() || self.docked || self.is_outside(cx) {
+        if self.subagent.is_some() || self.docked {
             cx.propagate();
             return;
         }
@@ -633,6 +703,16 @@ impl ChatView {
         }
     }
 
+    /// The model subagent `id` works with, else the one it was `asked` to.
+    fn subagent_model(&self, id: &str, asked: Option<&str>, cx: &App) -> Option<SharedString> {
+        self.session
+            .read(cx)
+            .subagent(id)
+            .and_then(|subagent| subagent.model())
+            .or(asked)
+            .map(|model| view::model_name(model).into())
+    }
+
     fn open_subagent(
         &mut self,
         id: String,
@@ -643,6 +723,7 @@ impl ChatView {
         let subagent = SubagentRef {
             id,
             title: subagent_title(call),
+            asked_model: call.subagent_model().map(ToString::to_string),
         };
         match self.host.as_ref().and_then(|host| host.upgrade()) {
             Some(host) => host.update(cx, |host, cx| {
@@ -665,13 +746,12 @@ impl ChatView {
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| {
-                    let existing = workspace.items_of_type::<ChatView>(cx).find(|view| {
-                        let view = view.read(cx);
+                    let existing = workspace.find_item_in_windows::<ChatView>(cx, |view, _| {
                         view.session == session
                             && view.subagent.as_ref().map(|open| &open.id) == Some(&subagent.id)
                     });
                     if let Some(view) = existing {
-                        workspace.activate_item(&view, true, true, window, cx);
+                        workspace.activate_item_in_windows(&view, window, cx);
                         return;
                     }
                     let weak_workspace = cx.entity().downgrade();
@@ -763,8 +843,26 @@ impl ChatView {
             }
             return;
         }
+        // Before a session outside is taken over: a side question leaves it alone.
+        if self.editing_queued.is_none()
+            && let Some(question) = side_question_in(&text, &self.command_items(cx))
+        {
+            self.ask_beside(question.to_owned(), window, cx);
+            return;
+        }
         if self.is_outside(cx) {
             self.ask_to_take_over(window, cx);
+            return;
+        }
+        if self.session.read(cx).is_in_terminal() {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    let message = t!(
+                        "This chat is open in a terminal. Exit it there to go on with it here."
+                    );
+                    crate::workflow_run::show(workspace, message.to_string(), cx)
+                })
+                .log_err();
             return;
         }
         self.composer
@@ -776,7 +874,11 @@ impl ChatView {
             self.run_app_command(command, window, cx);
             return;
         }
-        if self.attachments.is_empty()
+        let plans_with_files = matches!(
+            agent_harness::leading_command(&text),
+            Some(("plan", arguments)) if !arguments.is_empty()
+        );
+        if (self.attachments.is_empty() || plans_with_files)
             && self.editing_queued.is_none()
             && self.redirect_hidden_command(&text, window, cx)
         {
@@ -941,6 +1043,9 @@ impl ChatView {
         style.base_text_style.font_size = ui(14.).into();
         style.base_text_style.line_height = ui(22.).into();
         style.base_text_style.color = colors.text;
+        // Markdown body text inherits its size from the container, not from base_text_style.
+        style.container_style.text.font_size = Some(ui(14.).into());
+        style.container_style.text.line_height = Some(ui(22.).into());
         style.paragraph_spacing = px(MD_BLOCK_GAP);
         style.soft_break_as_hard_break = true;
         style.list_spacing = px(MD_BLOCK_GAP);
@@ -1007,8 +1112,8 @@ impl ChatView {
         let mut style = Self::message_style(window, cx);
         style.base_text_style.font_size = ui(THOUGHT_BODY_SIZE).into();
         style.base_text_style.line_height = px(OUTPUT_LINE_HEIGHT).into();
-        // Markdown body text inherits its size from the container, not from base_text_style.
         style.container_style.text.font_size = Some(ui(THOUGHT_BODY_SIZE).into());
+        style.container_style.text.line_height = None;
         style.base_text_style.color = faint;
         style.paragraph_spacing = px(OUTPUT_LINE_HEIGHT);
         style.list_spacing = px(OUTPUT_LINE_HEIGHT);
@@ -1416,13 +1521,8 @@ impl ChatView {
         align_end: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let timestamp = chrono::DateTime::from_timestamp(at, 0)
-            .filter(|_| at > 0)
-            .map(|time| {
-                time.with_timezone(&chrono::Local)
-                    .format(&t!("%b %-d, %-I:%M %p"))
-                    .to_string()
-            });
+        let timestamp =
+            sent_at(at).map(|time| time.format(&t!("%b %-d, %-I:%M %p")).to_string());
         let muted = cx.theme().colors().text_muted;
         h_flex()
             .h(px(SPACE_SM + SPACE_MD * 2.))
@@ -1578,9 +1678,6 @@ impl ChatView {
 
     fn user_style(window: &Window, cx: &App) -> MarkdownStyle {
         let mut style = Self::message_style(window, cx);
-        style.base_text_style.line_height = ui(USER_LINE_HEIGHT).into();
-        style.container_style.text.font_size = Some(ui(14.).into());
-        style.container_style.text.line_height = Some(ui(USER_LINE_HEIGHT).into());
         style.container_style.margin.bottom = None;
         style.paragraph_spacing = px(0.);
         style
@@ -1614,10 +1711,11 @@ impl ChatView {
         let group: SharedString = format!("agent-user-{index}").into();
         let toggle_group: SharedString = format!("agent-user-toggle-{index}").into();
         let colors = cx.theme().colors();
+        let accent = accent(cx);
         let bubble_background = if cx.theme().appearance.is_light() {
-            wash(0.04, cx)
+            accent.opacity(0.12)
         } else {
-            wash(0.08, cx)
+            accent.opacity(0.16)
         };
         let user_text = markdown.map(|markdown| MarkdownElement::new(markdown, style));
         let copy = (!text.trim().is_empty()).then(|| {
@@ -1684,6 +1782,8 @@ impl ChatView {
                     .px(px(16.))
                     .py(px(10.))
                     .rounded(px(16.))
+                    .border_1()
+                    .border_color(accent.opacity(0.35))
                     .bg(bubble_background)
                     .text_size(ui(14.))
                     .line_height(ui(USER_LINE_HEIGHT))
@@ -2117,7 +2217,7 @@ impl ChatView {
             .text_size(ui(11.))
             .child(gradient_spinner(
                 format!("agent-working-{}", cx.entity_id()).into(),
-                14.,
+                11.,
             ))
             .child(
                 div()
@@ -2554,7 +2654,7 @@ impl ChatView {
             .unwrap_or(detail);
         let failed = tool.status == ToolStatus::Failed;
         let tint = if failed { danger } else { colors.text_muted };
-        let model = tool.call.subagent_model().map(|model| model.to_string());
+        let model = self.subagent_model(&tool.id, tool.call.subagent_model(), cx);
         let id = tool.id.clone();
         let call = tool.call.clone();
         div()
@@ -2787,15 +2887,8 @@ impl ChatView {
             }))
     }
 
-    fn render_new_chat(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let project_name: SharedString = self
-            .session
-            .read(cx)
-            .metadata()
-            .cwd
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned().into())
-            .unwrap_or_default();
+    fn render_new_chat(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let side_questions = self.render_side_questions(window, cx);
         v_flex()
             .size_full()
             .justify_center()
@@ -2807,23 +2900,15 @@ impl ChatView {
                     .max_w(px(COMPOSER_WIDTH))
                     .px(px(16.))
                     .gap(px(8.))
-                    .child(
-                        h_flex().h(px(20.)).px(px(10.)).justify_end().child(
-                            Self::footer_label_shell(IconName::AgentFolder, cx)
-                                .child(div().min_w_0().truncate().child(project_name)),
-                        ),
-                    )
+                    .children(self.render_remote_control(cx))
+                    .children(self.render_command_card(cx))
+                    .children(side_questions)
                     .child(self.render_pill(COMPOSER_RADIUS, window, cx))
                     .child(
                         h_flex()
                             .h(px(24.))
                             .px(px(10.))
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .children(self.render_agent_update(cx)),
-                            )
+                            .child(self.render_footer_start(cx))
                             .children(self.render_move_to_panel(cx)),
                     ),
             )
@@ -3304,6 +3389,12 @@ fn group_turns(entries: &[Entry]) -> Vec<Turn> {
     turns
 }
 
+/// `None` for a message read from files that do not say when it was sent.
+fn sent_at(at: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    let time = chrono::DateTime::from_timestamp(at, 0).filter(|_| at > 0)?;
+    Some(time.with_timezone(&chrono::Local))
+}
+
 fn column(content: impl IntoElement, gutter: f32) -> impl IntoElement {
     h_flex()
         .w_full()
@@ -3357,7 +3448,10 @@ impl ChatView {
             .when(self.show_scroll_button, |this| {
                 this.child(self.render_scroll_button(cx))
             })
-            .children(self.render_outline(cx))
+            .when(
+                self.subagent.is_some() || !self.outline_fits_beside_composer(),
+                |this| this.children(self.render_outline(cx)),
+            )
     }
 
     fn render_subagent(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -3396,6 +3490,7 @@ impl ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.painted_turns.borrow_mut().clear();
+        self.composer_bounds.set(None);
         self.ensure_background_tick(cx);
         self.update_scroll_state();
         self.request_visible_diagrams(cx);
@@ -3417,7 +3512,6 @@ impl Render for ChatView {
             .pending_questions()
             .first()
             .map(|pending| pending.id().to_string());
-        let drop_highlight = cx.theme().colors().drop_target_background;
         let root = v_flex()
             .key_context(self.key_context())
             .relative()
@@ -3426,15 +3520,6 @@ impl Render for ChatView {
                 root.bg(cx.theme().colors().editor_background)
             })
             .child(self.track_root_bounds())
-            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_highlight))
-            .drag_over::<DraggedSelection>(move |style, _, _, _| style.bg(drop_highlight))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.drop_external_paths(paths, window, cx)
-            }))
-            .on_drop(cx.listener(|this, selection: &DraggedSelection, window, cx| {
-                let paths = this.selection_paths(selection, cx);
-                this.drop_paths(paths, window, cx)
-            }))
             .children(self.render_lightbox(cx))
             .children(self.render_link_menu())
             .on_action(cx.listener(Self::send))
@@ -3446,6 +3531,9 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::dismiss_commands))
             .on_action(cx.listener(Self::toggle_dictation))
             .on_action(cx.listener(Self::rename_chat))
+            .on_action(cx.listener(|this, _: &crate::ToggleChatDetails, window, cx| {
+                this.toggle_details(window, cx)
+            }))
             .on_action(cx.listener(Self::move_to_panel))
             .on_action(cx.listener(Self::move_to_tab))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
@@ -3468,9 +3556,17 @@ impl Render for ChatView {
             Some(panel) => panel,
             None => self.render_pill(DOCKED_COMPOSER_RADIUS, window, cx),
         };
+        let todo_panel = self.render_todo_panel(cx);
+        let queue_panel = self.render_queue_panel(cx);
+        let side_questions = self.render_side_questions(window, cx);
+        let trays = usize::from(todo_panel.is_some()) + usize::from(queue_panel.is_some());
         let chat = v_flex()
+            .relative()
             .size_full()
             .child(self.render_transcript(cx))
+            .when(self.outline_fits_beside_composer(), |this| {
+                this.children(self.render_outline(cx))
+            })
             .child(
                 h_flex().w_full().justify_center().child(
                     v_flex()
@@ -3479,10 +3575,14 @@ impl Render for ChatView {
                         .px(px(16.))
                         .pb(px(8.))
                         .child(self.render_status_strip(cx))
+                        .children(self.render_remote_control(cx))
+                        .children(self.render_command_card(cx))
+                        .children(side_questions)
+                        .children(self.render_running_subagents(trays, cx))
+                        .children(todo_panel)
+                        .children(queue_panel)
                         .children(self.render_workflow_note(cx))
                         .children(self.render_outside_note(cx))
-                        .children(self.render_todo_panel(cx))
-                        .children(self.render_queue_panel(cx))
                         .child(composer_area)
                         .child(div().pt(px(8.)).child(self.render_footer(cx))),
                 ),
@@ -3542,9 +3642,11 @@ impl Item for ChatView {
             .child(
                 div()
                     .relative()
+                    .max_w(px(TAB_TITLE_MAX_WIDTH))
                     .child(
                         Label::new(self.title(cx))
                             .single_line()
+                            .truncate()
                             .color(params.text_color())
                             .when(renaming, |this| this.alpha(0.)),
                     )
@@ -3597,12 +3699,49 @@ impl Item for ChatView {
         self.title(cx)
     }
 
+    fn added_to_workspace(
+        &mut self,
+        workspace: &mut Workspace,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_workspace(workspace.weak_handle(), cx);
+    }
+
+    fn set_nav_history(
+        &mut self,
+        history: workspace::ItemNavHistory,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(history) = &mut self.nav_history {
+            history.push::<()>(None, None, cx);
+        }
+    }
+
+    fn can_move_to_window(&self) -> bool {
+        true
+    }
+
+    fn move_to_window(
+        &mut self,
+        _: Option<workspace::WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        self.remade_in(window, cx)
+    }
+
     fn tab_extra_context_menu_actions(
         &self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<(SharedString, Box<dyn gpui::Action>)> {
-        if self.subagent.is_some() || self.is_outside(cx) {
+        if self.subagent.is_some() {
             return Vec::new();
         }
         let move_action: (SharedString, Box<dyn gpui::Action>) = if self.docked {
@@ -3610,6 +3749,9 @@ impl Item for ChatView {
         } else {
             (t!("Move to Side Panel"), Box::new(MoveChatToPanel))
         };
+        if self.is_outside(cx) {
+            return vec![move_action];
+        }
         vec![(t!("Rename"), Box::new(RenameChat)), move_action]
     }
 
@@ -3625,10 +3767,13 @@ impl Item for ChatView {
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
         let kind = self.session.read(cx).kind();
-        let kind = if self.subagent.is_some() {
-            t!("Subagent")
+        let kind = if let Some(subagent) = &self.subagent {
+            match self.subagent_model(&subagent.id, subagent.asked_model.as_deref(), cx) {
+                Some(model) => format!("{} · {model}", t!("Subagent")).into(),
+                None => t!("Subagent"),
+            }
         } else if self.is_outside(cx) {
-            t!("{agent}, outside Crab", agent = kind.label())
+            t!("{agent}, running outside", agent = kind.label())
         } else {
             kind.label().into()
         };
@@ -3645,7 +3790,7 @@ impl Item for ChatView {
 
     fn handle_drop(
         &self,
-        active_pane: &workspace::Pane,
+        _: &workspace::Pane,
         dropped: &dyn std::any::Any,
         window: &mut Window,
         cx: &mut App,
@@ -3653,12 +3798,12 @@ impl Item for ChatView {
         if self.subagent.is_some() {
             return false;
         }
+        // The chat panel is no place to open a file in, so there the whole chat takes it.
+        if !self.is_over_composer(window.mouse_position()) && !self.is_in_chat_panel(cx) {
+            return false;
+        }
         let paths = self.dropped_paths(dropped, cx);
-        let has_image = paths
-            .iter()
-            .any(|path| attachments::is_attachable_image(path));
-        // Drops on a pane edge split the pane, unless they carry an image to attach.
-        if paths.is_empty() || (active_pane.drag_split_direction().is_some() && !has_image) {
+        if paths.is_empty() {
             return false;
         }
         // The pane calls this while it is already updating the chat.
@@ -3670,12 +3815,15 @@ impl Item for ChatView {
         true
     }
 
-    fn claims_drop(&self, dragged: &dyn std::any::Any, cx: &App) -> bool {
+    fn claims_drop(
+        &self,
+        dragged: &dyn std::any::Any,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> bool {
         self.subagent.is_none()
-            && self
-                .dropped_paths(dragged, cx)
-                .iter()
-                .any(|path| attachments::is_attachable_image(path))
+            && self.is_over_composer(position)
+            && !self.dropped_paths(dragged, cx).is_empty()
     }
 
     fn as_searchable(
@@ -3744,6 +3892,71 @@ mod tests {
         view.read_with(cx, |view, cx| {
             view.completion_names(cx)
         })
+    }
+
+    #[gpui::test]
+    async fn the_details_of_a_chat_open_beside_it(cx: &mut TestAppContext) {
+        struct Shown;
+        impl Render for Shown {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().debug_selector(|| "shown-details".into()).size_full()
+            }
+        }
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+            cx.set_global(crate::ChatDetails(|_, _, _, cx| Some(cx.new(|_| Shown).into())));
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        crate::session::tests::feed_subagent(&session, cx);
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(session, store, project, WeakEntity::new_invalid(), window, cx)
+        });
+        let resize = |width: f32, cx: &mut VisualTestContext| {
+            cx.simulate_resize(gpui::size(px(width), px(800.)));
+            cx.run_until_parked();
+            // The chat is laid out at the width measured in the frame before.
+            chat.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let button = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(button, gpui::Modifiers::none());
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+        resize(1200., cx);
+        click("agent-chat-details-button", cx);
+        assert!(cx.debug_bounds("shown-details").is_some());
+        let width = |chat: &Entity<ChatView>, cx: &mut VisualTestContext| {
+            chat.read_with(cx, |chat, _| chat.details_width_for_test())
+        };
+        let before = width(&chat, cx);
+        let grip = cx
+            .debug_bounds("agent-chat-details-resize")
+            .expect("its edge")
+            .center();
+        let left = grip - gpui::point(px(100.), px(0.));
+        cx.simulate_mouse_down(grip, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(left, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(left, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(grip, None, gpui::Modifiers::none());
+        assert_eq!(width(&chat, cx), before + 100.);
+
+        resize(500., cx);
+        assert_eq!(width(&chat, cx), 500., "no room for both");
+        assert!(cx.debug_bounds("agent-chat-details-resize").is_none());
+        resize(1200., cx);
+        assert_eq!(width(&chat, cx), before + 100.);
+
+        click("agent-chat-details-button", cx);
+        assert!(cx.debug_bounds("shown-details").is_none());
     }
 
     #[gpui::test]
@@ -3819,6 +4032,29 @@ mod tests {
             "moving to a tab twice reuses the subagent tab"
         );
         assert!(chat.read_with(cx, |chat, _| chat.side_pane_content().is_none()));
+
+        let active = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.active_item(cx).expect("a tab").item_id()
+            })
+        };
+        let subagent_tab = active(cx);
+        assert_ne!(subagent_tab, chat.entity_id());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.go_back(workspace.active_pane().downgrade(), window, cx)
+            })
+            .await
+            .expect("goes back");
+        assert_eq!(active(cx), chat.entity_id());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.go_forward(workspace.active_pane().downgrade(), window, cx)
+            })
+            .await
+            .expect("goes forward");
+        assert_eq!(active(cx), subagent_tab);
+
         let subagent_view = workspace
             .read_with(cx, |workspace, cx| {
                 workspace
@@ -3958,6 +4194,67 @@ mod tests {
             chat.list.bounds_for_item(0).map(|bounds| bounds.size.height)
         });
         assert!(turn_height.is_some_and(|height| height >= px(384.)), "{turn_height:?}");
+    }
+
+    #[gpui::test]
+    async fn a_chat_says_its_folder_worktree_and_branch(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let root = std::path::Path::new("/root/app");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(root, serde_json::json!({ ".git": {}, "main.rs": "" }))
+            .await;
+        fs.set_branch_name(&root.join(".git"), Some("feat/one"));
+        let project = project::Project::test(fs.clone(), [root], cx).await;
+        cx.run_until_parked();
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, root.to_path_buf(), cx)
+        });
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(
+                session.clone(),
+                store.clone(),
+                project.clone(),
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        let place = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            chat.read_with(cx, |chat, cx| {
+                let place = chat.place(cx);
+                (
+                    place.folder,
+                    place.worktree.map(|(name, _)| name.to_string()),
+                    place.branch.map(|branch| branch.to_string()),
+                )
+            })
+        };
+        let expected = |worktree: &str, branch: &str| {
+            (root.to_path_buf(), Some(worktree.into()), Some(branch.into()))
+        };
+        assert_eq!(place(cx), expected("main", "feat/one"));
+
+        fs.set_branch_name(&root.join(".git"), Some("fix/two"));
+        assert_eq!(place(cx), expected("main", "fix/two"));
+
+        session.update(cx, |session, cx| {
+            session.update_metadata(
+                |metadata| {
+                    metadata.project_root = Some(root.to_path_buf());
+                    metadata.cwd = root.join("worktrees/calm-crab/app");
+                    metadata.branch = Some("calm-crab".into());
+                },
+                cx,
+            )
+        });
+        assert_eq!(place(cx), expected("calm-crab", "calm-crab"));
     }
 
     #[gpui::test]
@@ -4490,6 +4787,172 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn a_side_question_stays_out_of_the_chat(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        bind_composer_keys(cx);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(
+                session.clone(),
+                store.clone(),
+                project,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.composer.focus_handle(cx), cx)
+        });
+        let send = |text: &str, cx: &mut VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                view.set_draft(text.into(), window, cx);
+                view.send_for_test(window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let answered = |expected: &[&str], cx: &mut VisualTestContext| {
+            run_until(cx, |cx| {
+                view.read_with(cx, |view, cx| view.side_answers_for_test(cx) == expected)
+            })
+        };
+
+        cx.simulate_input("why /bt");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(composer_text(&view, cx), "/btw why");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| view.send_for_test(window, cx));
+        cx.run_until_parked();
+        assert_eq!(composer_text(&view, cx), "");
+        assert!(cx.debug_bounds("agent-side-questions").is_some(), "a new chat shows it too");
+        answered(&["chat none, unsaved, 0 earlier"], cx);
+        send("/btw scenario:side-error", cx);
+        run_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.side_answers_for_test(cx)
+                    .last()
+                    .is_some_and(|answer| answer.contains("no side questions here"))
+            })
+        });
+        session.read_with(cx, |session, _| assert!(session.entries().is_empty()));
+        let close = cx.debug_bounds("agent-side-questions-close").expect("a close button");
+        cx.simulate_click(close.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-side-questions").is_none());
+
+        send("scenario:interrupt", cx);
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| {
+                session.is_working() && session.metadata().native_session_id.is_some()
+            })
+        });
+        let said = session.read_with(cx, |session, _| session.entries().len());
+        let id = session
+            .read_with(cx, |session, _| session.metadata().native_session_id.clone())
+            .expect("the agent named its session");
+        send("/btw and now?", cx);
+        let first = format!("chat {id}, unsaved, 0 earlier");
+        answered(&[&first], cx);
+        send("/btw and then?", cx);
+        answered(&[&first, &format!("chat {id}, unsaved, 1 earlier")], cx);
+        session.read_with(cx, |session, _| {
+            assert!(session.is_working());
+            assert!(session.queue().is_empty());
+            assert_eq!(session.entries().len(), said);
+        });
+        send("/btw", cx);
+        assert_eq!(composer_text(&view, cx), "/btw", "it waits for a question");
+
+        send("/login keep these words", cx);
+        assert_eq!(composer_text(&view, cx), "/login keep these words");
+        send("/rename Better name", cx);
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.metadata().title, "Better name");
+            assert_eq!(session.entries().len(), said);
+        });
+        send("/permissions", cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.model_picker.is_deployed());
+            assert!(!view.picker_opens_at_permissions.get(), "the picker took it");
+        });
+        send("/context", cx);
+        view.read_with(cx, |view, _| assert!(view.context_card.is_deployed()));
+        session.update(cx, |session, cx| session.stop(cx));
+        run_until(cx, |cx| session.read_with(cx, |session, _| !session.is_working()));
+
+        send("scenario:happy", cx);
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, cx| {
+                !session.is_working() && session.last_reply(cx).is_some()
+            })
+        });
+        send("/copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            session.read_with(cx, |session, cx| session.last_reply(cx))
+        );
+
+        let click = |name: &'static str, cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        // Out of the way of the clicks.
+        view.update(cx, |view, cx| {
+            view.model_picker.hide(cx);
+            view.context_card.hide(cx);
+        });
+        send("/plan", cx);
+        assert!(session.read_with(cx, |session, _| session.is_planning()));
+        click("agent-planning", cx);
+        assert!(!session.read_with(cx, |session, _| session.is_planning()));
+
+        send("/memory", cx);
+        assert!(cx.debug_bounds("agent-memory").is_some());
+        click("agent-command-card-close", cx);
+        assert!(cx.debug_bounds("agent-memory").is_none());
+
+        let (newest, kept) = session.read_with(cx, |session, _| {
+            let points = session.rewind_points();
+            (points[0].0, session.entries().len())
+        });
+        assert!(kept > newest);
+        send("/rewind", cx);
+        view.update(cx, |view, cx| {
+            view.choose_rewind(newest, "scenario:happy".into(), cx)
+        });
+        run_until(cx, |cx| view.read_with(cx, |view, _| view.knows_files_to_rewind_for_test()));
+        click("agent-rewind-both", cx);
+        run_until(cx, |cx| view.read_with(cx, |view, _| view.command_card.is_none()));
+        assert_eq!(composer_text(&view, cx), "scenario:happy");
+        assert!(cx.debug_bounds("agent-rewind").is_none());
+        assert_eq!(session.read_with(cx, |session, _| session.entries().len()), newest);
+
+        send("/remote-control My name", cx);
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| session.remote_control().web_id().is_some())
+        });
+        assert!(cx.debug_bounds("agent-remote-control-open").is_some());
+        click("agent-remote-control-off", cx);
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| session.remote_control().web_id().is_none())
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-remote-control").is_none());
+        send("/rc off", cx);
+        assert_eq!(composer_text(&view, cx), "");
+    }
+
+    #[gpui::test]
     async fn slash_menu_inserts_agent_commands_and_runs_crab_commands(cx: &mut TestAppContext) {
         cx.update(|cx| {
             workspace::AppState::test(cx);
@@ -4525,8 +4988,11 @@ mod tests {
                     .is_some_and(|catalog| catalog.loaded)
             })
         });
-        assert_eq!(matches(&view, cx), ["review", "resume"]);
-        cx.simulate_keystrokes("down down enter");
+        assert_eq!(
+            matches(&view, cx),
+            ["review", "resume", "rename", "remote-control", "rewind"]
+        );
+        cx.simulate_keystrokes("down down down down down enter");
         assert_eq!(composer_text(&view, cx), "/review ");
         let shown = view.update(cx, |view, cx| {
             view.composer.update(cx, |editor, cx| editor.display_text(cx))
@@ -4548,8 +5014,9 @@ mod tests {
 
         cx.simulate_input("/");
         let names = matches(&view, cx);
-        assert!(!names.contains(&"usage".to_string()));
-        assert_eq!(names.iter().filter(|name| *name == "model").count(), 1);
+        for command in ["usage", "model"] {
+            assert_eq!(names.iter().filter(|name| *name == command).count(), 1, "{command}");
+        }
         cx.simulate_keystrokes("escape");
         cx.simulate_input("usage now");
         cx.simulate_keystrokes("enter");

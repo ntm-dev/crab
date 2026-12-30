@@ -1320,6 +1320,96 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn a_workflow_and_a_live_view_move_whole_to_a_window_of_their_own(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::chat_live::ChatLiveView;
+        use agent_chat::ActivityFeed;
+        use workspace::Workspace;
+
+        init(cx);
+        cx.update(|cx| workspace::AppState::test(cx));
+        let diagram = runnable();
+        let id = diagram.id.clone();
+        let (directory, _) = saved(&diagram);
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) = cx
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let open = |cx: &mut VisualTestContext| {
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let store = orchestrator::DiagramStore::new(directory.path().to_path_buf());
+                    crate::open_diagram(workspace, &id, store, window, cx)
+                })
+                .expect("the diagram opens");
+            cx.run_until_parked();
+        };
+        open(cx);
+        let view = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<DiagramView>(cx)
+                .next()
+                .expect("the tab is open")
+        });
+        let live = workspace.update_in(cx, |workspace, window, cx| {
+            let feed = cx.new(|_| ActivityFeed::of_agents(Vec::new()));
+            let handle = workspace.weak_handle();
+            let live = cx.new(|cx| ChatLiveView::new(feed, handle, cx));
+            workspace.add_item_to_active_pane(Box::new(live.clone()), None, true, window, cx);
+            live
+        });
+        view.update(cx, |view, cx| {
+            view.edit(|diagram| diagram.add_node("Not saved yet", 0., 400.), cx)
+        });
+        let items = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.items(cx).map(|item| item.item_id()).collect::<Vec<_>>()
+            })
+        };
+        let moving: [Box<dyn workspace::ItemHandle>; 2] =
+            [Box::new(view.clone()), Box::new(live)];
+        for item in moving {
+            let item_id = item.item_id();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let pane = workspace.active_pane().clone();
+                workspace.open_item_in_auxiliary_window(item, pane, true, window, cx)
+            });
+            cx.run_until_parked();
+            assert!(!items(&workspace, cx).contains(&item_id));
+            let (window, other) = workspace
+                .read_with(cx, |workspace, cx| workspace.auxiliary_workspaces(cx))
+                .remove(0);
+            assert_eq!(items(&other, cx), [item_id]);
+            if item_id == view.entity_id() {
+                open(cx);
+                assert!(
+                    !items(&workspace, cx).contains(&item_id),
+                    "opening it goes to its window instead of opening it twice"
+                );
+                assert_eq!(
+                    view.read_with(cx, |view, _| view.workspace.clone()),
+                    Some(other.downgrade())
+                );
+            }
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(Box::new(workspace::CloseWindow), cx)
+                })
+                .expect("the window is open");
+            cx.run_until_parked();
+            assert!(items(&workspace, cx).contains(&item_id));
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.workspace.clone()),
+            Some(workspace.downgrade())
+        );
+        assert!(view.read_with(cx, |view, _| {
+            view.diagram.nodes.iter().any(|node| node.title == "Not saved yet")
+        }));
+    }
+
+    #[gpui::test]
     async fn a_diagram_opened_in_the_app_offers_the_agents_enabled_in_agent_chat(
         cx: &mut TestAppContext,
     ) {

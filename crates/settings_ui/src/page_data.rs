@@ -7772,7 +7772,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn chat_section() -> [SettingsPageItem; 12] {
+    fn chat_section() -> [SettingsPageItem; 13] {
         [
             SettingsPageItem::SectionHeader(n!("Chat")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -7970,6 +7970,30 @@ fn agent_chat_page() -> SettingsPage {
                             .agent_chat
                             .get_or_insert_default()
                             .show_outside_sessions = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Show Cloud Sessions"),
+                description: n!(
+                    "List the Claude Code sessions of your account that have a page on claude.ai, such as those that run in the cloud, with the chats of their project. You can open one on the web or in a terminal, and archive it."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.show_cloud_sessions"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .show_cloud_sessions
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .show_cloud_sessions = value;
                     },
                 }),
                 metadata: None,

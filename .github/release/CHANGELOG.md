@@ -11,8 +11,41 @@ All notable user-facing changes to Crab are listed here, newest first.
 - Workflows can be imported from TOML, and earlier runs can be opened again from the run history.
 - Each node of a run has an **Activity** tab: every tool its agent used with its time, input and output, the MCP calls on their own, the files it created or edited, its artifacts and its subagents. Crab records this itself, so it does not depend on what the agent keeps. Chats from before this version lack the output of Claude Code's tools and the times.
 - A workflow whose agent runs out of usage or loses its connection is paused, not failed, and says why. It goes on in the same chats by itself when the limit resets or the service is back, also after Crab was closed, or when you click **Continue**. Turn off **Continue Paused Workflows** in the Agent Chat settings (`resume_paused_workflows`) to always decide yourself.
-- Turn on **Show Sessions Outside Crab** in the Agent Chat settings (`show_outside_sessions`) to see the Claude Code sessions that run in a terminal or in the background, and the OpenCode 2 sessions that are at work, under a heading of their own in the chat list. Click one to read along. Send it a message to continue it in Crab: Crab first tells you what the session is doing and asks before it ends it there.
-- Watch a chat live: right-click it in the list and choose **Watch Live**, or click **Watch live** over its message box. A tab draws the chat's agent and each subagent it starts as nodes, while they work; click one to see what it does.
+- Turn on **Show Sessions Outside Crab** in the **…** menu of the chat list, by a right click beside the chats, or in the Agent Chat settings (`show_outside_sessions`) to see the Claude Code sessions that run in a terminal or in the background, and the OpenCode 2 sessions that are at work, under a heading of their own in the chat list. Click one to read along. Send it a message to continue it in Crab: Crab first tells you what the session is doing and asks before it ends it there.
+- Watch a chat live: right-click it in the list and choose **Watch Live**, or click **Watch live** under its message box. A tab draws the chat's agent and each subagent it starts as nodes, while they work; click one to see what it does.
+- The subagents at work in a chat are listed over its message box with what each is doing; click one to read along beside the chat. A Claude Code session outside Crab shows its subagents too, and **Watch live** works for it.
+- The marks at the left edge of a chat stand in the middle of the whole chat and, when there is room, say when each message was sent.
+- Your messages in a chat have a color of their own and the same text size as the replies, and the notes over the message box are joined to it.
+- How much of the context and of your plan is used is shown as a bar in five parts. It turns yellow from 75% and red from 90%.
+- A chat, a workflow and a **Watch Live** tab can be moved to a window of their own: right-click the tab and choose **Move into New Window**. A chat takes along what you were writing. Close the window to bring its tabs back.
+- The row under a chat's message box says in which folder, worktree and branch the chat works.
+- Click the context bar of a Claude Code chat to see what fills its context: messages, tools, skills, memory files and the rest, each with its tokens, and lists of the MCP tools, skills and memory files. The size at which chats are compacted can be chosen there too.
+- Files dropped on the message box of a chat are added to the message. Dropped anywhere else on a chat in the editor area, they open as usual.
+- Chats always open in a tab of the editor area, also after you moved one to the side panel. One that is open in the side panel stays there.
+- Right-click a session that runs outside Crab in the chat list to open it in a tab or in the side panel, watch it live, fork it or copy its ID. A chat that shows such a session can be moved to the side panel, and says how much of its context is used when it is one of Claude Code. While such a session works, it has the same spinner as your other chats.
+- Turn on **Show Cloud Sessions** in the **…** menu of the chat list, or in the Agent Chat settings (`show_cloud_sessions`), to see the Claude Code sessions of your account that have a page on claude.ai: those that run in the cloud and those with Remote Control on. Click one to open it on the web, or right-click it to open it in a terminal or archive it.
+- The chat list has a filter: show only the chats that work, need your input or are archived, those of one agent, or those of all projects.
+- Right-click a chat to stop its agent, end its session or archive the chat. A session outside Crab can be ended there too; Crab asks first.
+- **Open in Terminal** in a chat's menu goes on with a Claude Code chat in Claude Code's own app, in Crab's terminal. When you exit it there, what was said is added to the chat in Crab. **Show Terminal** goes to the terminal of Crab a session outside its chats runs in. **Open in Web** opens the page of a session that has one.
+- Type `/btw` and a question in a Claude Code chat to ask something on the side, also while the agent works or in a session outside Crab. The answer shows over the message box and does not become a part of the chat.
+- `/remote-control` in a Claude Code chat lets you go on with it on claude.ai and in the Claude app, signed in to the same account, while Crab is open. What is written and answered there shows in Crab too. It stays on until you turn it off, end the session or close Crab.
+- `/plan` has Claude Code plan first and work once you approve the plan; write what to plan after it, or type it alone to turn planning on and off.
+- `/rewind` takes a Claude Code chat back to before one of your messages, with the files Claude edited since or without. It knows the messages sent from this version on.
+- `/memory` lists the files Claude Code reads at the start of every chat and opens the one you choose.
+- `/permissions`, `/context`, `/usage`, `/tasks`, `/copy`, `/rename` and `/branch` work in a Claude Code chat with Crab's own controls. A command that needs Claude Code's own app offers to open the chat in a terminal.
+- A session with Remote Control on has a mark in the chat list.
+- The details of a Claude Code subagent say which model it works with, by name and version, in a live chat, in a workflow and in the chat itself. In a live chat each subagent has the same mark as in a workflow.
+- The answer of a Claude Code subagent is shown as text when you open the subagent, not inside a tool call.
+- The model picker lists the newest Claude models first, by their names, and each one once. Its reasoning slider is half as high.
+- The chat list has a new icon in the activity bar. Pointing at an icon there always shows the name of its panel, also while the panel is open.
+- The steps, MCP calls and subagents listed for a workflow node or a live chat show how they went by the color of their icon, without a mark in front. The node picked has a tinted background instead of a second border around it.
+- The button beside **Watch live** under a chat's message box opens the details of the chat beside it: the steps its agent took with their input and output, the MCP calls, the files and artifacts, and its subagents. Drag its edge to resize it.
+- The details in a live view can be resized by dragging their edge, as in a workflow.
+- The subagents of OpenCode say which model they work with.
+- The live view of a chat has **Fit view**, **Follow live** and a mini map, as a workflow has, and its details no longer run under the scrollbar.
+- The chat list uses the text sizes and colors of the Git and Search panels, and shows as much of a chat's title as there is room for. Titles were cut after 20 characters before; those of your older chats are restored.
+- The spinner of a working chat, the Crab keymap button in the welcome page and the badge show the Crab logo instead of the one of another app.
+- Fixed the download of the speech model, which failed because its files had moved. If it fails for another reason, the message now says why.
 - The subagents a node's agent starts are drawn beside the node while the workflow runs and after, as small cards with a badge that find free room by themselves; your own nodes stay where you put them. Click one to see what it did. Those of Claude Code say how many tokens of context they hold. **Subagents** in the toolbar hides or shows them. A Claude Code node whose agent left subagents working in the background is done only once they are, so the nodes after it start from the complete result and its cost counts them.
 - The chat of a workflow node that is done says that changes from there on do not go into the workflow. Once the workflow has ended, a button there uses the new result and runs the nodes after it again.
 - Turn on **Clean Up Agent Sessions of Workflow Nodes** in the Agent Chat settings (`clean_up_agent_sessions`) to delete the copy Claude Code and OpenCode keep of the chats of finished nodes after 7 days, or with the workflow. Off by default; Crab's own copy stays.
@@ -25,6 +58,7 @@ All notable user-facing changes to Crab are listed here, newest first.
 - The Search panel shows a progress bar under its title while it searches, and the number of results and files below the search fields.
 - Language servers, and the processes they start, no longer stay behind and use memory when Crab quits, crashes or is killed.
 - The status bar changes color while a debug session is running, and the line the debugger stopped at has the yellow of VS Code. Themes can set `status_bar.debugging.background` and `status_bar.debugging.foreground`.
+- Back and Forward in the title bar return to the tabs of chats, workflows and **Watch Live**, and work while a side panel has the focus.
 - Colors that language servers provide are on by default, on top of the usual syntax colors. Set `semantic_tokens` to `off` to go back.
 - The Panda themes and the dark and light VS Code Modern and VS Code 2026 themes color more kinds of code, closer to the VS Code themes they come from.
 

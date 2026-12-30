@@ -1,8 +1,9 @@
 use super::{ChatView, ui};
 use crate::{
     AcceptCommand, AgentKind, DismissCommands, NewClaudeChat, NewCodexChat, NewOpencodeChat,
-    SelectNextCommand, SelectPreviousCommand, Send, ToggleFocus,
+    RenameChat, SelectNextCommand, SelectPreviousCommand, Send, ToggleFocus,
     chat_style::{MENU_ITEM_RADIUS, icon, ink, popover_card, selected_row},
+    session::Prompt,
     slash_commands::{
         AppCommand, CommandItem, CommandTarget, CommandToken, TokenKind, command_items,
         completion_token, filter_commands,
@@ -12,7 +13,7 @@ use agent_harness::SkillRef;
 use editor::{FoldPlaceholder, MultiBufferOffset, SelectionEffects, display_map::Crease};
 use file_icons::FileIcons;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Context, Corners, Focusable as _, FontWeight,
+    Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Context, Corners, Focusable as _, FontWeight,
     Hsla, IntoElement, ParentElement, SharedString, Styled, Window, canvas, deferred, div,
     pulsating_between, px, relative,
 };
@@ -179,7 +180,25 @@ impl ChatView {
     pub(super) fn command_items(&self, cx: &App) -> Vec<CommandItem> {
         let (kind, cwd) = self.session_kind_and_cwd(cx);
         let catalog = self.store.read(cx).commands(kind, &cwd);
-        command_items(catalog.map_or(&[], |catalog| catalog.commands.as_slice()))
+        let mut items = command_items(catalog.map_or(&[], |catalog| catalog.commands.as_slice()));
+        if kind != AgentKind::Claude {
+            items.retain(
+                |item| !matches!(item.target, CommandTarget::App(command) if command.is_claudes()),
+            );
+        }
+        items
+    }
+
+    pub(super) fn toast(&self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let message = message.into().to_string();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    Toast::new(NotificationId::unique::<ChatView>(), message).autohide(),
+                    cx,
+                )
+            })
+            .log_err();
     }
 
     fn rows(&self, cx: &App) -> Vec<Row> {
@@ -536,6 +555,22 @@ impl ChatView {
         let cwd = self.session.read(cx).metadata().cwd.clone();
         let text = match &row {
             Row::Command(CommandItem {
+                name,
+                target: CommandTarget::App(AppCommand::SideQuestion),
+                ..
+            }) => {
+                // It only counts at the start, and what is written already becomes the question.
+                self.insert_at_token(range, String::new(), window, cx);
+                let question = self.composer.read(cx).text(cx);
+                let text = format!("/{name} {}", question.trim());
+                self.composer.update(cx, |editor, cx| {
+                    editor.set_text(text, window, cx);
+                    editor.move_to_end(&Default::default(), window, cx);
+                });
+                cx.notify();
+                return;
+            }
+            Row::Command(CommandItem {
                 target: CommandTarget::App(command),
                 ..
             }) => {
@@ -637,6 +672,29 @@ impl ChatView {
             },
             AppCommand::Resume => window.dispatch_action(Box::new(ToggleFocus), cx),
             AppCommand::Stop => self.session.update(cx, |session, cx| session.stop(cx)),
+            AppCommand::SideQuestion => self.ask_beside(String::new(), window, cx),
+            AppCommand::Permissions => {
+                self.picker_opens_at_permissions.set(true);
+                self.model_picker.show(window, cx);
+            }
+            AppCommand::Context | AppCommand::Usage | AppCommand::Tasks => {
+                self.show_card(command, window, cx)
+            }
+            AppCommand::Copy => match self.session.read(cx).last_reply(cx) {
+                Some(reply) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(reply));
+                    self.toast(t!("Copied the last reply."), cx);
+                }
+                None => self.toast(t!("There is no reply to copy yet."), cx),
+            },
+            AppCommand::Rename => self.rename_chat(&RenameChat, window, cx),
+            AppCommand::Branch => self.fork_chat(window, cx),
+            AppCommand::RemoteControl => self.run_remote_control("", cx),
+            AppCommand::Plan => self.session.update(cx, |session, cx| {
+                session.set_planning(!session.is_planning(), cx)
+            }),
+            AppCommand::Rewind => self.show_rewind(cx),
+            AppCommand::Memory => self.show_memory(cx),
             AppCommand::Notes => {
                 let root = self.session.read(cx).metadata().cwd.clone();
                 let directory = crate::note_blocks::notes_directory();
@@ -673,7 +731,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((name, _)) = agent_harness::leading_command(text) else {
+        let Some((name, arguments)) = agent_harness::leading_command(text) else {
             return false;
         };
         if self.session.read(cx).kind() != AgentKind::Claude
@@ -685,27 +743,128 @@ impl ChatView {
         {
             return false;
         }
-        match name {
-            "clear" => self.run_app_command(AppCommand::New, window, cx),
-            "model" | "effort" | "fast" => self.run_app_command(AppCommand::Model, window, cx),
-            "resume" => self.run_app_command(AppCommand::Resume, window, cx),
-            _ => {
-                let message = t!(
-                    "/{name} only works in Claude Code in the terminal.",
-                    name = name
-                )
-                .to_string();
-                self.workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.show_toast(
-                            Toast::new(NotificationId::unique::<ChatView>(), message).autohide(),
-                            cx,
-                        )
-                    })
-                    .log_err();
+        let command = match name {
+            "clear" => Some(AppCommand::New),
+            "model" | "effort" | "fast" => Some(AppCommand::Model),
+            "resume" => Some(AppCommand::Resume),
+            "permissions" => Some(AppCommand::Permissions),
+            "context" => Some(AppCommand::Context),
+            "usage" | "cost" | "stats" => Some(AppCommand::Usage),
+            "tasks" | "bashes" => Some(AppCommand::Tasks),
+            "copy" => Some(AppCommand::Copy),
+            "rename" if arguments.is_empty() => Some(AppCommand::Rename),
+            "branch" => Some(AppCommand::Branch),
+            "memory" => Some(AppCommand::Memory),
+            "rewind" => Some(AppCommand::Rewind),
+            "plan" if arguments.is_empty() => Some(AppCommand::Plan),
+            _ => None,
+        };
+        match command {
+            None if matches!(name, "remote-control" | "rc") => {
+                self.run_remote_control(arguments, cx)
+            }
+            // What comes after it is what to plan.
+            None if name == "plan" => {
+                let prompt = Prompt {
+                    text: arguments.to_owned(),
+                    attachments: std::mem::take(&mut self.attachments),
+                    skills: std::mem::take(&mut self.composer_skills),
+                };
+                self.session.update(cx, |session, cx| {
+                    session.set_planning(true, cx);
+                    session.send_message(prompt, cx);
+                });
+                self.glide_to_bottom(cx);
+            }
+            Some(command) => self.run_app_command(command, window, cx),
+            None if name == "rename" => {
+                let id = self.session.read(cx).metadata().id.clone();
+                self.store.update(cx, |store, cx| {
+                    store.rename_session(&id, arguments.to_owned(), cx)
+                });
+            }
+            None => {
+                // What was written after the command would be lost otherwise.
+                if !arguments.is_empty() {
+                    self.composer.update(cx, |editor, cx| {
+                        editor.set_text(text, window, cx);
+                        editor.move_to_end(&Default::default(), window, cx);
+                    });
+                }
+                self.offer_terminal(name, cx);
             }
         }
         true
+    }
+
+    /// Opens the card under the message box that shows what `command` would print.
+    fn show_card(&mut self, command: AppCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        if session.entries().is_empty() {
+            self.toast(
+                t!("Send a message first. This is shown under the message box from then on."),
+                cx,
+            );
+            return;
+        }
+        match command {
+            AppCommand::Context => self.context_card.show(window, cx),
+            AppCommand::Tasks if session.background_tasks().is_empty() => {
+                self.toast(t!("Nothing is running in the background."), cx)
+            }
+            AppCommand::Tasks => self.tasks_card.show(window, cx),
+            _ => self.usage_card.show(window, cx),
+        }
+    }
+
+    fn fork_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.session.read(cx).metadata().id.clone();
+        let forking = self
+            .store
+            .update(cx, |store, cx| store.fork_session(&id, false, cx));
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| match forking.await {
+            Ok(session) => {
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        crate::agent_panel::open_chat(workspace, session, window, cx)
+                    })
+                    .log_err();
+            }
+            Err(error) => {
+                this.update(cx, |this, cx| this.toast(format!("{error:#}"), cx))
+                    .log_err();
+            }
+        })
+        .detach();
+    }
+
+    /// Says that `command` needs a terminal, with a button that goes on with the chat in one.
+    fn offer_terminal(&self, command: &str, cx: &mut Context<Self>) {
+        let message = t!(
+            "/{name} only works in Claude Code in the terminal.",
+            name = command
+        )
+        .to_string();
+        let mut toast = Toast::new(NotificationId::unique::<ChatView>(), message).autohide();
+        let metadata = self.session.read(cx).metadata();
+        if metadata.native_session_id.is_some() {
+            let (id, workspace) = (metadata.id.clone(), self.workspace.clone());
+            toast = toast.on_click(t!("Open in Terminal").to_string(), move |window, cx| {
+                let (id, workspace) = (id.clone(), workspace.clone());
+                // The click comes while the workspace shows the message.
+                window.defer(cx, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            crate::terminal_chats::open_own(workspace, &id, window, cx)
+                        })
+                        .log_err();
+                });
+            });
+        }
+        self.workspace
+            .update(cx, |workspace, cx| workspace.show_toast(toast, cx))
+            .log_err();
     }
 
     pub(super) fn render_command_menu(&self, cx: &Context<Self>) -> AnyElement {

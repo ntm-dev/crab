@@ -4,41 +4,53 @@
 //! nothing on it can be moved or changed, and it is not one of the saved diagrams.
 
 use crate::{
-    activity::{ActivityPanel, AgentPicked, Scope, state_label, state_mark},
+    activity::{ActivityPanel, AgentPicked, Scope, state_icon, state_label},
     chrome,
     edge_paths::{EdgePathCache, auto_place, edge_shapes},
-    geometry::{Point, Rect, Size, fit, node_at, zoom_at},
+    follow::framing,
+    geometry::{Point, Rect, Size, bounds_of_rects, fit, node_at, node_rect, zoom_at},
     history::text_box_up_to,
     interaction::{Pan, pinch_zoom_factor, scroll_zoom_factor, scrolled},
+    minimap::{MapNode, MinimapState, MinimapView},
     results::format_duration,
     run::{NodeRun, context_label},
-    style::{CONTROL_SEPARATOR_WIDTH, INSPECTOR_PADDING, Palette, SIDEBAR_WIDTH},
+    style::{
+        CONTROL_SEPARATOR_WIDTH, CONTROLS_MARGIN, INSPECTOR_PADDING, NodeText, Palette,
+    },
+    toolbar::{
+        SIDEBAR_SCROLL_ROOM, Sidebar, fit_view_button, follow_button, sidebar_grip, toolbar_box,
+    },
     view::{
         Motion, NodeBadge, NodeCard, NodeStatus, node_cards, paint_dots, paint_edges,
-        paint_running_borders, render_card, render_controls,
+        paint_running_borders, render_card, render_card_badges, render_controls,
     },
 };
 use agent_chat::{ActivityFeed, AgentActivity, AgentState, OpenChatLive, ToolStatus};
 use gpui::{
-    Bounds, CursorStyle, DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    AnyView, Bounds, CursorStyle, DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, ScrollHandle,
-    ScrollWheelEvent, Subscription, WeakEntity, canvas,
+    ScrollWheelEvent, Subscription, Task, WeakEntity, canvas,
 };
 use i18n::t;
+use language::LanguageRegistry;
 use orchestrator::{Diagram, Edge, Node};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 use ui::prelude::*;
+use util::truncate_and_trailoff;
 use workspace::{
-    Workspace,
+    ItemNavHistory, Workspace, WorkspaceId,
     item::{Item, ItemEvent},
 };
+
+/// How much of the chat's title its tab shows; the tooltip has all of it.
+const TAB_TITLE_CHARS: usize = 28;
 
 /// The node of the chat's own agent; the others go by the tool call that started them.
 const ROOT: &str = "chat";
 /// The tallest an agent's request gets before it scrolls, in pixels: its steps matter more.
 const TASK_MAX_HEIGHT: f32 = 110.;
-/// How far the ring of the picked node is from its card, in pixels.
-const PICKED_RING_GAP: f32 = 4.;
+/// How much of the selection's color is in the background of the picked node.
+const PICKED_TINT: f32 = 0.18;
 
 /// Opens the live view of the chat `action` names, or shows the one open already.
 pub(crate) fn open(
@@ -47,11 +59,11 @@ pub(crate) fn open(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let open = workspace
-        .items_of_type::<ChatLiveView>(cx)
-        .find(|view| view.read(cx).feed.read(cx).chat() == action.chat);
+    let open = workspace.find_item_in_windows::<ChatLiveView>(cx, |view, cx| {
+        view.feed.read(cx).chat() == action.chat
+    });
     if let Some(view) = open {
-        workspace.activate_item(&view, true, true, window, cx);
+        workspace.activate_item_in_windows(&view, window, cx);
         return;
     }
     let handle = workspace.weak_handle();
@@ -70,13 +82,19 @@ pub(crate) struct ChatLiveView {
     panel: Entity<ActivityPanel>,
     selected: String,
     workspace: WeakEntity<Workspace>,
+    nav_history: Option<ItemNavHistory>,
     focus_handle: FocusHandle,
     pan: Option<Pan>,
     /// Whether the viewport was moved by hand: until then every agent is kept in sight.
     moved: bool,
+    /// Whether the view goes to the agents at work each time another one starts.
+    following: bool,
+    /// The agents at work the view last went to.
+    followed: Vec<String>,
+    minimap: MinimapState,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     edge_paths: EdgePathCache,
-    sidebar_scroll: ScrollHandle,
+    sidebar: Sidebar,
     task_scroll: ScrollHandle,
     _changes: Subscription,
     _picks: Subscription,
@@ -141,24 +159,129 @@ pub(crate) fn node_run(agent: &AgentActivity) -> NodeRun {
     NodeRun { status, badges }
 }
 
-/// The ring around the card at `bounds` of the agent picked: the border of the card says how the
-/// agent is doing.
-pub(crate) fn picked_ring(bounds: &Rect, palette: &Palette) -> Div {
-    div()
-        .absolute()
-        .left(px(bounds.origin.x - PICKED_RING_GAP))
-        .top(px(bounds.origin.y - PICKED_RING_GAP))
-        .w(px(bounds.size.width + 2. * PICKED_RING_GAP))
-        .h(px(bounds.size.height + 2. * PICKED_RING_GAP))
-        .rounded_md()
-        .border_1()
-        .border_color(palette.edge_selected)
+/// The background of the card of the agent picked: its border says how the agent is doing.
+pub(crate) fn picked_background(palette: &Palette) -> Hsla {
+    palette
+        .node_background
+        .blend(palette.edge_selected.opacity(PICKED_TINT))
 }
 
-/// What `agent` is, was asked and, in `panel`, did, for a sidebar.
+/// What a chat did, for the side of the chat itself (see [`agent_chat::ChatDetails`]): that of
+/// its own agent, or of the subagent picked in the list of them.
+struct ChatDetailsView {
+    feed: Entity<ActivityFeed>,
+    panel: Entity<ActivityPanel>,
+    /// The tool call that started the subagent shown; `None` for the chat's own agent.
+    picked: Option<SharedString>,
+    scroll: ScrollHandle,
+    task_scroll: ScrollHandle,
+    _changes: Subscription,
+    _picks: Subscription,
+}
+
+pub(crate) fn chat_details(
+    languages: Arc<LanguageRegistry>,
+    chat: &str,
+    workspace: WeakEntity<Workspace>,
+    cx: &mut App,
+) -> Option<AnyView> {
+    let feed = agent_chat::chat_activity(languages, chat, cx)?;
+    Some(cx.new(|cx| ChatDetailsView::new(feed, workspace, cx)).into())
+}
+
+impl ChatDetailsView {
+    fn new(
+        feed: Entity<ActivityFeed>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let panel = cx.new(|cx| {
+            ActivityPanel::new(feed.clone(), Scope::Agent(None), false, workspace, cx)
+        });
+        Self {
+            _changes: cx.observe(&feed, |_, _, cx| cx.notify()),
+            _picks: cx.subscribe(&panel, |view, _, AgentPicked(id), cx| {
+                view.pick(Some(id.clone()), cx)
+            }),
+            feed,
+            panel,
+            picked: None,
+            scroll: ScrollHandle::new(),
+            task_scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn pick(&mut self, agent: Option<SharedString>, cx: &mut Context<Self>) {
+        self.panel.update(cx, |panel, cx| {
+            panel.set_scope(Scope::Agent(agent.clone()), cx)
+        });
+        self.picked = agent;
+        self.scroll.set_offset(Default::default());
+        self.task_scroll.set_offset(Default::default());
+        cx.notify();
+    }
+}
+
+impl Render for ChatDetailsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::from_theme(cx);
+        let root = v_flex()
+            .debug_selector(|| "chat-details".into())
+            .size_full()
+            .bg(palette.controls_background);
+        let agents = self.feed.read(cx).agents().clone();
+        let agent = agents
+            .iter()
+            .find(|agent| agent.id == self.picked)
+            .or(agents.first());
+        let Some(agent) = agent else {
+            // It says why there is nothing yet.
+            return root.p(px(INSPECTOR_PADDING)).child(self.panel.clone());
+        };
+        let back = agent.id.is_some().then(|| {
+            h_flex()
+                .flex_none()
+                .px(px(INSPECTOR_PADDING))
+                .pt(px(INSPECTOR_PADDING))
+                .child(
+                    div().debug_selector(|| "chat-details-back".into()).child(
+                        Button::new("chat-details-back", t!("Back"))
+                            .label_size(LabelSize::Small)
+                            .size(ButtonSize::Compact)
+                            .start_icon(Icon::new(IconName::ArrowLeft).size(IconSize::Small))
+                            .on_click(cx.listener(|view, _, _, cx| view.pick(None, cx))),
+                    ),
+                )
+        });
+        let content = render_agent(
+            agent,
+            None,
+            &self.panel,
+            &self.task_scroll,
+            &palette,
+            window,
+            cx,
+        );
+        let content = div()
+            .id("chat-details-body")
+            .pr(px(SIDEBAR_SCROLL_ROOM))
+            .child(content);
+        root.children(back)
+            .child(div().flex_1().min_h_0().child(chrome::scrolled(
+                "chat-details-scrollbar",
+                content,
+                &self.scroll,
+                window,
+                cx,
+            )))
+    }
+}
+
+/// What `agent` is, was asked and, in `panel`, did, for a sidebar. `open_chat` opens the chat it
+/// is of, where that is not in sight.
 pub(crate) fn render_agent(
     agent: &AgentActivity,
-    open_chat: Button,
+    open_chat: Option<Button>,
     panel: &Entity<ActivityPanel>,
     task_scroll: &ScrollHandle,
     palette: &Palette,
@@ -174,12 +297,14 @@ pub(crate) fn render_agent(
         about.push(format_duration(ended_at.saturating_sub(started_at)));
     }
     about.extend(agent.tokens.map(|tokens| context_label(tokens).to_string()));
-    let open_chat = div().debug_selector(|| "chat-live-open-chat".into()).child(
-        open_chat
-            .label_size(LabelSize::Small)
-            .size(ButtonSize::Compact)
-            .start_icon(Icon::new(IconName::Chat).size(IconSize::Small)),
-    );
+    let open_chat = open_chat.map(|open_chat| {
+        div().debug_selector(|| "chat-live-open-chat".into()).child(
+            open_chat
+                .label_size(LabelSize::Small)
+                .size(ButtonSize::Compact)
+                .start_icon(Icon::new(IconName::Chat).size(IconSize::Small)),
+        )
+    });
     let task = (!agent.task.is_empty()).then(|| {
         v_flex()
             .gap(px(INSPECTOR_PADDING / 2.))
@@ -206,7 +331,12 @@ pub(crate) fn render_agent(
                 .child(
                     h_flex()
                         .gap_1p5()
-                        .child(state_mark(agent.state, "chat-live-agent-running", cx))
+                        .child(state_icon(
+                            "chat-live-agent-state",
+                            agent.icon,
+                            agent.state,
+                            cx,
+                        ))
                         .child(
                             div().flex_1().min_w_0().child(
                                 Label::new(agent.title.clone())
@@ -214,7 +344,7 @@ pub(crate) fn render_agent(
                                     .truncate(),
                             ),
                         )
-                        .child(open_chat),
+                        .children(open_chat),
                 )
                 .child(
                     Label::new(about.join(" · "))
@@ -244,6 +374,7 @@ impl ChatLiveView {
         let mut view = Self {
             _changes: cx.observe(&feed, |view, _, cx| {
                 view.sync_nodes(cx);
+                view.sync_follow(cx);
                 cx.emit(ItemEvent::UpdateTab);
                 cx.notify();
             }),
@@ -255,12 +386,16 @@ impl ChatLiveView {
             panel,
             selected: ROOT.to_string(),
             workspace,
+            nav_history: None,
             focus_handle: cx.focus_handle(),
             pan: None,
             moved: false,
+            following: false,
+            followed: Vec::new(),
+            minimap: MinimapState::default(),
             bounds: Rc::default(),
             edge_paths: EdgePathCache::default(),
-            sidebar_scroll: ScrollHandle::new(),
+            sidebar: Sidebar::default(),
             task_scroll: ScrollHandle::new(),
         };
         view.sync_nodes(cx);
@@ -327,7 +462,7 @@ impl ChatLiveView {
         let scope = Scope::Agent((id != ROOT).then(|| SharedString::from(id.clone())));
         self.selected = id;
         self.panel.update(cx, |panel, cx| panel.set_scope(scope, cx));
-        self.sidebar_scroll.set_offset(Default::default());
+        self.sidebar.scroll.set_offset(Default::default());
         self.task_scroll.set_offset(Default::default());
         cx.notify();
     }
@@ -357,7 +492,70 @@ impl ChatLiveView {
 
     fn keep_all_in_sight(&mut self, cx: &mut Context<Self>) {
         self.moved = false;
+        self.following = false;
         cx.notify();
+    }
+
+    fn toggle_follow(&mut self, cx: &mut Context<Self>) {
+        self.following = !self.following;
+        self.followed.clear();
+        self.sync_follow(cx);
+        cx.notify();
+    }
+
+    fn working_agents(&self, cx: &App) -> Vec<String> {
+        self.feed
+            .read(cx)
+            .agents()
+            .iter()
+            .filter(|agent| agent.state == AgentState::Working)
+            .map(node_id)
+            .collect()
+    }
+
+    /// While following, moves the view to the agents at work when another one has started. One
+    /// that ends leaves the view where it is, so those still at work do not jump about.
+    fn sync_follow(&mut self, cx: &App) {
+        if !self.following {
+            return;
+        }
+        let working = self.working_agents(cx);
+        if working.is_empty() {
+            self.followed.clear();
+            return;
+        }
+        if working.iter().all(|id| self.followed.contains(id)) {
+            return;
+        }
+        let Some(world) = self
+            .diagram
+            .nodes
+            .iter()
+            .filter(|node| working.contains(&node.id))
+            .map(node_rect)
+            .reduce(|a, b| bounds_of_rects(&a, &b))
+        else {
+            return;
+        };
+        let area = self.bounds.get().size;
+        self.diagram.viewport = framing(
+            &self.diagram.viewport,
+            &world,
+            Size {
+                width: f32::from(area.width),
+                height: f32::from(area.height),
+            },
+        );
+        self.moved = true;
+        self.followed = working;
+    }
+
+    /// Moves the view as the user asked, which ends following while there is an agent to follow.
+    fn move_by_hand(&mut self, viewport: orchestrator::Viewport, cx: &mut Context<Self>) {
+        if self.following && !self.working_agents(cx).is_empty() {
+            self.following = false;
+        }
+        self.set_viewport(viewport, cx);
     }
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -369,7 +567,7 @@ impl ChatLiveView {
     fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let at = self.local(event.position);
         if let Some(viewport) = self.pan.as_mut().and_then(|pan| pan.moved_to(at)) {
-            self.set_viewport(viewport, cx);
+            self.move_by_hand(viewport, cx);
         }
     }
 
@@ -401,7 +599,7 @@ impl ChatLiveView {
         } else {
             scrolled(viewport, delta)
         };
-        self.set_viewport(viewport, cx);
+        self.move_by_hand(viewport, cx);
         cx.stop_propagation();
     }
 
@@ -411,7 +609,7 @@ impl ChatLiveView {
             self.local(event.position),
             pinch_zoom_factor(event.delta),
         );
-        self.set_viewport(viewport, cx);
+        self.move_by_hand(viewport, cx);
         cx.stop_propagation();
     }
 
@@ -499,29 +697,38 @@ impl ChatLiveView {
         )
         .absolute()
         .size_full();
-        let ring = cards
-            .iter()
-            .find(|card| card.id == self.selected)
-            .map(|card| picked_ring(&card.bounds, &palette));
+        let toolbar = toolbar_box(&palette)
+            .child(div().debug_selector(|| "diagram-follow".into()).child(
+                follow_button(self.following, t!("Keep the agents at work in view"))
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_follow(cx))),
+            ))
+            .child(div().debug_selector(|| "diagram-fit-view".into()).child(
+                fit_view_button()
+                    .on_click(cx.listener(|view, _, _, cx| view.keep_all_in_sight(cx))),
+            ));
         let dragging = self.pan.is_some_and(|pan| !pan.is_click());
+        let text = NodeText::of(cx);
+        let mut badges = Vec::new();
         let cards: Vec<Div> = cards
             .into_iter()
             .filter_map(|card| {
                 let agent = agent_of(&card.id)?;
                 let card = NodeCard {
                     icon: Some(agent.icon),
+                    subagent: agent.id.is_some(),
                     ..card
                 };
+                badges.extend(render_card_badges(&card, view.zoom, &text, &palette));
                 let selected = self.selected == card.id;
                 let run = node_run(agent);
                 Some(
-                    render_card(&card, view.zoom, selected, Some(&run), &palette, cx).cursor(
-                        if dragging {
+                    render_card(&card, view.zoom, selected, Some(&run), &palette, cx)
+                        .when(selected, |card| card.bg(picked_background(&palette)))
+                        .cursor(if dragging {
                             CursorStyle::ClosedHand
                         } else {
                             CursorStyle::PointingHand
-                        },
-                    ),
+                        }),
                 )
             })
             .collect();
@@ -542,18 +749,40 @@ impl ChatLiveView {
                     .size_full()
                     .child(background),
             )
-            .children(ring)
             .children(cards)
             .child(borders)
+            .children(badges)
             .child(render_controls(
                 &palette,
                 Self::zoom_by,
                 Self::keep_all_in_sight,
                 cx,
             ))
+            .children(self.render_minimap(&palette, cx))
+            .child(
+                h_flex()
+                    .absolute()
+                    .top(px(CONTROLS_MARGIN))
+                    .left(px(CONTROLS_MARGIN))
+                    .right(px(CONTROLS_MARGIN))
+                    .justify_end()
+                    .child(toolbar),
+            )
     }
 
-    /// What the picked agent is, was asked and did.
+    fn resize_sidebar(&mut self, pointer: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        if self.sidebar.resize_to(pointer, self.bounds.get().size.width) {
+            cx.notify();
+        }
+    }
+
+    fn end_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar.end_resize() {
+            cx.notify();
+        }
+    }
+
+    /// What the picked agent is, was asked and did. Its left edge can be dragged.
     fn render_sidebar(
         &self,
         palette: &Palette,
@@ -578,20 +807,39 @@ impl ChatLiveView {
         ));
         let content = render_agent(
             agent,
-            open_chat,
+            Some(open_chat),
             &self.panel,
             &self.task_scroll,
             palette,
             window,
             cx,
-        )
-        .id("chat-live-sidebar-body")
-        .pr(px(crate::toolbar::SIDEBAR_SCROLL_ROOM));
+        );
+        // The room for the scrollbar comes on top of the content's own padding.
+        let content = div()
+            .id("chat-live-sidebar-body")
+            .pr(px(SIDEBAR_SCROLL_ROOM))
+            .child(content);
+        let grip = sidebar_grip("chat-live-sidebar-resize").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                view.sidebar.start_resize(event.position);
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        );
+        let resizing = self.sidebar.is_resizing().then(|| {
+            chrome::follow_drag(
+                cx.entity().downgrade(),
+                Self::resize_sidebar,
+                Self::end_sidebar_resize,
+            )
+        });
         Some(
             v_flex()
                 .debug_selector(|| "chat-live-sidebar".into())
+                .relative()
                 .flex_none()
-                .w(px(SIDEBAR_WIDTH))
+                .w(px(self.sidebar.width()))
                 .h_full()
                 .bg(palette.controls_background)
                 .border_l(px(CONTROL_SEPARATOR_WIDTH))
@@ -599,11 +847,43 @@ impl ChatLiveView {
                 .child(chrome::scrolled(
                     "chat-live-sidebar-scrollbar",
                     content,
-                    &self.sidebar_scroll,
+                    &self.sidebar.scroll,
                     window,
                     cx,
-                )),
+                ))
+                .child(grip)
+                .children(resizing),
         )
+    }
+}
+
+impl MinimapView for ChatLiveView {
+    fn minimap(&self) -> &MinimapState {
+        &self.minimap
+    }
+
+    fn minimap_mut(&mut self) -> &mut MinimapState {
+        &mut self.minimap
+    }
+
+    fn map_nodes(&self) -> Vec<MapNode> {
+        self.diagram
+            .nodes
+            .iter()
+            .map(|node| MapNode {
+                rect: node_rect(node),
+                color: None,
+                faint: false,
+            })
+            .collect()
+    }
+
+    fn map_viewport(&self) -> (orchestrator::Viewport, gpui::Size<Pixels>) {
+        (self.diagram.viewport, self.bounds.get().size)
+    }
+
+    fn move_from_map(&mut self, viewport: orchestrator::Viewport, cx: &mut Context<Self>) {
+        self.move_by_hand(viewport, cx);
     }
 }
 
@@ -641,6 +921,16 @@ impl Focusable for ChatLiveView {
     }
 }
 
+impl ChatLiveView {
+    fn chat_title(&self) -> String {
+        self.diagram
+            .nodes
+            .first()
+            .map(|node| node.title.clone())
+            .unwrap_or_default()
+    }
+}
+
 impl Item for ChatLiveView {
     type Event = ItemEvent;
 
@@ -649,17 +939,51 @@ impl Item for ChatLiveView {
     }
 
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
-        let title = self
-            .diagram
-            .nodes
-            .first()
-            .map(|node| node.title.clone())
-            .unwrap_or_default();
+        let title = truncate_and_trailoff(&self.chat_title(), TAB_TITLE_CHARS);
         t!("Live: {title}", title = title)
+    }
+
+    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
+        Some(t!("Live: {title}", title = self.chat_title()))
     }
 
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
         Some(Icon::new(IconName::Eye))
+    }
+
+    fn added_to_workspace(
+        &mut self,
+        workspace: &mut Workspace,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace = workspace.weak_handle();
+        self.panel
+            .update(cx, |panel, _| panel.set_workspace(workspace.weak_handle()));
+    }
+
+    fn set_nav_history(&mut self, history: ItemNavHistory, _: &mut Window, _: &mut Context<Self>) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(history) = &mut self.nav_history {
+            history.push::<()>(None, None, cx);
+        }
+    }
+
+    fn can_move_to_window(&self) -> bool {
+        true
+    }
+
+    fn move_to_window(
+        &mut self,
+        _: Option<WorkspaceId>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        self.pan = None;
+        Task::ready(Some(cx.entity()))
     }
 }
 
@@ -668,6 +992,7 @@ mod tests {
     use super::*;
     use crate::{
         activity::tests::{agent, nested},
+        run::tests::{FakeStarter, open_in_workspace, runnable},
         view::tests::init,
     };
     use agent_chat::StepKind;
@@ -693,6 +1018,63 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn a_long_title_is_cut_on_the_tab_and_whole_in_its_tooltip(cx: &mut TestAppContext) {
+        let title = "Read the notes, then write a summary of them with a heading and a list";
+        let mut chat = agent(None, None, Vec::new());
+        chat.title = title.into();
+        let (view, _, cx) = open_view(vec![chat], cx);
+        view.read_with(cx, |view, cx| {
+            let tab = view.tab_content_text(0, cx);
+            assert!(tab.starts_with("Live: Read the notes") && tab.ends_with('…'), "{tab}");
+            assert!(tab.chars().count() < 40, "{tab}");
+            let tooltip = view.tab_tooltip_text(cx).expect("a tooltip");
+            assert!(tooltip.ends_with(title), "{tooltip}");
+        });
+    }
+
+    #[gpui::test]
+    async fn back_and_forward_come_to_workflow_and_live_tabs(cx: &mut TestAppContext) {
+        let (diagram, _directory, cx) = open_in_workspace(
+            runnable(),
+            std::rc::Rc::new(FakeStarter::default()),
+            cx,
+        )
+        .await;
+        let workspace = diagram
+            .read_with(cx, |diagram, _| diagram.workspace.clone())
+            .and_then(|workspace| workspace.upgrade())
+            .expect("the workspace it is in");
+        let live = workspace.update_in(cx, |workspace, window, cx| {
+            let feed = cx.new(|_| ActivityFeed::of_agents(nested()));
+            let handle = workspace.weak_handle();
+            let live = cx.new(|cx| ChatLiveView::new(feed, handle, cx));
+            workspace.add_item_to_active_pane(Box::new(live.clone()), None, true, window, cx);
+            live
+        });
+        let active = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.active_item(cx).expect("a tab").item_id()
+            })
+        };
+        for _ in 0..2 {
+            assert_eq!(active(cx), live.entity_id());
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.go_back(workspace.active_pane().downgrade(), window, cx)
+                })
+                .await
+                .expect("goes back");
+            assert_eq!(active(cx), diagram.entity_id());
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.go_forward(workspace.active_pane().downgrade(), window, cx)
+                })
+                .await
+                .expect("goes forward");
+        }
+    }
+
+    #[gpui::test]
     async fn every_agent_is_a_node_and_a_click_shows_what_it_did(cx: &mut TestAppContext) {
         let (view, feed, cx) = open_view(nested(), cx);
         let left = |id: &'static str, cx: &mut VisualTestContext| {
@@ -702,6 +1084,9 @@ mod tests {
         let outer = left("diagram-node-outer", cx);
         let inner = left("diagram-node-inner", cx);
         assert!(chat < outer && outer < inner, "each beside the one it works for");
+        assert!(cx.debug_bounds("diagram-subagent-badge-outer").is_some());
+        assert!(cx.debug_bounds("diagram-subagent-badge-inner").is_some());
+        assert!(cx.debug_bounds("diagram-subagent-badge-chat").is_none());
         assert!(cx.debug_bounds("activity-step-first").is_some(), "its own steps");
         assert!(cx.debug_bounds("activity-step-deep").is_none());
 
@@ -739,6 +1124,60 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn dragging_its_edge_resizes_the_sidebar(cx: &mut TestAppContext) {
+        let (_, _, cx) = open_view(nested(), cx);
+        let width = |cx: &mut VisualTestContext| {
+            f32::from(cx.debug_bounds("chat-live-sidebar").unwrap().size.width)
+        };
+        let before = width(cx);
+        let drag = |by: f32, cx: &mut VisualTestContext| {
+            let grip = cx.debug_bounds("chat-live-sidebar-resize").unwrap().center();
+            let to = grip + point(px(by), px(0.));
+            cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        };
+        drag(-120., cx);
+        assert_eq!(width(cx), before + 120.);
+        cx.simulate_mouse_move(point(px(100.), px(100.)), None, Modifiers::none());
+        assert_eq!(width(cx), before + 120., "it is let go of");
+        drag(2000., cx);
+        assert!(width(cx) > 200., "it stays wide enough to read");
+        drag(-2000., cx);
+        let canvas = cx.debug_bounds("chat-live-canvas").unwrap().size.width;
+        assert!(canvas >= px(320.), "the diagram stays in sight");
+    }
+
+    #[gpui::test]
+    async fn the_details_of_a_chat_go_to_its_subagents_and_back(cx: &mut TestAppContext) {
+        init(cx);
+        let feed = cx.new(|_| ActivityFeed::of_agents(nested()));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            ChatDetailsView::new(feed, WeakEntity::new_invalid(), cx)
+        });
+        cx.simulate_resize(gpui::size(px(400.), px(800.)));
+        cx.run_until_parked();
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let button = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(button, Modifiers::none());
+            cx.run_until_parked();
+        };
+        assert!(cx.debug_bounds("activity-step-first").is_some(), "the chat's own steps");
+        assert!(cx.debug_bounds("chat-details-back").is_none());
+        assert!(cx.debug_bounds("chat-live-open-chat").is_none(), "it is open");
+
+        click("activity-tab-agents", cx);
+        click("activity-agent-inner", cx);
+        assert_eq!(view.read_with(cx, |view, _| view.picked.clone()), Some("inner".into()));
+        assert!(cx.debug_bounds("activity-step-deep").is_some());
+        assert!(cx.debug_bounds("activity-step-first").is_none());
+
+        click("chat-details-back", cx);
+        assert!(cx.debug_bounds("activity-step-first").is_some());
+    }
+
+    #[gpui::test]
     async fn a_view_moved_by_hand_stays_where_it_was_put(cx: &mut TestAppContext) {
         let (view, feed, cx) = open_view(nested(), cx);
         let from = cx.debug_bounds("chat-live-canvas").unwrap().origin + point(px(20.), px(20.));
@@ -766,6 +1205,49 @@ mod tests {
         cx.simulate_click(fit, Modifiers::none());
         cx.run_until_parked();
         assert_ne!(view.read_with(cx, |view, _| view.diagram.viewport), moved);
+    }
+
+    #[gpui::test]
+    async fn following_goes_to_the_agents_at_work_until_the_view_is_moved(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, feed, cx) = open_view(nested(), cx);
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let button = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(button, Modifiers::none());
+            cx.run_until_parked();
+        };
+        let from_middle = |cx: &mut VisualTestContext| {
+            let canvas = cx.debug_bounds("chat-live-canvas").unwrap().center();
+            let card = cx.debug_bounds("diagram-node-inner").unwrap().center();
+            (
+                f32::from(card.x - canvas.x).abs(),
+                f32::from(card.y - canvas.y).abs(),
+            )
+        };
+        click("diagram-follow", cx);
+        assert!(from_middle(cx).0 > 50., "nothing is at work yet");
+
+        feed.update(cx, |feed, cx| {
+            let mut agents = nested();
+            agents[2].state = AgentState::Working;
+            feed.set_agents(agents, cx)
+        });
+        cx.run_until_parked();
+        let (x, y) = from_middle(cx);
+        assert!(x < 2. && y < 2., "the agent at work is in the middle: {x} {y}");
+
+        let map = cx.debug_bounds("diagram-minimap").expect("the map is drawn");
+        cx.simulate_click(map.origin + point(px(12.), px(60.)), Modifiers::none());
+        cx.run_until_parked();
+        assert!(from_middle(cx).0 > 50., "a press in the map moves the view");
+        assert!(!view.read_with(cx, |view, _| view.following));
+
+        click("diagram-fit-view", cx);
+        assert!(!view.read_with(cx, |view, _| view.moved));
+        click("diagram-minimap-hide", cx);
+        assert!(cx.debug_bounds("diagram-minimap").is_none());
+        assert!(cx.debug_bounds("diagram-minimap-show").is_some());
     }
 
     #[test]

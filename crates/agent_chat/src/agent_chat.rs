@@ -6,6 +6,7 @@ mod annotations;
 mod chat_panel;
 mod chat_style;
 mod chat_view;
+mod cloud_sessions;
 mod commit_message;
 mod model_picker;
 mod note_blocks;
@@ -15,6 +16,7 @@ mod scratch_repo;
 mod session;
 mod session_worktree;
 mod slash_commands;
+mod terminal_chats;
 mod thread_bundle;
 mod trace_line;
 mod turn_history;
@@ -54,13 +56,16 @@ pub use workflow_run::{pause_label, watch_paused_workflows};
 use command_palette_hooks::CommandPaletteFilter;
 use futures::FutureExt as _;
 use gpui::{
-    App, AppContext as _, EntityId, PromptButton, PromptLevel, TaskExt as _, WindowHandle, actions,
+    AnyView, App, AppContext as _, Entity, EntityId, Global, PromptButton, PromptLevel,
+    TaskExt as _, WeakEntity, Window, WindowHandle, actions,
 };
 use i18n::t;
+use language::LanguageRegistry;
 use serde::{Deserialize, Serialize};
 use settings::{Settings as _, SettingsStore};
+use std::sync::Arc;
 use util::ResultExt as _;
-use workspace::{MultiWorkspace, SaveIntent};
+use workspace::{MultiWorkspace, Pane, SaveIntent, Workspace};
 
 actions!(
     agent_chat,
@@ -119,6 +124,8 @@ actions!(
         ToggleDictation,
         /// Renames the chat from its tab.
         RenameChat,
+        /// Shows or hides what the agent of the chat did, beside the chat.
+        ToggleChatDetails,
         /// Shows or hides the chat panel.
         ToggleChatPanel,
         /// Moves the chat out of its tab and into the chat panel.
@@ -135,6 +142,14 @@ actions!(
 pub struct OpenChatLive {
     pub chat: String,
 }
+
+/// Makes the view of what chat `chat` did that opens beside it. Set by the crate that draws
+/// diagrams, for the same reason.
+pub struct ChatDetails(
+    pub fn(Arc<LanguageRegistry>, &str, WeakEntity<Workspace>, &mut App) -> Option<AnyView>,
+);
+
+impl Global for ChatDetails {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -272,6 +287,14 @@ fn close_agent_chats(cx: &mut App) {
             .update(cx, |multi, window, cx| {
                 let workspaces: Vec<_> = multi.workspaces().cloned().collect();
                 for workspace in workspaces {
+                    for (other, moved) in workspace.read(cx).auxiliary_workspaces(cx) {
+                        other
+                            .update(cx, |_, window, cx| {
+                                let panes = moved.read(cx).panes().to_vec();
+                                close_chats_in(panes, window, cx);
+                            })
+                            .log_err();
+                    }
                     workspace.update(cx, |workspace, cx| {
                         if workspace
                             .active_modal::<saved_chats::SavedChatPicker>(cx)
@@ -284,24 +307,26 @@ fn close_agent_chats(cx: &mut App) {
                         if let Some(panel) = workspace.panel::<ChatPanel>(cx) {
                             panes.push(panel.read(cx).pane().clone());
                         }
-                        for pane in panes {
-                            pane.update(cx, |pane, cx| {
-                                let chats: collections::HashSet<EntityId> = pane
-                                    .items_of_type::<ChatView>()
-                                    .map(|chat| chat.entity_id())
-                                    .collect();
-                                if !chats.is_empty() {
-                                    pane.close_items(window, cx, SaveIntent::Skip, &|id| {
-                                        chats.contains(&id)
-                                    })
-                                    .detach_and_log_err(cx);
-                                }
-                            });
-                        }
+                        close_chats_in(panes, window, cx);
                     });
                 }
             })
             .log_err();
+    }
+}
+
+fn close_chats_in(panes: Vec<Entity<Pane>>, window: &mut Window, cx: &mut App) {
+    for pane in panes {
+        pane.update(cx, |pane, cx| {
+            let chats: collections::HashSet<EntityId> = pane
+                .items_of_type::<ChatView>()
+                .map(|chat| chat.entity_id())
+                .collect();
+            if !chats.is_empty() {
+                pane.close_items(window, cx, SaveIntent::Skip, &|id| chats.contains(&id))
+                    .detach_and_log_err(cx);
+            }
+        });
     }
 }
 

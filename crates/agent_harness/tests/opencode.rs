@@ -265,6 +265,7 @@ fn request(prompt: &str) -> RunRequest {
         chrome: false,
         drop_prompt: None,
         ephemeral: false,
+        prompt_id: None,
     }
 }
 
@@ -305,6 +306,7 @@ fn controls_answering(
         steering,
         interrupt: token.clone(),
         permission: tokio::sync::watch::channel(agent_harness::PermissionMode::Ask).1,
+        remote_control: tokio::sync::watch::channel(None).1,
     };
     (controls, steer_tx, token, asked)
 }

@@ -28,6 +28,8 @@ pub(super) struct SessionFeed {
 pub(super) struct ChildRun {
     pub(super) parent_tool_use_id: String,
     pub(super) feed: SessionFeed,
+    /// The model last reported for it.
+    pub(super) model: Option<String>,
     pub(super) done: bool,
 }
 
@@ -36,6 +38,7 @@ impl ChildRun {
         Self {
             parent_tool_use_id: parent_tool_use_id.to_owned(),
             feed: SessionFeed::default(),
+            model: None,
             done: false,
         }
     }

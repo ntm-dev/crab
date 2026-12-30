@@ -89,6 +89,24 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Goes on with the `edit` of the view this one replaces.
+    pub(super) fn take_over_queued_edit(
+        &mut self,
+        edit: Option<QueuedEdit>,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_queued = edit.map(|edit| {
+            let (id, session) = (edit.id, self.session.clone());
+            QueuedEdit {
+                id,
+                draft: edit.draft,
+                _end_on_close: cx.on_release(move |_, cx| {
+                    session.update(cx, |session, cx| session.finish_queued_edit(id, None, cx))
+                }),
+            }
+        });
+    }
+
     pub(super) fn cancel_queued_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = self.editing_queued.take() else {
             return;
@@ -120,12 +138,21 @@ impl ChatView {
 
     pub(super) fn edit_last_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_queued_edit(window, cx);
-        let Some(mut prompt) = self
+        let prompt = self
             .session
-            .update(cx, |session, cx| session.edit_last_message(cx))
-        else {
-            return;
-        };
+            .update(cx, |session, cx| session.edit_last_message(cx));
+        if let Some(prompt) = prompt {
+            self.restore_prompt(prompt, window, cx);
+        }
+    }
+
+    /// Puts a message that was taken back before what is written already.
+    pub(super) fn restore_prompt(
+        &mut self,
+        mut prompt: Prompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         prompt.merge(Prompt {
             text: self.composer.read(cx).text(cx),
             attachments: std::mem::take(&mut self.attachments),

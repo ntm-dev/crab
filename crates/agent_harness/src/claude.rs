@@ -1,11 +1,14 @@
 pub mod catalog;
+pub mod cloud;
+mod context;
 mod discovery;
 mod history;
 mod normalize;
+mod remote_control;
 mod running;
 mod wire;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +30,7 @@ use crate::process::{Child, ChildStdin, Command, Stdio};
 use crate::{Harness, HarnessError, RunControls, shutdown_child};
 use catalog::{apply_ultrathink, to_effort};
 use normalize::Normalizer;
+use remote_control::RemoteLink;
 use wire::{
     ControlRequestBody, ControlRequestFrame, Frame, allow_response, control_error_line,
     control_response_line, deny_response,
@@ -36,6 +40,14 @@ pub const PERMISSION_ALLOW: &str = "Allow";
 pub const PERMISSION_DENY: &str = "Deny";
 pub const PERMISSION_HEADER: &str = "Permission";
 pub const QUESTION_HEADER: &str = n!("Question");
+/// The question whether to go to work on a plan has these, in English.
+pub const PLAN_HEADER: &str = n!("Plan");
+pub const PLAN_APPROVE: &str = n!("Approve and start");
+pub const PLAN_KEEP: &str = n!("Keep planning");
+/// What Claude puts its plan to the user with, which ends planning when approved.
+pub const PLAN_TOOL: &str = "ExitPlanMode";
+/// What Claude itself begins to plan with.
+pub const ENTER_PLAN_TOOL: &str = "EnterPlanMode";
 
 fn permission_question(tool_name: &str, input: &Value) -> UserInputQuestion {
     let call = normalize::decode_tool_use(tool_name, input);
@@ -183,6 +195,8 @@ impl ClaudeHarness {
         // Without it nothing is said of what a subagent's own subagents do. The same as
         // `--forward-subagent-text`, which older versions would refuse to start with.
         cmd.env("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT", "1");
+        // Only the terminal app keeps copies of the files it edits by itself.
+        cmd.env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1");
         if let Some(model) = &request.model {
             let choice = request
                 .model_options
@@ -241,6 +255,17 @@ impl ClaudeHarness {
     }
 
     async fn probe_initialize(&self, cwd: Option<&std::path::Path>) -> Result<Value, HarnessError> {
+        self.ask(serde_json::json!({ "subtype": "initialize" }), cwd)
+            .await
+    }
+
+    /// Starts Claude Code only to have it answer `request`, a control request, which takes no
+    /// turn and no tokens.
+    async fn ask(
+        &self,
+        request: Value,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Value, HarnessError> {
         let exe = self.resolve_executable()?;
         let mut cmd = Command::new(&exe);
         cmd.current_dir(cwd.map_or_else(crate::executable::scratch_dir, std::path::Path::to_path_buf));
@@ -254,70 +279,223 @@ impl ClaudeHarness {
             // The CLI rejects stream-json output without --verbose.
             "--verbose",
         ]);
+        let (mut child, mut control) = self.start_control(cmd, &exe).await?;
+        let answer = tokio::time::timeout(Duration::from_secs(10), control.ask(request)).await;
+        shutdown_child(&mut child, self.kill_grace).await;
+        answer.unwrap_or_else(|_| Err(no_answer_in_time()))
+    }
+
+    /// A Claude Code of its own that knows the chat of `request` and adds nothing to it.
+    async fn start_beside_chat(
+        &self,
+        mut request: RunRequest,
+    ) -> Result<(Child, ControlChannel), HarnessError> {
+        let exe = self.resolve_executable()?;
+        request.ephemeral = true;
+        let discovered = self.models_cache.peek();
+        let cmd = self.build_command(&exe, &request, discovered.as_deref());
+        self.start_control(cmd, &exe).await
+    }
+
+    async fn start_control(
+        &self,
+        mut cmd: Command,
+        exe: &std::path::Path,
+    ) -> Result<(Child, ControlChannel), HarnessError> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                HarnessError::NotInstalled(crate::executable::binary_hint(&exe))
+                HarnessError::NotInstalled(crate::executable::binary_hint(exe))
             } else {
                 HarnessError::Io(e)
             }
         })?;
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             shutdown_child(&mut child, self.kill_grace).await;
             return Err(HarnessError::Protocol("claude child has no stdio".into()));
         };
-        const PROBE_ID: &str = "crab-initialize-probe";
-        let discovery = async {
-            let request = serde_json::json!({
-                "type": "control_request",
-                "request_id": PROBE_ID,
-                "request": { "subtype": "initialize" },
-            });
-            stdin
-                .write_all(format!("{request}\n").as_bytes())
-                .await
-                .map_err(HarnessError::Io)?;
-            stdin.flush().await.map_err(HarnessError::Io)?;
-            let mut lines = BufReader::new(stdout).lines();
-            while let Some(line) = lines.next_line().await.map_err(HarnessError::Io)? {
-                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if frame.get("type").and_then(Value::as_str) != Some("control_response") {
-                    continue;
-                }
-                let response = frame.get("response").cloned().unwrap_or(Value::Null);
-                if response.get("request_id").and_then(Value::as_str) != Some(PROBE_ID) {
-                    continue;
-                }
-                if response.get("subtype").and_then(Value::as_str) == Some("error") {
-                    let msg = response
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("initialize control request failed");
-                    return Err(HarnessError::Protocol(msg.into()));
-                }
-                return Ok(response);
-            }
-            Err(HarnessError::Protocol(
-                "claude exited before answering the initialize control request".into(),
-            ))
+        let control = ControlChannel {
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            asked: 0,
         };
-        let result = tokio::time::timeout(Duration::from_secs(10), discovery).await;
-        shutdown_child(&mut child, self.kill_grace).await;
-        match result {
-            Ok(inner) => inner,
-            Err(_) => Err(HarnessError::Protocol(
-                n!("Claude initialize timed out").into(),
-            )),
-        }
+        Ok((child, control))
     }
 }
 
-// Settings and info commands answer outside the chat, and Crab has its own controls for them.
+fn no_answer_in_time() -> HarnessError {
+    HarnessError::Protocol(n!("Claude did not answer in time").into())
+}
+
+const REWIND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The files an answer to `rewind_files` names, which are none once they are put back.
+fn rewound_files(response: &Value) -> Result<Vec<String>, HarnessError> {
+    let answer = response.get("response").unwrap_or(&Value::Null);
+    if answer.get("canRewind").and_then(Value::as_bool) != Some(true) {
+        let reason = answer.get("error").and_then(Value::as_str);
+        return Err(HarnessError::Protocol(
+            reason
+                .unwrap_or("Claude Code kept no copy of the files from before this message")
+                .into(),
+        ));
+    }
+    Ok(answer
+        .get("filesChanged")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
+/// A file Claude reads at the start of every chat.
+pub struct MemoryFile {
+    pub path: PathBuf,
+    pub scope: MemoryScope,
+    pub exists: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryScope {
+    /// The user's own instructions for every project.
+    User,
+    /// Instructions kept with the project, for all who work on it.
+    Project,
+    /// Instructions for the project that the user keeps to themselves.
+    Local,
+    /// What Claude itself noted of the project.
+    Notes,
+}
+
+/// The memory files of a chat in `cwd`: those there are, and those the user can make.
+pub fn memory_files(cwd: &std::path::Path) -> Vec<MemoryFile> {
+    memory_files_in(cwd, &claude_config_dir())
+}
+
+fn memory_files_in(cwd: &std::path::Path, config_dir: &std::path::Path) -> Vec<MemoryFile> {
+    let there_are = |name: &str| {
+        let mut files = vec![cwd.join(name), cwd.join(".claude").join(name)];
+        files.retain(|path| path.is_file());
+        files
+    };
+    // Claude Code only reads AGENTS.md where the project has no CLAUDE.md: offering to make one
+    // beside it would have the user take the project's instructions away.
+    let mut project = there_are("CLAUDE.md");
+    if project.is_empty() {
+        project = there_are("AGENTS.md");
+    }
+    if project.is_empty() {
+        project.push(cwd.join("CLAUDE.md"));
+    }
+    let notes = history::project_dir(config_dir, cwd).join("memory").join("MEMORY.md");
+    let mut files = vec![(config_dir.join("CLAUDE.md"), MemoryScope::User)];
+    files.extend(project.into_iter().map(|path| (path, MemoryScope::Project)));
+    files.push((cwd.join("CLAUDE.local.md"), MemoryScope::Local));
+    files.push((notes, MemoryScope::Notes));
+    files
+        .into_iter()
+        .map(|(path, scope)| MemoryFile {
+            exists: path.is_file(),
+            path,
+            scope,
+        })
+        .filter(|file| file.exists || file.scope != MemoryScope::Notes)
+        .collect()
+}
+
+/// A long chat takes the model a while to read.
+const SIDE_QUESTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn side_answer(response: &Value) -> Result<String, HarnessError> {
+    let answer = response.get("response").unwrap_or(&Value::Null);
+    let text = answer
+        .get("response")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    // Claude Code wrote a synthetic one itself, to say why the model gave none.
+    let is_synthetic = answer.get("synthetic").and_then(Value::as_bool) == Some(true);
+    match text {
+        Some(text) if !is_synthetic => Ok(text.to_owned()),
+        Some(reason) => Err(HarnessError::Protocol(reason.to_owned())),
+        None => Err(HarnessError::Protocol(n!("Claude gave no answer").into())),
+    }
+}
+
+/// A Claude Code that is only asked control requests, one at a time.
+struct ControlChannel {
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<crate::process::ChildStdout>>,
+    asked: usize,
+}
+
+impl ControlChannel {
+    async fn ask(&mut self, request: Value) -> Result<Value, HarnessError> {
+        self.asked += 1;
+        let id = format!("crab-probe-{}", self.asked);
+        let request = serde_json::json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": request,
+        });
+        self.stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .map_err(HarnessError::Io)?;
+        self.stdin.flush().await.map_err(HarnessError::Io)?;
+        while let Some(line) = self.lines.next_line().await.map_err(HarnessError::Io)? {
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame.get("type").and_then(Value::as_str) != Some("control_response") {
+                continue;
+            }
+            let response = frame.get("response").cloned().unwrap_or(Value::Null);
+            if response.get("request_id").and_then(Value::as_str) != Some(id.as_str()) {
+                continue;
+            }
+            if response.get("subtype").and_then(Value::as_str) == Some("error") {
+                let msg = response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("control request failed");
+                return Err(HarnessError::Protocol(msg.into()));
+            }
+            return Ok(response);
+        }
+        Err(HarnessError::Protocol(
+            "claude exited before answering the control request".into(),
+        ))
+    }
+
+    /// Waits until the MCP servers are connected, as their tools are not counted before, but not
+    /// for one that takes long.
+    async fn context_usage(&mut self) -> Result<Value, HarnessError> {
+        const SERVERS_WAIT: Duration = Duration::from_secs(6);
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < SERVERS_WAIT {
+            match self.ask(context::servers_request()).await {
+                Ok(servers) if context::is_connecting(&servers) => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Ok(_) => break,
+                Err(error) => {
+                    log::debug!("claude did not say how its MCP servers are: {error}");
+                    break;
+                }
+            }
+        }
+        self.ask(context::usage_request()).await
+    }
+}
+
+// Settings and info commands answer outside the chat, and others need a terminal. Crab has its own
+// controls for some of them.
 const HIDDEN_COMMANDS: &[&str] = &[
     "__remote-workflow",
     "add-dir",
@@ -326,11 +504,14 @@ const HIDDEN_COMMANDS: &[&str] = &[
     "auto-mode-setup",
     "autocompact",
     "bashes",
+    "branch",
+    "btw",
     "bug",
     "clear",
     "color",
     "config",
     "context",
+    "copy",
     "cost",
     "design",
     "design-consent",
@@ -358,6 +539,7 @@ const HIDDEN_COMMANDS: &[&str] = &[
     "model",
     "output-style",
     "permissions",
+    "plan",
     "plugin",
     "privacy-settings",
     "quit",
@@ -365,11 +547,14 @@ const HIDDEN_COMMANDS: &[&str] = &[
     "release-notes",
     "reload-plugins",
     "reload-skills",
+    "rc",
+    "remote-control",
     "rename",
     "resume",
     "rewind",
     "sandbox",
     "skill-doctor",
+    "skills",
     "stats",
     "status",
     "statusline",
@@ -644,8 +829,9 @@ impl Harness for ClaudeHarness {
         session_id: &str,
     ) -> Option<(std::time::SystemTime, u64)> {
         let path = history::session_file(&self.config_dir(), cwd, session_id)?;
-        let metadata = tokio::fs::metadata(path).await.ok()?;
-        Some((metadata.modified().ok()?, metadata.len()))
+        tokio::task::spawn_blocking(move || history::stamp(&path))
+            .await
+            .ok()?
     }
 
     async fn running_sessions(&self) -> Result<Vec<crate::RunningSession>, HarnessError> {
@@ -655,12 +841,18 @@ impl Harness for ClaudeHarness {
         // One nobody wrote to yet has no title, and nothing to read. So do the ones other tools
         // start for a moment without keeping a chat.
         tokio::task::spawn_blocking(move || {
+            let mut web_ids = running::web_ids(&config_dir);
             sessions
                 .into_iter()
                 .filter_map(|session| {
                     let path = history::session_file(&config_dir, &session.cwd, &session.id)?;
                     let title = titles.title(&path)?;
-                    Some(crate::RunningSession { title, ..session })
+                    let web_id = web_ids.remove(&session.id);
+                    Some(crate::RunningSession {
+                        title,
+                        web_id,
+                        ..session
+                    })
                 })
                 .collect()
         })
@@ -670,6 +862,80 @@ impl Harness for ClaudeHarness {
 
     async fn end_running_session(&self, session_id: &str) -> Result<(), HarnessError> {
         running::end(&self.resolve_executable()?, session_id).await
+    }
+
+    async fn cloud_sessions(&self) -> Result<Vec<crate::CloudSession>, HarnessError> {
+        cloud::parse(&self.ask(cloud::list_request(), None).await?)
+    }
+
+    async fn archive_cloud_session(
+        &self,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<(), HarnessError> {
+        let request = cloud::archive_request(session_id, archived);
+        cloud::answer(&self.ask(request, None).await?).map(|_| ())
+    }
+
+    async fn context_breakdown(
+        &self,
+        request: RunRequest,
+    ) -> Result<Option<crate::ContextBreakdown>, HarnessError> {
+        let (mut child, mut control) = self.start_beside_chat(request).await?;
+        let answer = tokio::time::timeout(Duration::from_secs(30), control.context_usage()).await;
+        shutdown_child(&mut child, self.kill_grace).await;
+        let answer = answer.unwrap_or_else(|_| Err(no_answer_in_time()))?;
+        context::breakdown(&answer).map(Some)
+    }
+
+    async fn side_question(
+        &self,
+        request: RunRequest,
+        question: String,
+        history: Vec<crate::SideExchange>,
+    ) -> Result<String, HarnessError> {
+        let (mut child, mut control) = self.start_beside_chat(request).await?;
+        let asked = control.ask(serde_json::json!({
+            "subtype": "side_question",
+            "question": question,
+            "history": history,
+        }));
+        let answer = tokio::time::timeout(SIDE_QUESTION_TIMEOUT, asked).await;
+        shutdown_child(&mut child, self.kill_grace).await;
+        side_answer(&answer.unwrap_or_else(|_| Err(no_answer_in_time()))?)
+    }
+
+    async fn rewind_files(
+        &self,
+        request: RunRequest,
+        prompt_id: String,
+        dry_run: bool,
+    ) -> Result<Vec<String>, HarnessError> {
+        let (mut child, mut control) = self.start_beside_chat(request).await?;
+        let asked = control.ask(serde_json::json!({
+            "subtype": "rewind_files",
+            "user_message_id": prompt_id,
+            "dry_run": dry_run,
+        }));
+        let answer = tokio::time::timeout(REWIND_TIMEOUT, asked).await;
+        shutdown_child(&mut child, self.kill_grace).await;
+        rewound_files(&answer.unwrap_or_else(|_| Err(no_answer_in_time()))?)
+    }
+
+    fn terminal_command(&self, chat: crate::TerminalChat) -> Option<(PathBuf, Vec<String>)> {
+        let arguments = match chat {
+            crate::TerminalChat::Saved(id) => ["--resume", id],
+            crate::TerminalChat::Background(id) => ["attach", id],
+            crate::TerminalChat::Cloud(id) => ["--cloud", id],
+        };
+        // A shell reads the command.
+        let is_plain = |character: char| character.is_ascii_alphanumeric() || "-_".contains(character);
+        let [_, id] = arguments;
+        if id.is_empty() || id.starts_with('-') || !id.chars().all(is_plain) {
+            return None;
+        }
+        let executable = self.resolve_executable().ok()?;
+        Some((executable, arguments.map(str::to_owned).to_vec()))
     }
 
     fn deletes_saved_sessions(&self) -> bool {
@@ -778,16 +1044,25 @@ impl ClaudeHarness {
         tokio::spawn(stdin_writer(stdin, stdin_rx));
 
         let (images, image_problems) = load_image_blocks(&request.attachments).await;
-        let first_prompt_id = uuid::Uuid::new_v4().to_string();
-        let first = wire::user_message_line(
-            &apply_ultrathink(
-                request.reasoning,
-                &with_skills(&request.prompt, &request.skills),
-            ),
-            &images,
-            &first_prompt_id,
-        );
-        stdin_tx.send(StdinMsg::Line(first)).ok();
+        let says_something = !request.prompt.is_empty()
+            || !request.attachments.is_empty()
+            || !request.skills.is_empty();
+        let first_prompt_id = says_something.then(|| {
+            let id = request
+                .prompt_id
+                .take()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let first = wire::user_message_line(
+                &apply_ultrathink(
+                    request.reasoning,
+                    &with_skills(&request.prompt, &request.skills),
+                ),
+                &images,
+                &id,
+            );
+            stdin_tx.send(StdinMsg::Line(first)).ok();
+            id
+        });
 
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
         for message in drop_problem.into_iter().chain(image_problems) {
@@ -922,7 +1197,8 @@ async fn stdin_writer(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<Std
 
 struct Session {
     normalizer: Normalizer,
-    first_prompt_id: String,
+    /// `None` when the agent was only started, and waits for something to do.
+    first_prompt_id: Option<String>,
     skip_prompts: bool,
     child: Child,
     stdout_lines: tokio::io::Lines<BufReader<crate::process::ChildStdout>>,
@@ -955,19 +1231,27 @@ async fn run_session(session: Session) {
         mut steering,
         interrupt,
         mut permission,
+        mut remote_control,
     } = controls;
     let request_input = Arc::new(request_input);
     let launched_bypass = skip_prompts;
     let mut skip_prompts = skip_prompts;
     let mut permission_open = true;
+    let mut remote_control_open = true;
+    let mut remote = RemoteLink::default();
+    let mut stopped_elsewhere = false;
+    let mut asking: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
 
     let mut pending_steers = std::collections::VecDeque::new();
-    let mut unrecorded_prompts = HashSet::from([first_prompt_id]);
+    let mut waits_for_first_prompt = first_prompt_id.is_none();
+    let mut unrecorded_prompts: HashSet<String> = first_prompt_id.into_iter().collect();
+    let mut sent_prompts = unrecorded_prompts.clone();
     let mut open_tools = HashSet::new();
     let mut steering_open = true;
     let mut interrupted = false;
     let mut interrupt_sent = false;
-    let mut any_done = false;
+    // An agent that has nothing to do yet may end without a word.
+    let mut any_done = waits_for_first_prompt;
     // Steers can be absorbed without a replay, so a held turn end must time out.
     const HELD_DONE_SETTLE: Duration = Duration::from_secs(5);
     let mut held_done: Option<(AgentEvent, tokio::time::Instant)> = None;
@@ -994,6 +1278,10 @@ async fn run_session(session: Session) {
                         if event_tx.send(Ok(AgentEvent::Error { message })).await.is_err() { break 'main; }
                         continue;
                     }
+                    if let Some(now) = remote.read(line) {
+                        if event_tx.send(Ok(AgentEvent::RemoteControlChanged(now))).await.is_err() { break 'main; }
+                        continue;
+                    }
                     let frame = match wire::parse_frame(line) {
                         Ok(frame) => frame,
                         Err(e) => {
@@ -1008,8 +1296,37 @@ async fn run_session(session: Session) {
                         }
                     };
                     if let Frame::ControlRequest(req) = frame {
-                        handle_control_request(req, skip_prompts, &request_input, &stdin_tx);
+                        let id = req.request_id.clone();
+                        asking.retain(|_, asked| !asked.is_finished());
+                        if let Some(asked) = handle_control_request(req, skip_prompts, &request_input, &stdin_tx) {
+                            asking.insert(id, asked);
+                        }
                         continue;
+                    }
+                    if let Frame::ControlCancel(cancel) = frame {
+                        if let Some(asked) = asking.remove(&cancel.request_id) {
+                            asked.abort();
+                            // Only then is it told that no one waits for the user's answer.
+                            if let Err(error) = asked.await && !error.is_cancelled() {
+                                log::error!("asking the user failed: {error}");
+                            }
+                            let resolved = AgentEvent::InputResolved { request_id: cancel.request_id };
+                            if event_tx.send(Ok(resolved)).await.is_err() { break 'main; }
+                        }
+                        continue;
+                    }
+                    if let Frame::User(ref user) = frame
+                        && remote.is_on()
+                        && user.parent_tool_use_id.is_none()
+                        && user.uuid.as_ref().is_some_and(|id| !sent_prompts.contains(id))
+                    {
+                        if user.was_interrupted() {
+                            stopped_elsewhere = pending_steers.is_empty();
+                        } else if let Some(text) = said_elsewhere(user)
+                            && event_tx.send(Ok(AgentEvent::UserMessage { text })).await.is_err()
+                        {
+                            break 'main;
+                        }
                     }
                     if let Frame::User(ref user) = frame {
                         if user.parent_tool_use_id.is_none()
@@ -1034,7 +1351,7 @@ async fn run_session(session: Session) {
                             }
                         }
                     }
-                    for ev in norm.normalize(frame, interrupted) {
+                    for ev in norm.normalize(frame, interrupted || stopped_elsewhere) {
                         match &ev {
                             AgentEvent::ToolCall { id, .. } => {
                                 open_tools.insert(id.clone());
@@ -1060,6 +1377,7 @@ async fn run_session(session: Session) {
                         }
                         if is_done {
                             any_done = true;
+                            stopped_elsewhere = false;
                             if interrupted {
                                 done_after_interrupt = true;
                                 break 'main;
@@ -1078,7 +1396,11 @@ async fn run_session(session: Session) {
 
             steer = steering.recv(), if steering_open && !interrupted => match steer {
                 Some(msg) => {
-                    let id = uuid::Uuid::new_v4().to_string();
+                    if std::mem::take(&mut waits_for_first_prompt) {
+                        any_done = false;
+                    }
+                    let id = msg.message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    sent_prompts.insert(id.clone());
                     let (images, image_problems) = load_image_blocks(&msg.attachments).await;
                     for message in image_problems {
                         if event_tx.send(Ok(AgentEvent::Error { message })).await.is_err() {
@@ -1112,6 +1434,14 @@ async fn run_session(session: Session) {
                     if stdin_tx.send(StdinMsg::Line(line)).is_err() { break 'main; }
                 }
                 Err(_) => permission_open = false,
+            },
+
+            changed = remote_control.changed(), if remote_control_open && !interrupted => match changed {
+                Ok(()) => {
+                    let line = remote.request_line(remote_control.borrow_and_update().as_deref());
+                    if stdin_tx.send(StdinMsg::Line(line)).is_err() { break 'main; }
+                }
+                Err(_) => remote_control_open = false,
             },
 
             _ = interrupt.cancelled(), if !interrupt_sent => {
@@ -1210,6 +1540,7 @@ fn permission_mode_name(permission: PermissionMode) -> &'static str {
         PermissionMode::AcceptEdits => "acceptEdits",
         PermissionMode::DontAsk => "dontAsk",
         PermissionMode::FullAccess => "bypassPermissions",
+        PermissionMode::Plan => "plan",
         PermissionMode::Auto | PermissionMode::ReadOnly | PermissionMode::ApproveForMe => "auto",
     }
 }
@@ -1224,42 +1555,103 @@ fn permission_args(permission: PermissionMode) -> &'static [&'static str] {
             "bypassPermissions",
             "--dangerously-skip-permissions",
         ],
+        PermissionMode::Plan => &["--permission-mode", "plan"],
         PermissionMode::Auto | PermissionMode::ReadOnly | PermissionMode::ApproveForMe => {
             &["--permission-mode", "auto"]
         }
     }
 }
 
-/// The CLI blocks until every `can_use_tool` request gets a response.
+/// What a message that Crab did not send says, if the user wrote it: on their phone, say.
+fn said_elsewhere(message: &wire::MessageFrame) -> Option<String> {
+    let content = &message.message.content;
+    if message.is_made_up() {
+        return None;
+    }
+    let has_image = || {
+        content.as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+        })
+    };
+    history::message_text(content)
+        // Another of the user's sessions wrote it, not the user.
+        .filter(|text| !text.contains("<cross-session-message "))
+        .or_else(|| has_image().then(|| "[image]".to_owned()))
+}
+
+/// Has the user say whether Claude may go to work on the plan it wrote, whatever else it may do
+/// without asking.
+fn ask_about_plan(
+    req: ControlRequestFrame,
+    request_input: &Arc<RequestInputFn>,
+    stdin_tx: &mpsc::UnboundedSender<StdinMsg>,
+) -> tokio::task::JoinHandle<()> {
+    let request_input = Arc::clone(request_input);
+    let stdin_tx = stdin_tx.clone();
+    tokio::spawn(async move {
+        let question = UserInputQuestion {
+            id: uuid::Uuid::new_v4().to_string(),
+            header: PLAN_HEADER.into(),
+            question: t!("Go to work on this plan?").to_string(),
+            options: vec![PLAN_APPROVE.into(), PLAN_KEEP.into()],
+            multi_select: false,
+            prefill: None,
+            multiline: false,
+            accepts_typed_answer: true,
+        };
+        let answers = (request_input)(vec![question]).await.unwrap_or_default();
+        let answer = answers
+            .iter()
+            .flat_map(|answer| &answer.labels)
+            .map(|label| label.trim())
+            .find(|label| !label.is_empty());
+        let response = match answer {
+            Some(PLAN_APPROVE) => allow_response(req.request.input),
+            None | Some(PLAN_KEEP) => deny_response(
+                "The user wants to keep planning. Stop here and wait for their next message.",
+            ),
+            Some(wish) => deny_response(&format!("The user wants the plan changed: {wish}")),
+        };
+        let line = control_response_line(&req.request_id, response);
+        if stdin_tx.send(StdinMsg::Line(line)).is_err() {
+            log::debug!("claude stdin writer gone before the answer to its plan was sent");
+        }
+    })
+}
+
+/// The CLI blocks until every `can_use_tool` request gets a response. Returns what waits for the
+/// user's answer, when it is up to them.
 fn handle_control_request(
     req: ControlRequestFrame,
     skip_prompts: bool,
     request_input: &Arc<RequestInputFn>,
     stdin_tx: &mpsc::UnboundedSender<StdinMsg>,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     match req.request.subtype.as_str() {
-        "can_use_tool" => {}
-        "elicitation" => {
-            answer_elicitation(req, request_input, stdin_tx);
-            return;
+        "can_use_tool" if req.request.tool_name == PLAN_TOOL => {
+            return Some(ask_about_plan(req, request_input, stdin_tx));
         }
+        "can_use_tool" => {}
+        "elicitation" => return answer_elicitation(req, request_input, stdin_tx),
         subtype => {
             log::warn!("claude sent an unsupported {subtype} request; answering with an error");
             let error = format!("Crab can't answer {subtype} requests.");
             let line = control_error_line(&req.request_id, &error);
             stdin_tx.send(StdinMsg::Line(line)).ok();
-            return;
+            return None;
         }
     }
     if req.request.tool_name != "AskUserQuestion" {
         if skip_prompts {
             let line = control_response_line(&req.request_id, allow_response(req.request.input));
             stdin_tx.send(StdinMsg::Line(line)).ok();
-            return;
+            return None;
         }
         let request_input = Arc::clone(request_input);
         let stdin_tx = stdin_tx.clone();
-        tokio::spawn(async move {
+        return Some(tokio::spawn(async move {
             let question = permission_question(&req.request.tool_name, &req.request.input);
             // A dropped sender must deny, never allow.
             let answers = (request_input)(vec![question.clone()])
@@ -1279,12 +1671,11 @@ fn handle_control_request(
             };
             let line = control_response_line(&req.request_id, response);
             stdin_tx.send(StdinMsg::Line(line)).ok();
-        });
-        return;
+        }));
     }
     let request_input = Arc::clone(request_input);
     let stdin_tx = stdin_tx.clone();
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let request_id = req.request_id;
         let input = req.request.input;
         let questions = parse_questions(&input);
@@ -1295,7 +1686,7 @@ fn handle_control_request(
         if stdin_tx.send(StdinMsg::Line(line)).is_err() {
             log::debug!("claude stdin writer gone before the AskUserQuestion answer was sent");
         }
-    });
+    }))
 }
 
 fn elicitation_question(request: &ControlRequestBody) -> Option<UserInputQuestion> {
@@ -1333,7 +1724,7 @@ fn answer_elicitation(
     req: ControlRequestFrame,
     request_input: &Arc<RequestInputFn>,
     stdin_tx: &mpsc::UnboundedSender<StdinMsg>,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     let request_id = req.request_id;
     let Some(question) = elicitation_question(&req.request) else {
         log::warn!(
@@ -1345,11 +1736,11 @@ fn answer_elicitation(
         );
         let line = control_response_line(&request_id, serde_json::json!({ "action": "decline" }));
         stdin_tx.send(StdinMsg::Line(line)).ok();
-        return;
+        return None;
     };
     let request_input = Arc::clone(request_input);
     let stdin_tx = stdin_tx.clone();
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let answers = (request_input)(vec![question.clone()])
             .await
             .unwrap_or_default();
@@ -1371,7 +1762,7 @@ fn answer_elicitation(
         if stdin_tx.send(StdinMsg::Line(line)).is_err() {
             log::debug!("claude stdin writer gone before the elicitation answer was sent");
         }
-    });
+    }))
 }
 
 fn parse_questions(input: &Value) -> Vec<UserInputQuestion> {
@@ -1462,6 +1853,29 @@ fn flag_settings(request: &RunRequest) -> serde_json::Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_lists_the_project_instructions_claude_reads() {
+        let config = tempfile::tempdir().expect("config directory");
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let cwd = workspace.path();
+        std::fs::create_dir(cwd.join(".claude")).expect("a directory");
+        let project = || -> Vec<(PathBuf, bool)> {
+            memory_files_in(cwd, config.path())
+                .into_iter()
+                .filter(|file| file.scope == MemoryScope::Project)
+                .map(|file| (file.path, file.exists))
+                .collect()
+        };
+        assert_eq!(project(), [(cwd.join("CLAUDE.md"), false)]);
+        std::fs::write(cwd.join("AGENTS.md"), "").expect("a file");
+        assert_eq!(project(), [(cwd.join("AGENTS.md"), true)]);
+        let nested = cwd.join(".claude").join("CLAUDE.md");
+        std::fs::write(&nested, "").expect("a file");
+        assert_eq!(project(), [(nested, true)]);
+        let listed = memory_files_in(cwd, config.path());
+        assert!(listed.iter().all(|file| file.scope != MemoryScope::Notes));
+    }
     use serde_json::json;
 
     async fn answer_to(
@@ -1586,6 +2000,7 @@ mod tests {
             chrome: false,
             drop_prompt: None,
             ephemeral: false,
+            prompt_id: None,
         };
         assert!(flag_settings(&request).is_empty());
         request.auto_compact_tokens = Some(150_000);
@@ -1612,6 +2027,7 @@ mod tests {
             chrome: true,
             drop_prompt: None,
             ephemeral: false,
+            prompt_id: None,
         };
         let harness = ClaudeHarness::new();
         let args = |request: &RunRequest| -> Vec<String> {
@@ -1648,6 +2064,7 @@ mod tests {
             chrome: false,
             drop_prompt: None,
             ephemeral: false,
+            prompt_id: None,
         };
         let harness = ClaudeHarness::new();
         let persists = |request: &RunRequest| {
@@ -1790,6 +2207,7 @@ mod tests {
             PermissionMode::FullAccess,
             PermissionMode::ReadOnly,
             PermissionMode::ApproveForMe,
+            PermissionMode::Plan,
         ] {
             assert_eq!(
                 permission_args(mode)[1],

@@ -3294,6 +3294,14 @@ impl Terminal {
         }
     }
 
+    /// Whether `process_id` was started in this terminal and still runs.
+    pub fn runs(&self, process_id: u32) -> bool {
+        match &self.terminal_type {
+            TerminalType::Pty { info, .. } => info.runs(process_id),
+            TerminalType::DisplayOnly => false,
+        }
+    }
+
     pub fn shell_integration_injected(&self) -> bool {
         self.shell_integration_injected
     }

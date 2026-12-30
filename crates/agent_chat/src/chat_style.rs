@@ -230,8 +230,8 @@ const GSPIN_MIDDLE_TINT: u32 = 0xEDB185;
 const GSPIN_BOTTOM_TINT: u32 = 0xF888A0;
 const GSPIN_DIM: f32 = 0.3;
 const GRADIENT_SPIN_MS: u64 = 900;
-const LOGO_PATH: &str = "icons/crab_mark.svg";
-const LOGO_ASPECT: f32 = 628. / 644.;
+const LOGO_PATH: &str = "images/crab_mark.svg";
+const LOGO_ASPECT: f32 = 146. / 78.;
 const LOGO_BANDS: usize = 6;
 
 fn lerp(from: f32, to: f32, t: f32) -> f32 {
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn spinner_wave_rises_from_the_chin_to_the_antler_tips() {
+    fn spinner_wave_rises_from_the_bottom_to_the_claws() {
         assert_eq!(logo_band_phase(LOGO_BANDS - 1), 0.0);
         assert!(logo_band_phase(LOGO_BANDS - 1) < logo_band_phase(0));
         assert_eq!(logo_band_tint(0), rgb(GSPIN_TOP_TINT).into());

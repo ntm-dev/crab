@@ -117,13 +117,16 @@ impl ActivityBarEntry {
         }
     }
 
-    /// The action the entry's button dispatches, its tooltip, whether the button is
-    /// shown as active, and the focus handle to focus before dispatching.
-    fn button_state(
-        &self,
-        window: &Window,
-        cx: &App,
-    ) -> (Box<dyn Action>, SharedString, bool, FocusHandle) {
+    /// The action that shows the entry's panel, whose key binding its tooltip names.
+    fn toggle_action(&self, window: &Window, cx: &App) -> Box<dyn Action> {
+        match self {
+            ActivityBarEntry::Panel { panel, .. } => panel.toggle_action(window, cx),
+        }
+    }
+
+    /// The action the entry's button dispatches, whether the button is shown as active, and
+    /// the focus handle to focus before dispatching.
+    fn button_state(&self, window: &Window, cx: &App) -> (Box<dyn Action>, bool, FocusHandle) {
         match self {
             ActivityBarEntry::Panel {
                 dock,
@@ -132,9 +135,9 @@ impl ActivityBarEntry {
                 ..
             } => {
                 let dock = dock.read(cx);
-                let (action, tooltip, is_active) =
+                let (action, _, is_active) =
                     dock.panel_button_action(*panel_index, icon_tooltip, window, cx);
-                (action, tooltip, is_active, dock.focus_handle(cx))
+                (action, is_active, dock.focus_handle(cx))
             }
         }
     }
@@ -308,7 +311,7 @@ impl ActivityBar {
         let Some(entry) = entries.iter().find(|entry| entry.key() == key) else {
             return false;
         };
-        let (action, _, _, focus_handle) = entry.button_state(window, cx);
+        let (action, _, focus_handle) = entry.button_state(window, cx);
         activate_panel_button(&focus_handle, &*action, window, cx);
         true
     }
@@ -320,7 +323,9 @@ impl ActivityBar {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let key = entry.key();
-        let (action, tooltip, is_active, focus_handle) = entry.button_state(window, cx);
+        let (action, is_active, focus_handle) = entry.button_state(window, cx);
+        let tooltip = entry.label();
+        let tooltip_action = entry.toggle_action(window, cx);
         let (icon, icon_tooltip) = match &entry {
             ActivityBarEntry::Panel {
                 icon, icon_tooltip, ..
@@ -342,9 +347,8 @@ impl ActivityBar {
             let action = action.boxed_clone();
             let focus_handle = focus_handle.clone();
             let tooltip = tooltip.clone();
-            // Include active state in element ID to invalidate the cached
-            // tooltip when panel state changes (e.g., via keyboard shortcut)
-            IconButton::new((key, is_active as u64), icon)
+            let tooltip_action = tooltip_action.boxed_clone();
+            IconButton::new(key, icon)
                 .size(ButtonSize::Large)
                 .width(button_width)
                 .height(button_height.into())
@@ -356,12 +360,11 @@ impl ActivityBar {
                 .tab_index(0isize)
                 .aria_label(i18n::translate(icon_tooltip))
                 .on_click({
-                    let action = action.boxed_clone();
                     move |_, window, cx| activate_panel_button(&focus_handle, &*action, window, cx)
                 })
                 .when(!is_menu_open, |this| {
                     this.tooltip(move |_window, cx| {
-                        Tooltip::for_action(tooltip.clone(), &*action, cx)
+                        Tooltip::for_action(tooltip.clone(), &*tooltip_action, cx)
                     })
                 })
         };

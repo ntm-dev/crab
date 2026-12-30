@@ -1,6 +1,7 @@
 //! The Claude Code sessions that go on right now, in a terminal or in the background, as
 //! `claude agents` lists them.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -58,8 +59,39 @@ impl Listed {
             state,
             process,
             started_at: self.started_at.unwrap_or_default() / 1_000,
+            web_id: None,
         })
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Registered {
+    session_id: String,
+    bridge_session_id: Option<String>,
+}
+
+/// The sessions that have Remote Control on, each with the id of its page on the web. `claude
+/// agents` does not say so, but each process notes it in a file of its own.
+pub(crate) fn web_ids(config_dir: &Path) -> HashMap<String, String> {
+    let Ok(files) = std::fs::read_dir(config_dir.join("sessions")) else {
+        return HashMap::new();
+    };
+    files
+        .flatten()
+        .map(|file| file.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .filter_map(|path| {
+            let written = std::fs::read(path).ok()?;
+            // The file is written in place: what an earlier, longer version left may follow.
+            let registered = serde_json::Deserializer::from_slice(&written)
+                .into_iter::<Registered>()
+                .next()?
+                .ok()?;
+            Some((registered.session_id, registered.bridge_session_id?))
+        })
+        .filter(|(_, web_id)| super::cloud::web_url(web_id).is_some())
+        .collect()
 }
 
 fn parse(output: &[u8]) -> Result<Vec<RunningSession>, HarnessError> {
@@ -207,6 +239,27 @@ mod tests {
         );
         assert_eq!(sessions[0].started_at, 1_798_545_195);
         assert!(parse(b"Usage: claude agents").is_err());
+    }
+
+    #[test]
+    fn sessions_with_remote_control_have_their_page() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(web_ids(directory.path()).is_empty());
+        let sessions = directory.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        for (file, text) in [
+            ("1.json", r#"{"pid":1,"sessionId":"one","bridgeSessionId":"session_1a"} "}"#),
+            ("2.json", r#"{"pid":2,"sessionId":"two"}"#),
+            ("3.json", r#"{"pid":3,"sessionId":"three","bridgeSessionId":"../x"}"#),
+            ("4.json", "nonsense"),
+            ("5.key", r#"{"sessionId":"five","bridgeSessionId":"session_5"}"#),
+        ] {
+            std::fs::write(sessions.join(file), text).unwrap();
+        }
+        assert_eq!(
+            web_ids(directory.path()),
+            HashMap::from([("one".to_string(), "session_1a".to_string())])
+        );
     }
 
     /// A stand-in for the CLI in `directory`, with one background session that is listed for as

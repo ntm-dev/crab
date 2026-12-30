@@ -59,6 +59,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    cx.set_global(agent_chat::ChatDetails(chat_live::chat_details));
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(chat_live::open)

@@ -122,6 +122,21 @@ impl DiagramView {
         });
     }
 
+    /// Makes the fields again for `window`, with what is typed in them.
+    pub(crate) fn remake_schedule_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(typed) = self.editing.schedule.fields.take() else {
+            return;
+        };
+        self.sync_schedule(window, cx);
+        let Some(fields) = &self.editing.schedule.fields else {
+            return;
+        };
+        for (from, to) in [(typed.time, &fields.time), (typed.date, &fields.date)] {
+            let text = from.read(cx).text(cx);
+            to.update(cx, |editor, cx| editor.set_text(text, window, cx));
+        }
+    }
+
     /// Saves what the form says, or says why it can't.
     pub(crate) fn save_schedule(&mut self, cx: &mut Context<Self>) {
         self.editing.schedule.error = self.try_save_schedule(cx).err();

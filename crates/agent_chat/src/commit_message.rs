@@ -125,6 +125,7 @@ async fn run_once(
         chrome: false,
         drop_prompt: None,
         ephemeral: true,
+        prompt_id: None,
     };
     let (steering_tx, steering) = tokio::sync::mpsc::channel(1);
     let (permission_tx, permission_changes) = tokio::sync::watch::channel(permission);
@@ -138,6 +139,7 @@ async fn run_once(
         steering,
         interrupt,
         permission: permission_changes,
+        remote_control: tokio::sync::watch::channel(None).1,
     };
     let mut events = harness.run(request, controls).await?;
     let mut current = String::new();

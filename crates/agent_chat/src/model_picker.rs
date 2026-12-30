@@ -32,11 +32,11 @@ const LIST_HEADER_HEIGHT: f32 = 40.;
 const HEADER_HEIGHT: f32 = 48.;
 const HEADER_HEIGHT_SINGLE: f32 = 36.;
 const SIDE_BUTTON_WIDTH: f32 = 32.;
-const SLIDER_HEIGHT: f32 = 36.;
-const RAIL_HEIGHT: f32 = 28.;
+const SLIDER_HEIGHT: f32 = 18.;
+const RAIL_HEIGHT: f32 = 14.;
 const RAIL_TOP: f32 = (SLIDER_HEIGHT - RAIL_HEIGHT) / 2.;
-const THUMB_WIDTH: f32 = 44.;
-const THUMB_HEIGHT: f32 = 32.;
+const THUMB_WIDTH: f32 = 28.;
+const THUMB_HEIGHT: f32 = 16.;
 const THUMB_INSET: f32 = THUMB_WIDTH / 2.;
 const FILL_PAST: f32 = RAIL_HEIGHT / 2.;
 const SLIDER_TOP: f32 = 2.;
@@ -548,7 +548,7 @@ impl ModelPicker {
         cx.notify();
     }
 
-    fn show_permissions(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_permissions(&mut self, cx: &mut Context<Self>) {
         self.page = Page::Permissions;
         cx.notify();
     }
@@ -1751,7 +1751,7 @@ mod tests {
     fn full_tray_grows_with_settings_then_caps() {
         assert_eq!(full_tray_height(0, false), 0.);
         assert_eq!(full_tray_height(2, false), 71.);
-        assert_eq!(full_tray_height(1, true), 32. + 24. + 36. + 2. + 7.);
+        assert_eq!(full_tray_height(1, true), 32. + 24. + 18. + 2. + 7.);
         assert_eq!(full_tray_height(12, true), FULL_TRAY_MAX_HEIGHT);
     }
 }

@@ -231,7 +231,7 @@ impl PickerDelegate for SavedChatDelegate {
             return;
         };
         let opening = self.store.update(cx, |store, cx| {
-            store.continue_external(chat.kind, chat.root, chat.session, cx)
+            store.continue_external(chat.kind, chat.root, None, chat.session, cx)
         });
         let workspace = self.workspace.clone();
         window

@@ -9,10 +9,10 @@ use uuid::Uuid;
 
 use crate::{
     CloseWindow, DisableCompactAuxiliaryWindow, DisableWindowAlwaysOnTop,
-    EnableCompactAuxiliaryWindow, EnableWindowAlwaysOnTop, Event as WorkspaceEvent, ItemHandle,
-    Pane, PaneGroup, SplitDirection, TabBarSettings, ToggleCompactAuxiliaryWindow,
-    ToggleWindowAlwaysOnTop, Workspace, WorkspaceId, build_serialized_pane_group,
-    client_side_decorations,
+    EnableCompactAuxiliaryWindow, EnableWindowAlwaysOnTop, Event as WorkspaceEvent, Item,
+    ItemHandle, MultiWorkspace, Pane, PaneGroup, SplitDirection, TabBarSettings,
+    ToggleCompactAuxiliaryWindow, ToggleWindowAlwaysOnTop, Workspace, WorkspaceId,
+    build_serialized_pane_group, client_side_decorations,
     persistence::model::{SerializedAuxiliaryWindow, SerializedPaneGroup},
 };
 use settings::Settings as _;
@@ -291,7 +291,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !item.can_split(cx) {
+        let possible = if move_item {
+            item.can_move_to_window(cx)
+        } else {
+            item.can_split(cx)
+        };
+        if !possible {
             return;
         }
         let always_on_top = window.is_window_always_on_top();
@@ -433,10 +438,8 @@ impl Workspace {
         restored_items
     }
 
-    pub(crate) fn auxiliary_workspaces(
-        &self,
-        cx: &App,
-    ) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
+    /// The windows items of this workspace were moved into.
+    pub fn auxiliary_workspaces(&self, cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
         self.auxiliary_windows
             .iter()
             .filter_map(|auxiliary| {
@@ -444,6 +447,133 @@ impl Workspace {
                 Some(((*auxiliary).into(), workspace))
             })
             .collect()
+    }
+
+    /// The workspace with the panels: this one, or the one this window's items came from.
+    pub fn main_handle(&self) -> WeakEntity<Workspace> {
+        self.auxiliary_main
+            .as_ref()
+            .map_or_else(|| self.weak_self.clone(), |main| main.workspace.clone())
+    }
+
+    /// Calls `action` with the workspace that has the panels, and brings its window to the front
+    /// when that is not this one.
+    pub fn in_main_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) {
+        let Some(main) = self.auxiliary_main.clone() else {
+            action(self, window, cx);
+            return;
+        };
+        let Some(workspace) = main.workspace.upgrade() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            main.window
+                .update(cx, |_, window, cx| {
+                    show_workspace(&workspace, window, cx);
+                    workspace.update(cx, |workspace, cx| action(workspace, window, cx));
+                })
+                .log_err();
+        });
+    }
+
+    /// The other windows of this project that items can be in.
+    fn other_workspaces(&self, cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
+        let main = self
+            .auxiliary_main
+            .as_ref()
+            .and_then(|main| Some((main.window, main.workspace.upgrade()?)));
+        let Some((window, workspace)) = main else {
+            return self.auxiliary_workspaces(cx);
+        };
+        let this = self.weak_self.entity_id();
+        let mut others = workspace.read(cx).auxiliary_workspaces(cx);
+        others.retain(|(_, workspace)| workspace.entity_id() != this);
+        others.insert(0, (window, workspace));
+        others
+    }
+
+    /// The first open item of type `T` that `matches`, in this window or another one of this
+    /// project. Go to it with [`Workspace::activate_item_in_windows`].
+    pub fn find_item_in_windows<T: Item>(
+        &self,
+        cx: &App,
+        matches: impl Fn(&T, &App) -> bool,
+    ) -> Option<Entity<T>> {
+        self.items_of_type::<T>(cx)
+            .find(|item| matches(item.read(cx), cx))
+            .or_else(|| {
+                self.other_workspaces(cx)
+                    .into_iter()
+                    .find_map(|(_, workspace)| {
+                        workspace
+                            .read(cx)
+                            .items_of_type::<T>(cx)
+                            .find(|item| matches(item.read(cx), cx))
+                    })
+            })
+    }
+
+    /// Goes to the tab of `item`, and to its window if that is another one of this project.
+    pub fn activate_item_in_windows(
+        &mut self,
+        item: &dyn ItemHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.activate_item(item, true, true, window, cx) {
+            return true;
+        }
+        let item_id = item.item_id();
+        let Some((other_window, workspace)) = self
+            .other_workspaces(cx)
+            .into_iter()
+            .find(|(_, workspace)| workspace.read(cx).pane_for_item_id(item_id).is_some())
+        else {
+            return false;
+        };
+        let item = item.boxed_clone();
+        cx.defer(move |cx| {
+            other_window
+                .update(cx, |_, window, cx| {
+                    show_workspace(&workspace, window, cx);
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.activate_item(item.as_ref(), true, true, window, cx)
+                    });
+                })
+                .log_err();
+        });
+        true
+    }
+
+    /// Moves `item` into `pane` of this window from the other window of this project it is open
+    /// in. `None` when it is in no other.
+    pub fn bring_item_from_other_window(
+        &mut self,
+        item: Box<dyn ItemHandle>,
+        pane: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<anyhow::Result<bool>>> {
+        let item_id = item.item_id();
+        let source = self
+            .other_workspaces(cx)
+            .into_iter()
+            .find_map(|(window, workspace)| {
+                Some((window, workspace.read(cx).pane_for_item_id(item_id)?))
+            })?;
+        Some(clone_item_into_window(
+            item,
+            self.database_id,
+            window.window_handle(),
+            move |_, _| Some(pane),
+            Some(source),
+            cx,
+        ))
     }
 
     pub(crate) fn serialize_auxiliary_main(&self, cx: &mut App) {
@@ -608,7 +738,7 @@ impl Workspace {
             .map(|item| {
                 (
                     Some(item.item_id()) == active_item_id,
-                    item.clone_on_split(database_id, window, cx),
+                    item.move_to_window(database_id, window, cx),
                 )
             })
             .collect::<Vec<_>>();
@@ -665,6 +795,17 @@ async fn restore_auxiliary_center(
     Some(items)
 }
 
+/// Brings `window` to the front with `workspace` shown in it.
+fn show_workspace(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    window.activate_window();
+    if let Some(windows) = window.root::<MultiWorkspace>().flatten() {
+        windows.update(cx, |windows, cx| {
+            windows.activate(workspace.clone(), None, window, cx)
+        });
+    }
+}
+
+/// Puts a copy of `item` in the target window, or `item` itself when it moves there.
 fn clone_item_into_window(
     item: Box<dyn ItemHandle>,
     database_id: Option<WorkspaceId>,
@@ -674,10 +815,15 @@ fn clone_item_into_window(
     cx: &mut App,
 ) -> Task<anyhow::Result<bool>> {
     let item_id = item.item_id();
+    let moves = move_from.is_some();
     cx.spawn(async move |cx| {
         let clone = target_window
             .update(cx, |_, window, cx| {
-                item.clone_on_split(database_id, window, cx)
+                if moves {
+                    item.move_to_window(database_id, window, cx)
+                } else {
+                    item.clone_on_split(database_id, window, cx)
+                }
             })?
             .await;
         let Some(clone) = clone else {
@@ -777,6 +923,126 @@ mod tests {
         });
         let auxiliary: AnyWindowHandle = auxiliary.into();
         assert!(!cx.windows().contains(&auxiliary));
+    }
+
+    /// An item with one of itself only: it goes to another window whole, and can't be split.
+    struct MoveOnlyItem {
+        focus_handle: gpui::FocusHandle,
+    }
+
+    impl gpui::EventEmitter<()> for MoveOnlyItem {}
+
+    impl gpui::Focusable for MoveOnlyItem {
+        fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for MoveOnlyItem {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle)
+        }
+    }
+
+    impl Item for MoveOnlyItem {
+        type Event = ();
+
+        fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+            "Move only".into()
+        }
+
+        fn can_move_to_window(&self) -> bool {
+            true
+        }
+
+        fn move_to_window(
+            &mut self,
+            _: Option<WorkspaceId>,
+            _: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Task<Option<Entity<Self>>> {
+            Task::ready(Some(cx.entity()))
+        }
+    }
+
+    #[gpui::test]
+    async fn test_item_that_cannot_be_split_moves_whole_and_comes_back(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let item = cx.new(|cx| MoveOnlyItem {
+            focus_handle: cx.focus_handle(),
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx)
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let open = |move_item: bool, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_item_in_auxiliary_window(
+                    Box::new(item.clone()),
+                    pane.clone(),
+                    move_item,
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, _| workspace.auxiliary_windows.clone())
+        };
+        assert!(open(false, cx).is_empty(), "it can't be copied");
+
+        for _ in 0..2 {
+            let auxiliary = open(true, cx)[0];
+            assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 0);
+            let auxiliary_workspace = auxiliary
+                .read_with(cx, |auxiliary, _| auxiliary.workspace().clone())
+                .unwrap();
+            assert_eq!(
+                auxiliary_workspace.read_with(cx, |workspace, cx| workspace
+                    .active_item(cx)
+                    .map(|item| item.item_id())),
+                Some(item.entity_id())
+            );
+            let find = |workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+                workspace.read_with(cx, |workspace, cx| {
+                    workspace.find_item_in_windows::<MoveOnlyItem>(cx, |_, _| true)
+                })
+            };
+            assert_eq!(find(&workspace, cx), Some(item.clone()));
+            assert_eq!(find(&auxiliary_workspace, cx), Some(item.clone()));
+            assert!(workspace.update_in(cx, |workspace, window, cx| {
+                workspace.activate_item_in_windows(&item, window, cx)
+            }));
+            cx.run_until_parked();
+            assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 0);
+
+            auxiliary
+                .update(cx, |auxiliary, window, cx| {
+                    auxiliary.close_window(&CloseWindow, window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(
+                pane.read_with(cx, |pane, _| pane.active_item().map(|item| item.item_id())),
+                Some(item.entity_id())
+            );
+        }
+
+        open(true, cx);
+        let brought = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.bring_item_from_other_window(Box::new(item.clone()), pane.clone(), window, cx)
+        });
+        assert!(brought.expect("it is in another window").await.unwrap());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 1);
+        assert!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .auxiliary_workspaces(cx)
+                .is_empty()),
+            "a window left without items closes"
+        );
     }
 
     #[gpui::test]

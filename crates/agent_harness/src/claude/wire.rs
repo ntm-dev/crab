@@ -10,6 +10,8 @@ pub(crate) enum Frame {
     RateLimit(RateLimitFrame),
     Result(ResultFrame),
     ControlRequest(ControlRequestFrame),
+    /// Claude no longer waits for the answer to a request: it was answered elsewhere, say.
+    ControlCancel(ControlCancelFrame),
     Other,
 }
 
@@ -111,6 +113,24 @@ pub(crate) struct MessageFrame {
     pub message: MessageBody,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, rename = "isMeta")]
+    pub is_meta: Option<Value>,
+    #[serde(default, rename = "isSynthetic")]
+    pub is_synthetic: Option<Value>,
+}
+
+impl MessageFrame {
+    /// Whether this is what the CLI says in the user's name when a turn is stopped.
+    pub fn was_interrupted(&self) -> bool {
+        let is_marker = |text: &str| text.trim_start().starts_with("[Request interrupted");
+        self.message.content.as_str().is_some_and(is_marker)
+            || self.message.blocks().any(|block| is_marker(&block.text))
+    }
+
+    /// Whether the CLI wrote the message itself, and not the user.
+    pub fn is_made_up(&self) -> bool {
+        [&self.is_meta, &self.is_synthetic].contains(&&Some(Value::Bool(true)))
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -206,6 +226,12 @@ pub(crate) struct UsageBody {
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub(crate) struct ControlCancelFrame {
+    #[serde(default)]
+    pub request_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct ControlRequestFrame {
     #[serde(default)]
     pub request_id: String,
@@ -280,6 +306,7 @@ pub(crate) fn parse_frame(line: &str) -> Result<Frame, serde_json::Error> {
         "rate_limit_event" => Frame::RateLimit(serde_json::from_value(value)?),
         "result" => Frame::Result(serde_json::from_value(value)?),
         "control_request" => Frame::ControlRequest(serde_json::from_value(value)?),
+        "control_cancel_request" => Frame::ControlCancel(serde_json::from_value(value)?),
         _ => Frame::Other,
     };
     Ok(frame)
