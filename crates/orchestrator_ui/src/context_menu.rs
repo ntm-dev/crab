@@ -7,6 +7,7 @@ use crate::{
     geometry::{NODE_SIZE, Point, handle_at, node_at, to_world},
     minimap::MinimapView as _,
     node_chat::NodeChat,
+    panel::export_diagram,
     view::DiagramView,
 };
 use gpui::{
@@ -16,6 +17,7 @@ use gpui::{
 use i18n::t;
 use orchestrator::Node;
 use ui::{ContextMenu, ContextMenuEntry, prelude::*};
+use util::ResultExt as _;
 
 /// How far a duplicate sits from the node it copies, right and down, in world units.
 const DUPLICATE_OFFSET: f32 = 32.;
@@ -227,6 +229,11 @@ impl DiagramView {
                     .handler(on(|view, _, cx| view.fit_to_window(cx))),
             )
             .separator()
+            .item(
+                ContextMenuEntry::new(t!("Export to TOML"))
+                    .disabled(!has_nodes)
+                    .handler(on(|view, _, cx| view.export(cx))),
+            )
             .submenu(t!("Settings"), move |menu, _, _| {
                 menu.toggleable_entry(
                     t!("Animation"),
@@ -260,6 +267,17 @@ impl DiagramView {
                 )
             })
         })
+    }
+
+    /// Exports the diagram as drawn, changes not saved yet included.
+    fn export(&self, cx: &mut Context<Self>) {
+        if let Some(workspace) = &self.workspace {
+            workspace
+                .update(cx, |workspace, cx| {
+                    export_diagram(&self.diagram, workspace, cx)
+                })
+                .log_err();
+        }
     }
 
     /// The open menu, drawn over everything at the point of the right click.

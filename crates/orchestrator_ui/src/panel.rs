@@ -19,11 +19,11 @@ use gpui::{
 };
 use i18n::{n, t};
 use orchestrator::{
-    Diagram, DiagramStore, DiagramSummary, LoadError, Run, Status, Workflow, diagrams_directory,
+    Diagram, DiagramStore, DiagramSummary, LoadError, Run, Status, diagrams_directory,
 };
 use settings::{DockSide, Settings as _};
 use std::{path::PathBuf, time::SystemTime};
-use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, ContextMenuEntry, PopoverMenu, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     Toast, Workspace,
@@ -432,17 +432,29 @@ impl DiagramPanel {
         .detach();
     }
 
-    /// Saves the workflow written as TOML in `source` as a new diagram, its boxes laid out like
-    /// the view's "Auto layout" does, and returns its id. A file that is not a valid workflow
-    /// saves nothing.
+    fn export(&mut self, id: &str, cx: &mut Context<Self>) {
+        match self.store.load(id) {
+            Ok(diagram) => {
+                self.workspace
+                    .update(cx, |workspace, cx| export_diagram(&diagram, workspace, cx))
+                    .log_err();
+            }
+            Err(error) => self.show_error(export_error_message(&error), cx),
+        }
+    }
+
+    /// Saves the workflow written as TOML in `source` as a new diagram and returns its id. Its
+    /// boxes sit where the file says, or, when it does not say so for all, like the view's "Auto
+    /// layout" puts them. A file that is not a valid workflow saves nothing.
     pub(crate) fn import_workflow(
         &mut self,
         source: &str,
         cx: &mut Context<Self>,
     ) -> Result<String> {
-        let workflow = Workflow::parse(source)?;
-        let mut diagram = Diagram::from_workflow(&workflow)?;
-        auto_place(&mut diagram);
+        let (mut diagram, all_placed) = Diagram::from_toml(source)?;
+        if !all_placed {
+            auto_place(&mut diagram);
+        }
         let diagram = self.store.save_new(diagram)?;
         self.selected = Some(diagram.id.clone());
         self.refresh(cx);
@@ -644,6 +656,9 @@ impl DiagramPanel {
         cx: &mut Context<Self>,
     ) {
         let panel = cx.entity().downgrade();
+        let has_nodes = self
+            .summary(&id)
+            .is_some_and(|summary| summary.node_count > 0);
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
             menu.entry(t!("Rename"), None, {
                 let (panel, id) = (panel.clone(), id.clone());
@@ -661,6 +676,18 @@ impl DiagramPanel {
                         .log_err();
                 }
             })
+            .item(
+                ContextMenuEntry::new(t!("Export to TOML"))
+                    .disabled(!has_nodes)
+                    .handler({
+                        let (panel, id) = (panel.clone(), id.clone());
+                        move |_, cx| {
+                            panel
+                                .update(cx, |panel, cx| panel.export(&id, cx))
+                                .log_err();
+                        }
+                    }),
+            )
             .separator()
             .entry(t!("Delete…"), None, move |window, cx| {
                 panel
@@ -1041,6 +1068,72 @@ pub(crate) fn new_diagram_in_workspace(
         Err(error) => create_error_message(&error),
     };
     workspace.show_toast(error_toast(message), cx);
+}
+
+/// Asks where to save `diagram` as a workflow TOML file, which "Import from TOML" reads back,
+/// and writes it there. A diagram that cannot run yet is refused before asking.
+pub(crate) fn export_diagram(
+    diagram: &Diagram,
+    workspace: &mut Workspace,
+    cx: &mut Context<Workspace>,
+) {
+    let source = match diagram.to_toml() {
+        Ok(source) => source,
+        Err(error) => {
+            workspace.show_toast(error_toast(export_error_message(&error)), cx);
+            return;
+        }
+    };
+    // The folder of a remote project is not on this machine.
+    let directory = workspace
+        .root_paths(cx)
+        .into_iter()
+        .next()
+        .filter(|_| workspace.project().read(cx).is_local())
+        .map_or_else(|| paths::home_dir().clone(), |root| root.to_path_buf());
+    let picked = cx.prompt_for_new_path(&directory, Some(&export_file_name(&diagram.title)));
+    cx.spawn(async move |workspace, cx| {
+        let written = match picked.await {
+            Ok(Ok(Some(path))) => {
+                cx.background_spawn(async move {
+                    std::fs::write(&path, source)?;
+                    anyhow::Ok(path)
+                })
+                .await
+            }
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(None)) | Err(_) => return,
+        };
+        let message = match written {
+            Ok(path) => t!(
+                "Saved the agent workflow to {path}",
+                path = path.display().to_string()
+            ),
+            Err(error) => export_error_message(&error),
+        };
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_toast(error_toast(message), cx)
+            })
+            .log_err();
+    })
+    .detach();
+}
+
+/// The title as a file name every system takes.
+fn export_file_name(title: &str) -> String {
+    let title = display_title(title).replace(
+        |character: char| character.is_control() || r#"/\:*?"<>|"#.contains(character),
+        "-",
+    );
+    format!("{}.toml", title.trim().trim_matches('.'))
+}
+
+fn export_error_message(error: &anyhow::Error) -> SharedString {
+    t!(
+        "Couldn't export the agent workflow: {error}",
+        error = format!("{error:#}")
+    )
 }
 
 fn error_toast(message: SharedString) -> Toast {
@@ -1930,6 +2023,55 @@ depends_on = ["api"]
             "the task that runs first is laid out to the left"
         );
         assert_eq!(rows(&panel, cx), ["Add login"]);
+    }
+
+    #[gpui::test]
+    async fn an_exported_diagram_is_imported_as_it_was_drawn(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DiagramStore::new(directory.path().to_path_buf());
+        let ship = save(directory.path(), "Ship", HOUR);
+        let draft = save(directory.path(), "Draft", HOUR);
+        store
+            .update(&ship, |diagram| {
+                let id = diagram.add_node("task", 120., 340.);
+                let node = diagram.nodes.iter_mut().find(|node| node.id == id).unwrap();
+                node.title = "Build it".into();
+                node.prompt = "Build".into();
+            })
+            .unwrap();
+        store
+            .update(&draft, |diagram| {
+                diagram.add_node("No prompt yet", 0., 0.);
+            })
+            .unwrap();
+        let (_workspace, panel, cx) = open_in_workspace(directory.path(), cx).await;
+
+        panel.update(cx, |panel, cx| panel.export(&draft, cx));
+        cx.run_until_parked();
+        assert!(!cx.did_prompt_for_new_path(), "a draft is refused at once");
+
+        panel.update(cx, |panel, cx| panel.export(&ship, cx));
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_new_path());
+        let file = directory.path().join("ship.toml");
+        cx.simulate_new_path_selection(|_| Some(file.clone()));
+        cx.run_until_parked();
+
+        let source = std::fs::read_to_string(&file).unwrap();
+        let copy = panel
+            .update(cx, |panel, cx| panel.import_workflow(&source, cx))
+            .unwrap();
+        let (original, copy) = (store.load(&ship).unwrap(), store.load(&copy).unwrap());
+        assert_ne!(copy.id, original.id);
+        assert_eq!(copy.title, "Ship");
+        assert_eq!(copy.nodes, original.nodes);
+    }
+
+    #[test]
+    fn an_exported_file_is_named_after_the_title() {
+        assert_eq!(export_file_name("Ship v1.2"), "Ship v1.2.toml");
+        assert_eq!(export_file_name(" a/b\\c: \"d\"? "), "a-b-c- -d--.toml");
+        assert_eq!(export_file_name("  "), "Untitled.toml");
     }
 
     #[gpui::test]

@@ -3,7 +3,7 @@
 //! Nothing here touches the UI or the disk.
 
 use crate::{TaskSettings, TaskSpec, Workflow};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::atomic::{AtomicU32, Ordering},
@@ -274,6 +274,47 @@ impl Default for Viewport {
             zoom: 1.,
         }
     }
+}
+
+/// The part of an exported workflow file that is about the drawing. What runs a workflow file
+/// ignores it.
+#[derive(Serialize, Deserialize)]
+struct LookFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagram: Option<Look>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Look {
+    #[serde(default, skip_serializing_if = "DiagramSettings::is_default")]
+    settings: DiagramSettings,
+    #[serde(rename = "node", default)]
+    nodes: Vec<NodeLook>,
+    #[serde(rename = "arrow", default, skip_serializing_if = "Vec::is_empty")]
+    arrows: Vec<ArrowLook>,
+}
+
+/// What a [`Node`] has that its task does not.
+#[derive(Serialize, Deserialize)]
+struct NodeLook {
+    id: String,
+    title: Option<String>,
+    x: Option<f32>,
+    y: Option<f32>,
+    color: Option<String>,
+    background: Option<String>,
+    icon: Option<String>,
+    width: Option<f32>,
+    height: Option<f32>,
+}
+
+/// An [`Edge`] that was drawn, and its sides.
+#[derive(Serialize, Deserialize)]
+struct ArrowLook {
+    from: String,
+    to: String,
+    from_side: Option<Side>,
+    to_side: Option<Side>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -771,6 +812,101 @@ impl Diagram {
         Ok(diagram)
     }
 
+    /// The diagram as a workflow file ([`Workflow::parse`] reads it) that also says how the
+    /// diagram looks, for [`Self::from_toml`]. Fails when the diagram is not a runnable workflow
+    /// (see [`Self::to_workflow`]).
+    pub fn to_toml(&self) -> Result<String> {
+        let workflow = toml::to_string_pretty(&self.to_workflow()?)?;
+        let look = toml::to_string_pretty(&LookFile {
+            diagram: Some(Look {
+                settings: self.settings.clone(),
+                nodes: self
+                    .nodes
+                    .iter()
+                    .map(|node| NodeLook {
+                        id: node.id.clone(),
+                        title: Some(node.title.clone()),
+                        x: Some(node.x),
+                        y: Some(node.y),
+                        color: node.color.clone(),
+                        background: node.background.clone(),
+                        icon: node.icon.clone(),
+                        width: node.width,
+                        height: node.height,
+                    })
+                    .collect(),
+                arrows: self
+                    .edges
+                    .iter()
+                    .map(|edge| ArrowLook {
+                        from: edge.from.clone(),
+                        to: edge.to.clone(),
+                        from_side: edge.from_side,
+                        to_side: edge.to_side,
+                    })
+                    .collect(),
+            }),
+        })?;
+        Ok(format!("{workflow}\n{look}"))
+    }
+
+    /// The diagram of a workflow file, and whether the file says where every node sits: if not,
+    /// the caller lays them out. Fails when the file is not a valid workflow.
+    pub fn from_toml(source: &str) -> Result<(Diagram, bool)> {
+        let mut diagram = Self::from_workflow(&Workflow::parse(source)?)?;
+        let file: LookFile =
+            toml::from_str(source).context("how the diagram looks is not valid")?;
+        let Some(look) = file.diagram else {
+            return Ok((diagram, false));
+        };
+        diagram.settings = look.settings;
+        let mut all_placed = true;
+        for node in &mut diagram.nodes {
+            let Some(look) = look.nodes.iter().find(|look| look.id == node.id) else {
+                all_placed = false;
+                continue;
+            };
+            if let Some(title) = &look.title {
+                node.title = title.clone();
+            }
+            match (look.x, look.y) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+                    node.x = x;
+                    node.y = y;
+                }
+                _ => all_placed = false,
+            }
+            node.color = look.color.clone();
+            node.background = look.background.clone();
+            node.icon = look.icon.clone();
+            node.width = look.width;
+            node.height = look.height;
+        }
+        let integrator = diagram
+            .nodes
+            .iter()
+            .find(|node| node.integrator)
+            .map(|node| node.id.clone());
+        diagram.edges.retain_mut(|edge| {
+            if let Some(arrow) = look
+                .arrows
+                .iter()
+                .find(|arrow| edge.joins(&arrow.from, &arrow.to))
+            {
+                edge.from_side = arrow.from_side;
+                edge.to_side = arrow.to_side;
+                return true;
+            }
+            // The integrator's task lists every other task, but only some of them were drawn as
+            // arrows; `to_workflow` adds the others back.
+            !(edge.kind == EdgeKind::AfterFinish
+                && edge.wait_minutes.is_none()
+                && integrator.as_ref() == Some(&edge.to))
+        });
+        diagram.sanitize();
+        Ok((diagram, all_placed))
+    }
+
     /// Draws a task the coordinator added while the run goes: a node one column right of the
     /// right-most box it waits for (of `coordinator` when it waits for none), below every box in
     /// that column, with an arrow from each box it waits for. A task that waits for nothing gets
@@ -1259,6 +1395,102 @@ stop_when = "LGTM"
                     stop_when: "LGTM".into()
                 }));
         assert_eq!(diagram.to_workflow().unwrap(), workflow);
+    }
+
+    #[test]
+    fn an_exported_diagram_comes_back_as_it_was() {
+        let (mut diagram, ids) = diagram_with(&["Plan", "Build", "Review", "Gather"]);
+        let [plan, build, review, gather] = &ids[..] else {
+            panic!("four nodes");
+        };
+        diagram.title = "Ship \"it\"".into();
+        diagram.settings.animation = false;
+        diagram.settings.background = Some("#101820".into());
+        diagram.settings.layout_align = LayoutAlign::Top;
+        for (index, node) in diagram.nodes.iter_mut().enumerate() {
+            node.title = format!("Bước {index}: làm việc");
+            node.prompt = "First line\n\n  - a \"quoted\" '''word''' and \"\"\"more\"\"\"\n\\n C:\\dir\ttab\r\nend\n".into();
+            node.x = index as f32 * 300.3 - 50.;
+            node.y = index as f32 * 40.7;
+        }
+        diagram.nodes[0].start = crate::TimeOfDay::parse("09:30").map(crate::TaskStart::At);
+        diagram.nodes[0].coordinator = true;
+        diagram.nodes[1].start = Some(crate::TaskStart::AfterMinutes(10));
+        diagram.nodes[1].agent = Some("opencode".into());
+        diagram.nodes[1].settings = TaskSettings {
+            model: Some("gpt".into()),
+            effort: Some("high".into()),
+            permission: Some("full_access".into()),
+            options: [("agent".to_string(), "build".to_string())].into(),
+        };
+        diagram.nodes[2].color = Some("#ff0072".into());
+        diagram.nodes[2].background = Some("#ff007280".into());
+        diagram.nodes[2].icon = Some("chat".into());
+        diagram.nodes[2].width = Some(320.5);
+        diagram.nodes[2].height = Some(100.);
+        diagram.nodes[3].integrator = true;
+        diagram
+            .connect_sided(plan, Some(Side::Bottom), build, Some(Side::Top))
+            .unwrap();
+        diagram.set_edge_wait(plan, build, Some(60));
+        diagram.connect(build, review).unwrap();
+        diagram.connect(review, gather).unwrap();
+        diagram.connect(build, gather).unwrap();
+        diagram.set_edge_kind(build, gather, EdgeKind::AfterFinish);
+        diagram
+            .draw_arrow(review, Some(Side::Bottom), build, Some(Side::Bottom))
+            .unwrap();
+        diagram.set_edge_kind(
+            review,
+            build,
+            EdgeKind::Loop {
+                rounds: 4,
+                stop_when: "LGTM".into(),
+            },
+        );
+
+        let exported = diagram.to_toml().unwrap();
+        assert_eq!(
+            Workflow::parse(&exported).unwrap(),
+            diagram.to_workflow().unwrap(),
+            "it runs as a workflow file"
+        );
+        let (back, all_placed) = Diagram::from_toml(&exported).unwrap();
+        assert!(all_placed);
+        assert_ne!(back.id, diagram.id);
+        assert_eq!(back.title, diagram.title);
+        assert_eq!(back.settings, diagram.settings);
+        assert_eq!(back.nodes, diagram.nodes);
+        let sorted = |diagram: &Diagram| {
+            let mut edges = diagram.edges.clone();
+            edges.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+            edges
+        };
+        assert_eq!(
+            sorted(&back),
+            sorted(&diagram),
+            "no arrow from the plan to the integrator, which was not drawn"
+        );
+        assert_eq!(back.to_workflow().unwrap(), Workflow::parse(&exported).unwrap());
+    }
+
+    #[test]
+    fn a_task_added_to_an_exported_file_leaves_the_layout_to_the_caller() {
+        let (mut diagram, _) = diagram_with(&["Plan"]);
+        diagram.nodes[0].prompt = "plan it".into();
+        let exported = diagram.to_toml().unwrap();
+        let longer = format!("{exported}\n[[task]]\nid = \"more\"\nprompt = \"p\"\n");
+        let (longer, all_placed) = Diagram::from_toml(&longer).unwrap();
+        assert!(!all_placed);
+        assert_eq!(longer.nodes[0].title, "Plan");
+        assert_eq!(longer.nodes[1].title, "more");
+    }
+
+    #[test]
+    fn a_diagram_that_cannot_run_is_not_exported() {
+        let (diagram, _) = diagram_with(&["Plan"]);
+        assert!(diagram.to_toml().is_err(), "it has no prompt");
+        assert!(Diagram::new("Empty").to_toml().is_err());
     }
 
     #[test]
