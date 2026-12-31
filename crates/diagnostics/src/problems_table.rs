@@ -673,9 +673,13 @@ impl Render for ProblemsTable {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.recompute(cx);
         let colors = cx.theme().colors().clone();
-        let text_color = rgb(0xbbbbbb);
-        let link_color = rgb(0x3794ff);
-        let odd_row_background: Hsla = Hsla::from(rgb(0xbbbbbb)).opacity(0.04);
+        // These are too pale to read on a light background.
+        let (text_color, link_color): (Hsla, Hsla) = if cx.theme().appearance.is_light() {
+            (colors.text, colors.text_accent)
+        } else {
+            (rgb(0xbbbbbb).into(), rgb(0x3794ff).into())
+        };
+        let odd_row_background = text_color.opacity(0.04);
 
         let header = h_flex()
             .h(px(ROW_HEIGHT))

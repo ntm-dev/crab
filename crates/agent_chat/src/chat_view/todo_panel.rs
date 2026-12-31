@@ -299,8 +299,13 @@ impl ChatView {
                 )
             });
         let list = expanded.then(|| {
-            v_flex().mt(px(2.)).pb(px(6.)).children(
-                rows(&items, state.show_earlier, state.show_later)
+            v_flex()
+                .id("agent-todo-list")
+                .max_h(self.tray_max_height())
+                .overflow_y_scroll()
+                .mt(px(2.))
+                .pb(px(6.))
+                .children(rows(&items, state.show_earlier, state.show_later)
                     .into_iter()
                     .map(|row| match row {
                         Row::Item(index) => {
@@ -313,6 +318,7 @@ impl ChatView {
                             };
                             h_flex()
                                 .items_start()
+                                .flex_none()
                                 .min_h(px(26.))
                                 .px(px(ROW_PAD_X))
                                 .py(px(4.))
@@ -356,6 +362,7 @@ impl ChatView {
                                     Fold::Later => "agent-todo-later",
                                 })
                                 .h(px(24.))
+                                .flex_none()
                                 .px(px(ROW_PAD_X))
                                 .gap(px(8.))
                                 .rounded(px(6.))

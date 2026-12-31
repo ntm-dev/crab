@@ -31,6 +31,10 @@ const QUESTION_COLLAPSE_CHARS: usize = 160;
 const QUESTION_EXPANDED_FRACTION: f32 = 0.4;
 const QUESTION_EXPANDED_FALLBACK: f32 = 280.;
 const QUESTION_OPTIONS_FRACTION: f32 = 0.3;
+/// How long nothing must be typed after a question came up before keys answer it.
+const QUESTION_QUIET: Duration = Duration::from_millis(600);
+const TRAY_MAX_HEIGHT: f32 = 240.;
+const TRAY_MAX_FRACTION: f32 = 0.25;
 
 /// Where a chat works.
 pub(super) struct ChatPlace {
@@ -749,6 +753,7 @@ impl ChatView {
         option: String,
         multi_select: bool,
         question_count: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let labels = self.selected_options.entry(question_id).or_default();
@@ -763,26 +768,30 @@ impl ChatView {
         }
         *labels = vec![option];
         cx.notify();
-        self._auto_advance = cx.spawn(async move |this, cx| {
+        self._auto_advance = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(AUTO_ADVANCE).await;
-            this.update(cx, |this, cx| {
-                let page = this
-                    .question_pages
-                    .get(pending_id.as_ref())
-                    .copied()
-                    .unwrap_or(0);
-                if page + 1 < question_count {
-                    this.question_pages.insert(pending_id.to_string(), page + 1);
-                    cx.notify();
-                } else {
-                    this.submit_answers(&pending_id, cx);
-                }
+            this.update_in(cx, |this, window, cx| {
+                let page = this.question_page(&pending_id, question_count);
+                this.advance_question(&pending_id, page, question_count, window, cx);
             })
             .ok();
         });
     }
 
-    pub(super) fn submit_answer(&mut self, _: &SubmitAnswer, _: &mut Window, cx: &mut Context<Self>) {
+    fn question_page(&self, pending_id: &str, count: usize) -> usize {
+        self.question_pages
+            .get(pending_id)
+            .copied()
+            .unwrap_or(0)
+            .min(count.saturating_sub(1))
+    }
+
+    pub(super) fn submit_answer(
+        &mut self,
+        _: &SubmitAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pending) = self.session.read(cx).pending_questions().first() else {
             return;
         };
@@ -791,19 +800,14 @@ impl ChatView {
         }
         let pending_id = pending.id().to_string();
         let count = pending.questions.len();
-        let page_index = self
-            .question_pages
-            .get(&pending_id)
-            .copied()
-            .unwrap_or(0)
-            .min(count.saturating_sub(1));
+        let page_index = self.question_page(&pending_id, count);
         let Some(question) = pending.questions.get(page_index) else {
             return;
         };
         if self.answer_labels(question, cx).is_empty() {
             return;
         }
-        self.advance_question(&pending_id, page_index, count, cx);
+        self.advance_question(&pending_id, page_index, count, window, cx);
     }
 
     fn advance_question(
@@ -811,15 +815,112 @@ impl ChatView {
         pending_id: &str,
         page_index: usize,
         count: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Otherwise a pick just made would skip the question this goes to.
+        self._auto_advance = Task::ready(());
         if page_index + 1 >= count {
             self.submit_answers(pending_id, cx);
         } else {
             self.question_pages
                 .insert(pending_id.to_string(), page_index + 1);
+            self.focus_question(window, cx);
             cx.notify();
         }
+    }
+
+    /// Focuses the question asked now, or its text field if there is nothing to pick.
+    pub(super) fn focus_question(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self
+            .session
+            .read(cx)
+            .pending_questions()
+            .first()
+            .and_then(|pending| {
+                let page = self.question_page(pending.id(), pending.questions.len());
+                pending.questions.get(page)
+            })
+            .filter(|question| question.options.is_empty())
+            .and_then(|question| self.answer_editors.get(&question.id))
+            .map(|(editor, _)| editor.focus_handle(cx));
+        let focus = editor.unwrap_or_else(|| self.question_focus.clone());
+        window.focus(&focus, cx);
+    }
+
+    /// The number of an option picks it, and Enter goes on.
+    fn question_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.question_focus.is_focused(window) || event.keystroke.modifiers.modified() {
+            return;
+        }
+        // A question takes the focus from the message box, maybe in the middle of a word. What is
+        // still typed for that box must not allow anything.
+        let now = cx.background_executor().now();
+        if let Some((_, quiet_since)) = &mut self.question_asked
+            && now.duration_since(*quiet_since) < QUESTION_QUIET
+        {
+            *quiet_since = now;
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "enter" {
+            cx.stop_propagation();
+            if !event.is_held {
+                self.submit_answer(&SubmitAnswer, window, cx);
+            }
+            return;
+        }
+        let Some(position) = key
+            .parse::<usize>()
+            .ok()
+            .filter(|number| *number <= 9)
+            .and_then(|number| number.checked_sub(1))
+        else {
+            return;
+        };
+        cx.stop_propagation();
+        if event.is_held {
+            return;
+        }
+        let Some(pending) = self.session.read(cx).pending_questions().first() else {
+            return;
+        };
+        let pending_id = pending.id().to_string();
+        if pending.is_permission() {
+            if position < 2 {
+                self.session.update(cx, |session, cx| {
+                    session.answer_permission(&pending_id, position == 0, cx)
+                });
+            }
+            return;
+        }
+        let count = pending.questions.len();
+        let Some(question) = pending.questions.get(self.question_page(&pending_id, count)) else {
+            return;
+        };
+        if let Some(option) = question.options.get(position) {
+            let (id, option, multi_select) =
+                (question.id.clone(), option.clone(), question.multi_select);
+            self.pick_option(pending_id.into(), id, option, multi_select, count, window, cx);
+        } else if position == question.options.len()
+            && let Some((editor, _)) = self.answer_editors.get(&question.id)
+        {
+            window.focus(&editor.focus_handle(cx), cx);
+        }
+    }
+
+    /// The most a tray above the composer may take, so that it leaves room for the composer.
+    pub(super) fn tray_max_height(&self) -> Pixels {
+        self.root_bounds
+            .get()
+            .map_or(px(TRAY_MAX_HEIGHT), |bounds| {
+                (bounds.size.height * TRAY_MAX_FRACTION).min(px(TRAY_MAX_HEIGHT))
+            })
     }
 
     pub(super) fn submit_answers(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1053,13 +1154,14 @@ impl ChatView {
                         picked,
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.pick_option(
                             pending_id.clone(),
                             question_id.clone(),
                             option.clone(),
                             multi_select,
                             count,
+                            window,
                             cx,
                         )
                     }))
@@ -1114,6 +1216,7 @@ impl ChatView {
         v_flex()
             .track_focus(&self.question_focus)
             .key_context(key_context)
+            .on_key_down(cx.listener(Self::question_key_down))
             .w_full()
             .rounded(px(COMPOSER_RADIUS))
             .border_1()
@@ -1204,9 +1307,11 @@ impl ChatView {
                             .text_color(colors.text_muted)
                             .hover(move |style| style.bg(back_hover).text_color(colors.text))
                             .child(t!("Back"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this._auto_advance = Task::ready(());
                                 this.question_pages
                                     .insert(pending_id.to_string(), page_index - 1);
+                                this.focus_question(window, cx);
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -1250,8 +1355,14 @@ impl ChatView {
                                         .when(answered, |this| {
                                             this.cursor_pointer()
                                                 .hover(|style| style.opacity(0.9))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.advance_question(&pending_id, page_index, count, cx)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.advance_question(
+                                                        &pending_id,
+                                                        page_index,
+                                                        count,
+                                                        window,
+                                                        cx,
+                                                    )
                                                 }))
                                         })
                                         .child(if is_last_page {

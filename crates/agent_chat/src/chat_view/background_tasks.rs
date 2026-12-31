@@ -20,6 +20,7 @@ use util::ResultExt as _;
 
 const TICK: Duration = Duration::from_secs(1);
 const CARD_WIDTH: f32 = 360.;
+const CARD_LIST_MAX_HEIGHT: f32 = 320.;
 const SUBAGENT_ROW_HEIGHT: f32 = 26.;
 /// Half a row more says that there is more to scroll to.
 const SUBAGENT_ROWS_SHOWN: f32 = 4.5;
@@ -317,10 +318,17 @@ impl Render for BackgroundTasksCard {
                         .child(t!("Nothing is running in the background.")),
                 )
             })
-            .child(v_flex().px(px(4.)).pb(px(4.)).gap(px(2.)).children(
-                rows.into_iter().enumerate().map(move |(index, row)| {
+            .child(v_flex()
+                .id("background-tasks-list")
+                .max_h(px(CARD_LIST_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .px(px(4.))
+                .pb(px(4.))
+                .gap(px(2.))
+                .children(rows.into_iter().enumerate().map(move |(index, row)| {
                     v_flex()
                         .id(index)
+                        .flex_none()
                         .px(px(4.))
                         .py(px(2.))
                         .rounded(px(6.))
@@ -366,8 +374,8 @@ impl Render for BackgroundTasksCard {
                                     .child(command),
                             )
                         })
-                }),
-            ))
+                })),
+            )
     }
 }
 

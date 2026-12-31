@@ -389,7 +389,16 @@ impl ChatView {
             div()
                 .mx(px(TRAY_SIDE_INSET))
                 .mb(px(-TRAY_COMPOSER_OVERLAP))
-                .child(tray_surface(cx).children(rows))
+                .child(
+                    tray_surface(cx).child(
+                        v_flex()
+                            .id("agent-queued-list")
+                            .debug_selector(|| "agent-queued-list".into())
+                            .max_h(self.tray_max_height())
+                            .overflow_y_scroll()
+                            .children(rows),
+                    ),
+                )
                 .into_any_element(),
         )
     }
@@ -417,7 +426,7 @@ mod tests {
     use super::*;
     use crate::{
         AgentKind,
-        session::tests::{enqueue, new_store},
+        session::tests::{enqueue, new_store, note},
     };
     use gpui::{Entity, TestAppContext, WeakEntity};
     use project::FakeFs;
@@ -435,6 +444,36 @@ mod tests {
 
     fn composer_text(view: &Entity<ChatView>, cx: &mut gpui::VisualTestContext) -> String {
         view.read_with(cx, |view, cx| view.composer.read(cx).text(cx))
+    }
+
+    #[gpui::test]
+    async fn a_long_queue_scrolls_and_leaves_room(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        note(&session, cx);
+        for index in 0..60 {
+            enqueue(&session, &format!("queued {index}"), cx);
+        }
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(session, store, project, WeakEntity::new_invalid(), window, cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let window = cx.update(|window, _| window.viewport_size());
+        let list = cx.debug_bounds("agent-queued-list").expect("the queue");
+        assert!(list.size.height >= px(ROW_HEIGHT * 2.), "{list:?}");
+        assert!(list.size.height <= window.height * 0.25, "{list:?}");
+        assert!(list.bottom() < window.height, "{list:?}");
     }
 
     #[gpui::test]

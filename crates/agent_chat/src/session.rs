@@ -8141,6 +8141,27 @@ done
         session.read_with(cx, |session, _| assert_eq!(session.queue().len(), 1));
     }
 
+    /// Puts something in the chat, which then no longer shows as a new one.
+    pub(crate) fn note(session: &Entity<AgentSession>, cx: &mut TestAppContext) {
+        session.update(cx, |session, cx| session.push_notice("a note".into(), false, cx));
+    }
+
+    pub(crate) fn ask(
+        session: &Entity<AgentSession>,
+        questions: Vec<UserInputQuestion>,
+        cx: &mut TestAppContext,
+    ) -> tokio::sync::oneshot::Receiver<Vec<UserInputAnswer>> {
+        let (responder, answers) = tokio::sync::oneshot::channel();
+        session.update(cx, |session, cx| {
+            session.pending_questions.push(PendingQuestion {
+                questions,
+                responder: Some(responder),
+            });
+            cx.notify();
+        });
+        answers
+    }
+
     pub(crate) fn enqueue(session: &Entity<AgentSession>, text: &str, cx: &mut TestAppContext) {
         session.update(cx, |session, cx| session.enqueue(Prompt::text(text), cx));
     }

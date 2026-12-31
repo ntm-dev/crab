@@ -176,6 +176,8 @@ pub struct ChatView {
     question_pages: HashMap<String, usize>,
     answer_editors: HashMap<String, (Entity<Editor>, Subscription)>,
     question_focus: FocusHandle,
+    /// The question asked now and when a key was last pressed too soon to be an answer to it.
+    question_asked: Option<(String, std::time::Instant)>,
     command_menu: Option<completion::CompletionMenu>,
     mention_results: Vec<completion::MentionItem>,
     _mention_search: Task<()>,
@@ -379,6 +381,7 @@ impl ChatView {
             question_pages: HashMap::default(),
             answer_editors: HashMap::default(),
             question_focus: cx.focus_handle(),
+            question_asked: None,
             command_menu: None,
             mention_results: Vec::new(),
             _mention_search: Task::ready(()),
@@ -461,7 +464,11 @@ impl ChatView {
                 .answer_editors
                 .values()
                 .any(|(editor, _)| editor.focus_handle(cx).is_focused(window));
-        let has_question = !session.pending_questions().is_empty();
+        let asked = session
+            .pending_questions()
+            .first()
+            .map(|pending| pending.id().to_string());
+        let has_question = asked.is_some();
         let free_text: Vec<(String, bool, bool)> = session
             .pending_questions()
             .iter()
@@ -479,9 +486,15 @@ impl ChatView {
         self.answer_editors.retain(|question_id, _| {
             free_text.iter().any(|(id, _, _)| id == question_id)
         });
-        if has_question && self.composer.focus_handle(cx).is_focused(window) {
-            window.focus(&self.question_focus, cx);
-        } else if !has_question && focus_was_in_question {
+        let is_new_question =
+            asked.as_ref() != self.question_asked.as_ref().map(|(question, _)| question);
+        if is_new_question {
+            self.question_asked = asked.map(|id| (id, cx.background_executor().now()));
+        }
+        let takes_focus = has_question
+            && (self.composer.focus_handle(cx).is_focused(window)
+                || is_new_question && focus_was_in_question);
+        if !has_question && focus_was_in_question {
             window.focus(&self.composer.focus_handle(cx), cx);
         }
         for (question_id, standalone, multi_select) in free_text {
@@ -518,6 +531,9 @@ impl ChatView {
             });
             self.answer_editors
                 .insert(question_id, (editor, subscription));
+        }
+        if takes_focus {
+            self.focus_question(window, cx);
         }
     }
 
@@ -4436,6 +4452,88 @@ mod tests {
             chat.read(cx).composer.focus_handle(cx).is_focused(window)
         });
         assert!(composer_focused, "focus falls back to the composer");
+    }
+
+    #[gpui::test]
+    async fn questions_are_answered_from_the_keyboard(cx: &mut TestAppContext) {
+        use crate::session::tests::{ask, note};
+
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(session.clone(), store.clone(), project, WeakEntity::new_invalid(), window, cx)
+        });
+        note(&session, cx);
+        cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+        cx.run_until_parked();
+        let question = |id: &str, header: &str, options: &[&str], multi_select| UserInputQuestion {
+            id: id.into(),
+            header: header.into(),
+            question: "Which?".into(),
+            options: options.iter().map(|option| option.to_string()).collect(),
+            multi_select,
+            prefill: None,
+            multiline: false,
+            accepts_typed_answer: false,
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+
+        let permission = agent_harness::claude::PERMISSION_HEADER;
+        let mut allowed = ask(
+            &session,
+            vec![question("run", permission, &["Allow", "Deny"], false)],
+            cx,
+        );
+        cx.run_until_parked();
+        cx.simulate_keystrokes("1");
+        cx.run_until_parked();
+        assert!(allowed.try_recv().is_err(), "it was typed for the message box");
+        wait(cx);
+        cx.simulate_keystrokes("1");
+        cx.run_until_parked();
+        assert_eq!(allowed.try_recv().expect("an answer")[0].labels, ["Allow"]);
+
+        let mut answers = ask(
+            &session,
+            vec![
+                question("one", "One", &["a", "b"], false),
+                question("many", "Many", &["c", "d", "e"], true),
+                question("text", "Text", &[], false),
+            ],
+            cx,
+        );
+        wait(cx);
+        // Enter right after the pick must not skip the next question once the pick takes effect.
+        cx.simulate_keystrokes("2 enter");
+        wait(cx);
+        cx.simulate_keystrokes("1 3 enter");
+        wait(cx);
+        cx.simulate_input("12");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| view.submit_answer(&SubmitAnswer, window, cx));
+        let labels: Vec<_> = answers
+            .try_recv()
+            .expect("answers")
+            .into_iter()
+            .map(|answer| answer.labels)
+            .collect();
+        assert_eq!(labels, [vec!["b"], vec!["c", "e"], vec!["12"]]);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| {
+            view.read(cx).composer.focus_handle(cx).is_focused(window)
+        }));
     }
 
     #[gpui::test]
