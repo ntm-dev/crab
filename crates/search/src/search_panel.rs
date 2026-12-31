@@ -8,8 +8,9 @@ use crate::{
     },
     search_bar::render_text_input,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
+use db::kvp::KeyValueStore;
 use editor::{
     Anchor, Editor, EditorEvent, EditorSettings, HighlightKey, SelectionEffects,
     actions::{Backtab, SelectAll, Tab},
@@ -18,10 +19,10 @@ use editor::{
 use fs::Fs;
 use gpui::{
     Action, Animation, AnimationExt as _, AnyElement, App, AsyncWindowContext, ClickEvent, Context,
-    Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, IntoElement, KeyContext,
-    ParentElement, Pixels, Render, ScrollStrategy, SharedString, StrikethroughStyle, Styled,
-    StyledText, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div, px,
-    relative, uniform_list,
+    Entity, EventEmitter, FocusHandle, Focusable, Global, HighlightStyle, IntoElement,
+    KeyContext, ParentElement, Pixels, Render, ScrollStrategy, SharedString, StrikethroughStyle,
+    Styled, StyledText, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div,
+    px, relative, uniform_list,
 };
 use i18n::{n, t};
 use language::{Buffer, BufferId, BufferSnapshot, Point};
@@ -30,8 +31,13 @@ use project::{Project, ProjectPath, search::SearchQuery};
 use settings::{DockSide, IntoGpui, RegisterSetting, Settings, SettingsStore};
 use std::{ops::Range, sync::Arc, time::Duration};
 use text::ToPoint as _;
-use ui::{Disclosure, Icon, IconButton, IconButtonShape, IconName, Label, ListItem, Tooltip, prelude::*};
-use util::paths::{PathMatcher, PathStyle};
+use ui::{
+    Disclosure, Icon, IconButton, IconButtonShape, IconName, Label, ListItem, Tooltip, prelude::*,
+};
+use util::{
+    ResultExt as _,
+    paths::{PathMatcher, PathStyle},
+};
 use workspace::{
     DeploySearch, HideStatusItem, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -68,6 +74,10 @@ actions!(
 
 const SEARCH_PANEL_KEY: &str = "SearchPanel";
 const SEARCH_ON_TYPE_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Where it is saved how the results are shown, for every project alike.
+const RESULTS_VIEW_KEY: &str = "search_panel_results_view";
+const TREE_VIEW: &str = "tree";
+const LIST_VIEW: &str = "list";
 const PROGRESS_DELAY: Duration = Duration::from_millis(300);
 const PROGRESS_DURATION: Duration = Duration::from_secs(4);
 const PROGRESS_BIT_WIDTH: f32 = 0.02;
@@ -104,6 +114,11 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// How the results are shown, in every window alike.
+struct ShowsTree(bool);
+
+impl Global for ShowsTree {}
+
 pub struct SearchPanel {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
@@ -125,6 +140,7 @@ pub struct SearchPanel {
     collapsed_files: HashSet<BufferId>,
     dismissed: Vec<Range<Anchor>>,
     view_as_tree: bool,
+    save_view_task: Task<()>,
     dirs: Vec<DirNode>,
     file_depths: Vec<usize>,
     collapsed_dirs: HashSet<String>,
@@ -167,7 +183,17 @@ impl SearchPanel {
         workspace: WeakEntity<Workspace>,
         mut cx: AsyncWindowContext,
     ) -> Result<Entity<Self>> {
+        let store = cx.update(|_, cx| KeyValueStore::global(cx))?;
+        let view = cx
+            .background_spawn(async move { store.read_kvp(RESULTS_VIEW_KEY) })
+            .await
+            .context("reading how search results are shown")
+            .log_err()
+            .flatten();
         workspace.update_in(&mut cx, |workspace, window, cx| {
+            if !cx.has_global::<ShowsTree>() {
+                cx.set_global(ShowsTree(view.as_deref() == Some(TREE_VIEW)));
+            }
             Self::new(workspace, window, cx)
         })
     }
@@ -215,7 +241,13 @@ impl SearchPanel {
                     |this, _, event: &EditorEvent, cx| this.filter_edited(event, cx),
                 ),
                 cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
+                cx.observe_global::<ShowsTree>(|this, cx| {
+                    if let Some(tree) = cx.try_global::<ShowsTree>().map(|shows| shows.0) {
+                        this.show_as_tree(tree, cx)
+                    }
+                }),
             ];
+            let view_as_tree = cx.try_global::<ShowsTree>().is_some_and(|shows| shows.0);
 
             Self {
                 workspace: weak_workspace,
@@ -239,7 +271,8 @@ impl SearchPanel {
                 entries: Vec::new(),
                 collapsed_files: HashSet::default(),
                 dismissed: Vec::new(),
-                view_as_tree: false,
+                view_as_tree,
+                save_view_task: Task::ready(()),
                 dirs: Vec::new(),
                 file_depths: Vec::new(),
                 collapsed_dirs: HashSet::default(),
@@ -770,6 +803,21 @@ impl SearchPanel {
     }
 
     fn set_view_as_tree(&mut self, tree: bool, cx: &mut Context<Self>) {
+        if self.view_as_tree != tree {
+            self.show_as_tree(tree, cx);
+            cx.set_global(ShowsTree(tree));
+            let store = KeyValueStore::global(cx);
+            let view = if tree { TREE_VIEW } else { LIST_VIEW };
+            self.save_view_task = cx.background_spawn(async move {
+                store
+                    .write_kvp(RESULTS_VIEW_KEY.to_string(), view.to_string())
+                    .await
+                    .log_err();
+            });
+        }
+    }
+
+    fn show_as_tree(&mut self, tree: bool, cx: &mut Context<Self>) {
         if self.view_as_tree != tree {
             self.view_as_tree = tree;
             self.selected_entry = None;
@@ -2158,6 +2206,7 @@ mod tests {
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
             cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
             crate::init(cx);
@@ -2244,6 +2293,35 @@ mod tests {
             assert!(panel.files.is_empty());
             assert!(panel.entries.is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn test_the_chosen_view_is_kept(cx: &mut TestAppContext) {
+        let (_, workspace, panel, mut cx) = setup(cx).await;
+        cx.executor().allow_parking();
+        let other = workspace.update_in(&mut cx, |workspace, window, cx| {
+            SearchPanel::new(workspace, window, cx)
+        });
+        for tree in [true, false] {
+            panel
+                .update(&mut cx, |panel, cx| {
+                    panel.set_view_as_tree(tree, cx);
+                    std::mem::replace(&mut panel.save_view_task, Task::ready(()))
+                })
+                .await;
+            assert_eq!(other.read_with(&cx, |panel, _| panel.view_as_tree), tree);
+            // As after a restart.
+            cx.update(|_, cx| cx.remove_global::<ShowsTree>());
+            let reopened = workspace
+                .update_in(&mut cx, |_, window, cx| {
+                    cx.spawn_in(window, async move |workspace, cx| {
+                        SearchPanel::load(workspace, cx.clone()).await
+                    })
+                })
+                .await
+                .unwrap();
+            assert_eq!(reopened.read_with(&cx, |panel, _| panel.view_as_tree), tree);
+        }
     }
 
     #[gpui::test]
