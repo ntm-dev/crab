@@ -89,6 +89,8 @@
   "Couldn't remove the chat's worktree: {error}": "Không thể xóa worktree của cuộc trò chuyện: {error}",
   "Couldn't rewind: {error}": "Không thể quay lại: {error}",
   "Couldn't save the image: {error}": "Không thể lưu ảnh: {error}",
+  "Couldn't save the note: {error}": "Không thể lưu ghi chú: {error}",
+  "No worktree is removed, as these saved chats couldn't be read and may need one:\n{files}": "Không xóa worktree nào, vì không đọc được các chat đã lưu này và chúng có thể còn cần worktree:\n{files}",
   "Couldn't trace this line: {error}": "Không thể truy ngược dòng này: {error}",
   "Couldn't start a chat in a new worktree: {error}": "Không thể bắt đầu cuộc trò chuyện trong worktree mới: {error}",
   "Couldn't start the workflow: {error}": "Không thể bắt đầu workflow: {error}",

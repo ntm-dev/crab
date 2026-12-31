@@ -300,19 +300,11 @@ impl StashListDelegate {
         let Some(entry_match) = self.matches.get(ix) else {
             return;
         };
-        let stash_index = entry_match.entry.index;
         let Some(repo) = self.repo.clone() else {
             return;
         };
-
-        cx.spawn(async move |_, cx| {
-            repo.update(cx, |repo, cx| repo.stash_drop(Some(stash_index), cx))
-                .await??;
-            Ok(())
-        })
-        .detach_and_prompt_err(&t!("Failed to drop stash"), window, cx, |e, _, _| {
-            Some(e.to_string())
-        });
+        let (index, sha) = (entry_match.entry.index, entry_match.entry.oid.to_string());
+        crate::commit_view::drop_stash(repo, index, sha, window, cx);
     }
 
     fn show_stash_at(&self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) {

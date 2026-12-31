@@ -43,7 +43,10 @@ use util::{ResultExt, paths::PathStyle, rel_path::RelPath, truncate_and_trailoff
 use workspace::item::TabTooltipContent;
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
-    Workspace, item::ItemEvent, notifications::NotifyTaskExt, pane::SaveIntent,
+    Workspace,
+    item::ItemEvent,
+    notifications::{DetachAndPromptErr as _, NotifyTaskExt},
+    pane::SaveIntent,
     searchable::SearchableItemHandle,
 };
 
@@ -1848,6 +1851,45 @@ impl ToolbarItemView for CommitViewToolbar {
         _cx: &mut Context<Self>,
     ) {
     }
+}
+
+/// Drops the stash at `index` once the user agrees, unless another one took its place meanwhile.
+pub(crate) fn drop_stash(
+    repository: Entity<Repository>,
+    index: usize,
+    sha: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &t!("Drop {stash}?", stash = format!("stash@{{{index}}}")),
+        None,
+        &[
+            PromptButton::new(t!("Drop")),
+            PromptButton::cancel(t!("Cancel")),
+        ],
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        if answer.await != Ok(0) {
+            return anyhow::Ok(());
+        }
+        repository
+            .update(cx, |repository, cx| {
+                anyhow::ensure!(
+                    stash_matches_index(&sha, index, repository),
+                    "{}",
+                    t!("Stash has changed, drop aborted")
+                );
+                Ok(repository.stash_drop(Some(index), cx))
+            })?
+            .await??;
+        Ok(())
+    })
+    .detach_and_prompt_err(&t!("Failed to drop stash"), window, cx, |error, _, _| {
+        Some(error.to_string())
+    });
 }
 
 fn stash_matches_index(sha: &str, stash_index: usize, repo: &Repository) -> bool {

@@ -982,7 +982,6 @@ enum Section {
 enum StashOp {
     Apply,
     Pop,
-    Drop,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]

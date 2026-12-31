@@ -40,6 +40,7 @@ const TITLE_CHARS: usize = 120;
 /// How much of the first message earlier versions kept as the title.
 const EARLIER_TITLE_CHARS: usize = 20;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const SAVE_AT_LATEST: Duration = Duration::from_secs(10);
 const USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const USAGE_FORCED_MIN_INTERVAL: Duration = Duration::from_secs(30);
 const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -1034,6 +1035,7 @@ pub struct AgentSession {
     turn_history_task: Task<()>,
     turn_edits: Vec<turn_history::TurnRecord>,
     save_entries_task: Task<()>,
+    entries_unsaved_since: Option<Instant>,
     side_questions: Vec<SideQuestion>,
     next_side_question_id: usize,
     remote_control: RemoteControl,
@@ -1162,6 +1164,7 @@ impl AgentSession {
             turn_history_task: Task::ready(()),
             turn_edits: Vec::new(),
             save_entries_task: Task::ready(()),
+            entries_unsaved_since: None,
             side_questions: Vec::new(),
             next_side_question_id: 0,
             remote_control: RemoteControl::default(),
@@ -3381,26 +3384,42 @@ impl AgentSession {
         if self.deleted || self.outside.is_some() {
             return;
         }
-        let directory = self.directory.clone();
+        let now = cx.background_executor().now();
+        let unsaved_since = *self.entries_unsaved_since.get_or_insert(now);
+        // An agent that keeps writing would otherwise put this off for as long as it runs.
+        let delay =
+            SAVE_DEBOUNCE.min(SAVE_AT_LATEST.saturating_sub(now.duration_since(unsaved_since)));
         self.save_entries_task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DEBOUNCE).await;
-            let Some((id, entries)) = this
-                .read_with(cx, |this, cx| {
-                    (!this.deleted).then(|| (this.metadata.id.clone(), this.saved_transcript(cx)))
-                })
+            cx.background_executor().timer(delay).await;
+            let Some(unsaved) = this
+                .update(cx, |this, cx| this.take_unsaved_entries(cx))
                 .log_err()
                 .flatten()
             else {
                 return;
             };
-            cx.background_spawn(async move {
-                serde_json::to_vec(&entries)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|json| write_atomically(&entries_path(&directory, &id), &json))
-                    .log_err();
-            })
-            .await;
+            cx.background_spawn(async move { unsaved.save().log_err() })
+                .await;
         });
+    }
+
+    fn take_unsaved_entries(&mut self, cx: &App) -> Option<UnsavedEntries> {
+        self.entries_unsaved_since.take()?;
+        (!self.deleted).then(|| UnsavedEntries {
+            path: entries_path(&self.directory, &self.metadata.id),
+            transcript: self.saved_transcript(cx),
+        })
+    }
+}
+
+struct UnsavedEntries {
+    path: PathBuf,
+    transcript: SavedTranscript,
+}
+
+impl UnsavedEntries {
+    fn save(&self) -> Result<()> {
+        write_atomically(&self.path, &serde_json::to_vec(&self.transcript)?)
     }
 }
 
@@ -4059,10 +4078,27 @@ impl AgentStore {
             store.update_idle_sleep_guard(cx)
         })
         .detach();
+        cx.on_app_quit(|store, cx| store.save_before_quit(cx)).detach();
         if AgentChatSettings::get_global(cx).enabled {
             store.load_saved_chats(cx);
         }
         store
+    }
+
+    /// Saves what the chats still hold back to save it together with what comes next.
+    fn save_before_quit(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let sessions: Vec<_> = self.live.values().cloned().collect();
+        let unsaved: Vec<_> = sessions
+            .into_iter()
+            .filter_map(|session| {
+                session.update(cx, |session, cx| session.take_unsaved_entries(cx))
+            })
+            .collect();
+        cx.background_spawn(async move {
+            for entries in unsaved {
+                entries.save().log_err();
+            }
+        })
     }
 
     fn has_agent_working_unattended(&self, cx: &App) -> bool {
@@ -4573,12 +4609,17 @@ impl AgentStore {
             this.update(cx, |this, cx| {
                 let state = this.accounts.entry(kind).or_default();
                 state.switching = None;
+                // One going on may have started before the switch and say what no longer holds.
+                state._listing = None;
+                state.loading = false;
                 if let Err(error) = result {
+                    // Listing the accounts now would clear this before anyone reads it.
                     state.error = Some(error.into());
+                    cx.notify();
+                    return;
                 }
-                if let Some(usage) = this.plan_usage.get_mut(&kind) {
-                    usage.fetched_at = None;
-                }
+                // The usage known, or being asked for, is that of the other account.
+                this.plan_usage.remove(&kind);
                 if let Some(catalog) = this.catalogs.get_mut(&kind) {
                     catalog.loaded = false;
                 }
@@ -5961,30 +6002,46 @@ async fn fetch_plan_usage(
         .ok_or_else(|| t!("Usage unavailable: unexpected response").to_string())
 }
 
-fn load_all_metadata(directory: &Path) -> Result<Vec<SessionMetadata>> {
+fn metadata_files(directory: &Path) -> Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).context("failed to list saved chats"),
     };
-    let mut sessions = Vec::new();
+    let mut files = Vec::new();
     for entry in entries {
         let path = entry?.path();
         let is_metadata = path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with(".meta.json"));
-        if !is_metadata {
-            continue;
-        }
-        let parsed = std::fs::read(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|json| Ok(serde_json::from_slice::<SessionMetadata>(&json)?))
-            .with_context(|| format!("failed to load {}", path.display()));
-        if let Some(metadata) = parsed.log_err() {
-            sessions.push(metadata);
+        if is_metadata {
+            files.push(path);
         }
     }
+    Ok(files)
+}
+
+fn read_metadata(path: &Path) -> Result<SessionMetadata> {
+    std::fs::read(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|json| Ok(serde_json::from_slice::<SessionMetadata>(&json)?))
+        .with_context(|| format!("failed to load {}", path.display()))
+}
+
+/// The files of the chats in `directory` that are left out of the list, as they can't be read.
+pub(crate) fn unreadable_chats(directory: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = metadata_files(directory)?;
+    // One deleted since it was listed is not unreadable.
+    files.retain(|path| read_metadata(path).is_err() && path.exists());
+    Ok(files)
+}
+
+fn load_all_metadata(directory: &Path) -> Result<Vec<SessionMetadata>> {
+    let mut sessions: Vec<SessionMetadata> = metadata_files(directory)?
+        .iter()
+        .filter_map(|path| read_metadata(path).log_err())
+        .collect();
     // Chats saved before they were marked as a workflow's are known from the runs that made them.
     if sessions.iter().any(|metadata| !metadata.workflow) {
         let workflow_chats = workflow_chats(&directory.join(WORKFLOW_RUNS_DIRECTORY));
@@ -8139,6 +8196,34 @@ done
             session.run_ended(cx);
         });
         session.read_with(cx, |session, _| assert_eq!(session.queue().len(), 1));
+    }
+
+    #[gpui::test]
+    async fn a_chat_is_saved_while_the_agent_keeps_writing_and_on_quit(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let file = entries_path(directory.path(), &session_id(&session, cx));
+        let mut saves = 0;
+        for _ in 0..100 {
+            note(&session, cx);
+            session.update(cx, |session, cx| session.save_entries(cx));
+            cx.executor().advance_clock(SAVE_DEBOUNCE / 2);
+            cx.run_until_parked();
+            if file.exists() {
+                saves += 1;
+                std::fs::remove_file(&file).expect("removed");
+            }
+        }
+        assert_eq!(saves, 2, "one every 10 of 25 seconds");
+
+        note(&session, cx);
+        session.update(cx, |session, cx| session.save_entries(cx));
+        assert!(!file.exists());
+        store.update(cx, |store, cx| store.save_before_quit(cx)).await;
+        assert!(file.exists());
     }
 
     /// Puts something in the chat, which then no longer shows as a new one.

@@ -1,5 +1,29 @@
 use super::*;
 
+fn abort_merge(repository: Entity<Repository>, window: &mut Window, cx: &mut App) {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        &t!("Abort the merge?"),
+        Some(&t!("The conflicts you resolved so far are lost.")),
+        &[
+            PromptButton::new(t!("Abort Merge")),
+            PromptButton::cancel(t!("Cancel")),
+        ],
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        if answer.await != Ok(0) {
+            return anyhow::Ok(());
+        }
+        repository
+            .update(cx, |repository, cx| repository.merge_abort(cx))
+            .await?
+    })
+    .detach_and_prompt_err(&t!("Failed to abort the merge"), window, cx, |error, _, _| {
+        Some(error.to_string())
+    });
+}
+
 impl GitPanel {
     pub(super) fn render_commits_section(
         &self,
@@ -228,15 +252,8 @@ impl GitPanel {
                                         .tooltip(Tooltip::text(t!("Abort Merge")))
                                         .on_click({
                                             let repo = repo.clone();
-                                            move |_, _, cx| {
-                                                let receiver = repo
-                                                    .update(cx, |repo, cx| repo.merge_abort(cx));
-                                                cx.spawn(async move |_| {
-                                                    if let Ok(Err(error)) = receiver.await {
-                                                        log::error!("{error:#}");
-                                                    }
-                                                })
-                                                .detach();
+                                            move |_, window, cx| {
+                                                abort_merge(repo.clone(), window, cx)
                                             }
                                         }),
                                 ),

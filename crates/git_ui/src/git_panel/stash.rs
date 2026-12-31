@@ -366,7 +366,15 @@ impl GitPanel {
                                 .child(
                                     action_button("stash_drop", IconName::Trash, t!("Drop Stash"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.stash_entry_op(index, StashOp::Drop, window, cx);
+                                            if let Some(repo) = this.active_repository.clone() {
+                                                crate::commit_view::drop_stash(
+                                                    repo,
+                                                    index,
+                                                    stash_oid.to_string(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                             cx.stop_propagation();
                                         })),
                                 ),
@@ -583,7 +591,6 @@ impl GitPanel {
         let error_title = match op {
             StashOp::Apply => t!("Failed to apply stash"),
             StashOp::Pop => t!("Failed to pop stash"),
-            StashOp::Drop => t!("Failed to drop stash"),
         };
         cx.spawn(async move |_, cx| {
             match op {
@@ -594,10 +601,6 @@ impl GitPanel {
                 StashOp::Pop => {
                     repo.update(cx, |repo, cx| repo.stash_pop(Some(index), cx))
                         .await?
-                }
-                StashOp::Drop => {
-                    repo.update(cx, |repo, cx| repo.stash_drop(Some(index), cx))
-                        .await??
                 }
             }
             anyhow::Ok(())

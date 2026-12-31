@@ -319,9 +319,8 @@ impl CleanUpPlan {
     }
 }
 
-/// Finds the worktrees of the project that Crab created and that nothing needs any more. Runs only
-/// on request: at startup the chat store may not be loaded yet, and every worktree would then look
-/// unused.
+/// Finds the worktrees of the project that Crab created and that nothing needs any more. Fails
+/// when some saved chat is not known, as its worktree would then look unused.
 pub(crate) fn plan_clean_up(
     project: Entity<Project>,
     store: Entity<AgentStore>,
@@ -338,7 +337,25 @@ pub(crate) fn plan_clean_up(
         .read(cx)
         .directory()
         .join(crate::session::WORKFLOW_RUNS_DIRECTORY);
+    let directory = store.read(cx).directory();
+    let loaded = store.update(cx, |store, cx| store.saved_chats_loaded(cx));
     cx.spawn(async move |cx| {
+        loaded.await?;
+        let unreadable = cx
+            .background_spawn(async move { crate::session::unreadable_chats(&directory) })
+            .await?;
+        anyhow::ensure!(
+            unreadable.is_empty(),
+            "{}",
+            t!(
+                "No worktree is removed, as these saved chats couldn't be read and may need one:\n{files}",
+                files = unreadable
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        );
         let mut plan = CleanUpPlan::default();
         for repository in repositories {
             let store = store.clone();
@@ -3964,6 +3981,17 @@ mod tests {
             let orphan_id = session_id(&orphaned, cx);
             // A crash between deleting the chat and removing its worktree leaves this state.
             store.update(cx, |store, cx| store.delete_session(&orphan_id, cx));
+
+            let unreadable = store
+                .read_with(cx, |store, _| store.directory())
+                .join("broken.meta.json");
+            std::fs::create_dir_all(unreadable.parent().expect("a folder")).expect("created");
+            std::fs::write(&unreadable, "{").expect("written");
+            let refused = cx
+                .update(|cx| plan_clean_up(project.clone(), store.clone(), cx))
+                .await;
+            assert!(refused.is_err(), "the unreadable chat may need the worktree");
+            std::fs::remove_file(&unreadable).expect("removed");
 
             let plan = cx
                 .update(|cx| plan_clean_up(project.clone(), store.clone(), cx))

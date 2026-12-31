@@ -171,6 +171,8 @@ struct NoteModal {
     focus_handle: FocusHandle,
     located: Located,
     directory: Arc<std::path::Path>,
+    is_saving: bool,
+    error: Option<SharedString>,
 }
 
 impl NoteModal {
@@ -188,37 +190,63 @@ impl NoteModal {
             focus_handle,
             located,
             directory,
+            is_saving: false,
+            error: None,
         }
     }
 
     fn confirm(&mut self, _: &menu::Confirm, _: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).text(cx).trim().to_string();
-        if !text.is_empty() {
-            let annotation = Annotation::new(
-                uuid::Uuid::new_v4().to_string(),
-                self.located.path.clone(),
-                &self.located.text,
-                self.located.start,
-                self.located.end,
-                text,
-                chrono::Utc::now().timestamp_millis(),
-            );
-            let directory = self.directory.clone();
-            let editor = self.located.editor.clone();
-            let text = self.located.text.clone();
-            let adding = cx.background_spawn(async move {
-                let mut annotation = annotation;
-                annotation.commit = annotations::commit_matching(&annotation.path, &text).await;
-                annotations::add(&directory, annotation)
-            });
-            cx.spawn(async move |_, cx| {
-                adding.await?;
-                cx.update(|cx| crate::note_blocks::refresh(&editor, cx));
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
+        if self.is_saving {
+            return;
         }
-        cx.emit(DismissEvent);
+        let text = self.input.read(cx).text(cx).trim().to_string();
+        if text.is_empty() {
+            cx.emit(DismissEvent);
+            return;
+        }
+        let annotation = Annotation::new(
+            uuid::Uuid::new_v4().to_string(),
+            self.located.path.clone(),
+            &self.located.text,
+            self.located.start,
+            self.located.end,
+            text,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let directory = self.directory.clone();
+        let editor = self.located.editor.clone();
+        let text = self.located.text.clone();
+        let adding = cx.background_spawn(async move {
+            let mut annotation = annotation;
+            annotation.commit = annotations::commit_matching(&annotation.path, &text).await;
+            annotations::add(&directory, annotation)
+        });
+        self.is_saving = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = adding.await;
+            if result.is_ok() {
+                cx.update(|cx| crate::note_blocks::refresh(&editor, cx));
+            }
+            // What was written stays in the field when it could not be saved.
+            let shown = this.update(cx, |this, cx| {
+                this.is_saving = false;
+                match &result {
+                    Ok(()) => cx.emit(DismissEvent),
+                    Err(error) => {
+                        this.error = Some(t!("Couldn't save the note: {error}", error = error));
+                        cx.notify();
+                    }
+                }
+            });
+            // The dialog may have been closed meanwhile.
+            if shown.is_err() {
+                result?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -258,5 +286,10 @@ impl Render for NoteModal {
             .gap_2()
             .child(div().text_color(cx.theme().colors().text_muted).child(lines))
             .child(self.input.clone())
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| Label::new(error).color(Color::Error)),
+            )
     }
 }
