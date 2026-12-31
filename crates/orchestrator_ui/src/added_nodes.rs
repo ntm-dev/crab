@@ -558,9 +558,13 @@ mod tests {
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.editing.context_menu.is_none()));
 
-        // Where they overlap, the node of the diagram, drawn on top, is selected and moved.
+        // Where they overlap, the node of the diagram, drawn on top, is moved or selected.
         view.update(cx, |view, cx| view.select(None, cx));
         drag(overlap(cx), cx);
+        assert_eq!(selected(&view, cx), None);
+        let clicked = overlap(cx);
+        cx.simulate_click(clicked, none);
+        cx.run_until_parked();
         assert_eq!(selected(&view, cx), Some("over".into()));
         assert_ne!(over(&view, cx), (420., 342.), "it was dragged");
         assert_eq!(cx.debug_bounds("diagram-node-x"), Some(card));

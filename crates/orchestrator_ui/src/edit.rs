@@ -776,9 +776,10 @@ impl DiagramView {
     }
 
     /// A press of the left button at `position` (view coordinates). On an output handle it
-    /// starts a connection, on a node's body it selects the node and starts moving it, and on
-    /// an edge it selects the edge. Returns false for a press on the background. While a past
-    /// run is looked at a press on a node only selects it.
+    /// starts a connection, on a node's body or resize grip it starts moving or resizing the
+    /// node, which [`Self::end_gesture`] selects if the pointer never moved, and on an edge it
+    /// selects the edge. Returns false for a press on the background. While a past run is looked
+    /// at a press on a node only selects it.
     pub(crate) fn press_on_diagram(&mut self, position: Point, cx: &mut Context<Self>) -> bool {
         let view = self.diagram.viewport;
         if self.viewing() {
@@ -806,20 +807,19 @@ impl DiagramView {
             && let Some(node) = self.diagram.nodes.iter().find(|node| node.id == id)
         {
             self.editing.gesture = Some(Gesture::ResizeNode(NodeResize {
-                id: id.clone(),
+                id,
                 pressed_at: position,
                 start: node_size(node),
                 zoom: view.zoom,
                 live: None,
             }));
-            self.select(Some(Selection::Node(id)), cx);
             return true;
         }
         if let Some(id) = node_at(&self.diagram, &view, position)
             && let Some(node) = self.diagram.nodes.iter().find(|node| node.id == id)
         {
             self.editing.gesture = Some(Gesture::MoveNode(NodeMove {
-                id: id.clone(),
+                id,
                 pressed_at: position,
                 start: Point {
                     x: node.x,
@@ -829,7 +829,6 @@ impl DiagramView {
                 moved: false,
                 live: None,
             }));
-            self.select(Some(Selection::Node(id)), cx);
             return true;
         }
         // A node the run's coordinator added is drawn beneath the diagram's own, which win
@@ -910,18 +909,21 @@ impl DiagramView {
     }
 
     /// Ends a gesture where the pointer was released (`None` when the release was not seen).
-    /// A moved node is saved where it was dropped. A connection dropped on an input handle is
-    /// added, or refused with a message; dropped anywhere else it is cancelled.
+    /// A moved node is saved where it was dropped; one that was only clicked is selected, which
+    /// opens its inspector. A connection dropped on an input handle is added, or refused with a
+    /// message; dropped anywhere else it is cancelled.
     pub(crate) fn end_gesture(&mut self, position: Option<Point>, cx: &mut Context<Self>) {
         if self.editing.gesture.is_some() && self.editing.reveal.is_some() {
-            // A press that only selected a node: the panel may now be scrolled clear of it.
+            // The inspector waited for the gesture to end to be scrolled clear of its node.
             cx.notify();
         }
         match self.editing.gesture.take() {
             None => {}
             Some(Gesture::MoveNode(drag)) => {
-                // A press that never moved only selected the node.
                 let Some(dropped) = drag.live else {
+                    if position.is_some() {
+                        self.select(Some(Selection::Node(drag.id)), cx);
+                    }
                     return;
                 };
                 self.edit(
@@ -935,8 +937,10 @@ impl DiagramView {
                 );
             }
             Some(Gesture::ResizeNode(resize)) => {
-                // A press that never moved only selected the node.
                 let Some(size) = resize.live else {
+                    if position.is_some() {
+                        self.select(Some(Selection::Node(resize.id)), cx);
+                    }
                     return;
                 };
                 self.edit(
@@ -1367,16 +1371,23 @@ mod tests {
             "dragging a node does not pan"
         );
         assert_eq!(
-            view.read_with(cx, |view, _| view.selected().map(str::to_string))
-                .as_deref(),
-            Some("plan")
+            view.read_with(cx, |view, _| view.selected().map(str::to_string)),
+            None,
+            "dragging a node does not open its inspector"
         );
         wait_for_save(cx);
         let on_disk = disk.load(&id).unwrap();
         assert_eq!((on_disk.nodes[0].x, on_disk.nodes[0].y), (30., 20.));
 
-        // A press that does not move selects without moving.
-        cx.simulate_click(at(900., 440.), Modifiers::none());
+        // A press that does not move selects without moving, once released.
+        cx.simulate_mouse_down(at(900., 440.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected().map(str::to_string)),
+            None
+        );
+        cx.simulate_mouse_up(at(900., 440.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |view, _| view.selected().map(str::to_string))
                 .as_deref(),
@@ -1437,9 +1448,9 @@ mod tests {
         // (60, 30) screen pixels is (30, 15) world units at zoom 2.
         assert_eq!(plan_size(&diagram_of(&view, cx)), (Some(270.), Some(103.)));
         assert_eq!(
-            view.read_with(cx, |view, _| view.selected().map(str::to_string))
-                .as_deref(),
-            Some("plan")
+            view.read_with(cx, |view, _| view.selected().map(str::to_string)),
+            None,
+            "resizing a node does not open its inspector"
         );
         wait_for_save(cx);
         assert_eq!(
