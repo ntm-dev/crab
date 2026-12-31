@@ -672,9 +672,11 @@ impl ChatView {
                         )
                         .menu(move |_, cx| {
                             let (session, store) = (chat.clone(), context_store.clone());
+                            let known = session.read(cx).known_context();
                             Some(cx.new(|cx| {
                                 ContextCard::new(
                                     context,
+                                    known,
                                     has_limit,
                                     move |cx| load_context(&session, &store, cx),
                                     cx,

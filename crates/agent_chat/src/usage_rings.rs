@@ -7,7 +7,7 @@ use crate::{
 use agent_harness::{
     ContextBreakdown, ContextItem, ContextPart, ContextPartKind, usage::UsageWindow,
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use gpui::{
     AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Render, ScrollHandle, SharedString,
@@ -399,10 +399,14 @@ pub(crate) fn load_context(
         return Task::ready(Ok(None));
     };
     let harness = store.update(cx, |store, _| store.harness(kind));
-    let asking = gpui_tokio::Tokio::spawn(cx, async move {
-        harness.context_breakdown(request).await
-    });
-    cx.spawn(async move |_| Ok(asking.await??))
+    let ask = move |request, cx: &mut App| {
+        let asking = gpui_tokio::Tokio::spawn(cx, async move {
+            harness.context_breakdown(request).await
+        });
+        cx.spawn(async move |_| Ok(asking.await??))
+    };
+    let answer = session.update(cx, |session, cx| session.ask_context(request, ask, cx));
+    cx.spawn(async move |_| answer.await.map_err(|error| anyhow!("{error}")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,8 +465,10 @@ pub struct ContextCard {
 }
 
 impl ContextCard {
+    /// Shows `known`, what is known to fill the context, until `load` says what does now.
     pub(crate) fn new(
         context: Option<ContextSnapshot>,
+        known: Option<ContextBreakdown>,
         has_limit: bool,
         load: impl Fn(&mut App) -> Task<Result<Option<ContextBreakdown>>> + 'static,
         cx: &mut Context<Self>,
@@ -472,7 +478,7 @@ impl ContextCard {
             has_limit,
             limit: AgentChatSettings::get_global(cx).auto_compact_tokens,
             choosing_limit: false,
-            breakdown: None,
+            breakdown: known,
             loading: false,
             error: None,
             open_lists: Vec::new(),
@@ -1117,6 +1123,7 @@ mod tests {
                                 Some(cx.new(|cx| {
                                     ContextCard::new(
                                         None,
+                                        None,
                                         true,
                                         |_| Task::ready(Ok(Some(breakdown()))),
                                         cx,
@@ -1177,7 +1184,7 @@ mod tests {
                     Ok(Some(breakdown()))
                 })
             };
-            ContextCard::new(None, true, load, cx)
+            ContextCard::new(None, None, true, load, cx)
         });
         cx.executor().advance_clock(std::time::Duration::from_millis(400));
         cx.run_until_parked();

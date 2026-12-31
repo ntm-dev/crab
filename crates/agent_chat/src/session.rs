@@ -1,5 +1,6 @@
 use agent_harness::{
-    AgentEvent, CancellationToken, ClaudeHarness, CloudSession, CodexHarness, DoneStatus,
+    AgentEvent, CancellationToken, ClaudeHarness, CloudSession, CodexHarness, ContextBreakdown,
+    DoneStatus,
     ExternalSession,
     Harness, HarnessId, Interruption, Model, OpencodeHarness, PermissionMode, ReasoningLevel,
     RemoteControl, RemoteControlState, RunControls, RunRequest, RunningSession, RunningState, SkillRef, SlashCommand, SteerMessage,
@@ -1044,6 +1045,26 @@ pub struct AgentSession {
     /// The user stopped the agent, whose process ends with that.
     stops_process: bool,
     turning_on_remote_control: Task<()>,
+    context_asked: Option<ContextAsked>,
+}
+
+/// How long what the agent said fills the context is taken to be so while the chat stays as it
+/// is: its instructions, skills and MCP servers can change without Crab knowing.
+const CONTEXT_KEPT_FOR: Duration = Duration::from_secs(5 * 60);
+
+pub(crate) type ContextAnswer = Shared<Task<Result<Option<ContextBreakdown>, SharedString>>>;
+
+/// The last time the agent was asked what fills the context, and how the chat was then.
+struct ContextAsked {
+    request: RunRequest,
+    context: Option<ContextSnapshot>,
+    entries: usize,
+    at: Instant,
+    answer: ContextAnswer,
+    /// What it said the time before.
+    before: Option<ContextBreakdown>,
+    /// Sees the asking through: the answer is only there to read once something awaited it.
+    _awaiting: Task<()>,
 }
 
 /// A question asked beside the chat. It is no part of the chat, and is not saved.
@@ -1102,6 +1123,7 @@ impl AgentSession {
             outside: None,
             in_terminal: false,
             harness,
+            context_asked: None,
             restart_on_next_send: false,
             native_fork_prompt: None,
             native_fork_failed: false,
@@ -1536,6 +1558,59 @@ impl AgentSession {
     pub(crate) fn context_request(&self, cx: &App) -> Option<RunRequest> {
         let id = self.saved_by_agent_as()?;
         Some(self.request_beside(Some(id), None, cx))
+    }
+
+    /// What the agent says fills the context. Asking starts a process that reads the whole chat,
+    /// so it is only done again once the chat changed or the answer is old. It goes on when nobody
+    /// waits for it any more.
+    pub(crate) fn ask_context(
+        &mut self,
+        request: RunRequest,
+        ask: impl FnOnce(RunRequest, &mut App) -> Task<Result<Option<ContextBreakdown>>>,
+        cx: &mut Context<Self>,
+    ) -> ContextAnswer {
+        let context = self.context();
+        let entries = self.entries().len();
+        if let Some(asked) = &self.context_asked
+            && asked.request == request
+            && asked.context == context
+            && asked.entries == entries
+            && asked.at.elapsed() < CONTEXT_KEPT_FOR
+            && !matches!(asked.answer.peek(), Some(Err(_)))
+        {
+            return asked.answer.clone();
+        }
+        let before = self.known_context();
+        let asking = ask(request.clone(), cx);
+        let answer = cx
+            .background_spawn(async move {
+                asking
+                    .await
+                    .map_err(|error| SharedString::from(error.to_string()))
+            })
+            .shared();
+        let awaiting = answer.clone();
+        self.context_asked = Some(ContextAsked {
+            request,
+            context,
+            entries,
+            at: Instant::now(),
+            answer: answer.clone(),
+            before,
+            _awaiting: cx.background_spawn(async move {
+                awaiting.await.ok();
+            }),
+        });
+        answer
+    }
+
+    /// What the agent last said fills the context, which may have changed since.
+    pub(crate) fn known_context(&self) -> Option<ContextBreakdown> {
+        let asked = self.context_asked.as_ref()?;
+        match asked.answer.peek() {
+            Some(Ok(breakdown)) => breakdown.clone(),
+            Some(Err(_)) | None => asked.before.clone(),
+        }
     }
 
     fn saved_by_agent_as(&self) -> Option<String> {
@@ -6683,6 +6758,74 @@ pub(crate) mod tests {
             assert_eq!(context.window, Some(200_000));
             assert_eq!(context.fraction(), Some(0.25));
         });
+    }
+
+    #[gpui::test]
+    async fn the_context_is_only_asked_for_again_once_the_chat_changed(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let times_asked = Rc::new(std::cell::Cell::new(0));
+        let ask = |fails: bool, cx: &mut TestAppContext| {
+            let times_asked = times_asked.clone();
+            session.update(cx, |session, cx| {
+                let request = session.request_beside(Some("saved".into()), None, cx);
+                let answer = move |_, _: &mut App| {
+                    times_asked.set(times_asked.get() + 1);
+                    Task::ready(if fails {
+                        Err(anyhow::anyhow!("no answer"))
+                    } else {
+                        Ok(Some(ContextBreakdown {
+                            tokens: times_asked.get(),
+                            ..Default::default()
+                        }))
+                    })
+                };
+                session.ask_context(request, answer, cx)
+            })
+        };
+        let known = |cx: &mut TestAppContext| {
+            session.read_with(cx, |session, _| {
+                session.known_context().map(|breakdown| breakdown.tokens)
+            })
+        };
+        let grow = |tokens, cx: &mut TestAppContext| {
+            session.update(cx, |session, cx| {
+                let event = AgentEvent::ContextUsage {
+                    tokens: Some(tokens),
+                    window: Some(200_000),
+                };
+                session.apply_event(event, cx);
+            })
+        };
+        assert_eq!(known(cx), None);
+        for _ in 0..2 {
+            ask(false, cx).await.expect("an answer");
+            assert_eq!((times_asked.get(), known(cx)), (1, Some(1)));
+        }
+
+        grow(20_000, cx);
+        let answer = ask(true, cx);
+        assert_eq!(known(cx), Some(1), "shown until there is a new one");
+        answer.await.expect_err("it fails");
+        assert_eq!((times_asked.get(), known(cx)), (2, Some(1)));
+
+        ask(false, cx).await.expect("asked again after a failure");
+        assert_eq!((times_asked.get(), known(cx)), (3, Some(3)));
+
+        // The card was closed before the answer came.
+        grow(30_000, cx);
+        drop(ask(false, cx));
+        cx.run_until_parked();
+        assert_eq!((times_asked.get(), known(cx)), (4, Some(4)));
+
+        grow(40_000, cx);
+        drop(ask(true, cx));
+        cx.run_until_parked();
+        ask(false, cx).await.expect("asked again after a failure nobody saw");
+        assert_eq!((times_asked.get(), known(cx)), (6, Some(6)));
     }
 
     fn last_reply(session: &Entity<AgentSession>, cx: &mut TestAppContext) -> String {
