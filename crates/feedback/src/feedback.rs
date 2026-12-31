@@ -15,7 +15,7 @@ use gpui::{
     Task, WeakEntity, Window, actions,
 };
 use i18n::t;
-use system_specs::SystemSpecs;
+use system_specs::{CopySystemSpecsIntoClipboard, SystemSpecs};
 use ui::prelude::*;
 use util::ResultExt as _;
 use workspace::{DismissDecision, ModalView, Toast, Workspace, notifications::NotificationId};
@@ -36,8 +36,37 @@ pub fn init(cx: &mut App) {
                 ReportIssueModal::new(handle, window, cx)
             });
         });
+        workspace.register_action(|_, _: &CopySystemSpecsIntoClipboard, window, cx| {
+            let specs = read_specs(window, cx);
+            cx.spawn(async move |workspace, cx| {
+                let Some(specs) = specs.await else {
+                    return;
+                };
+                workspace
+                    .update(cx, |workspace, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(specs));
+                        workspace.show_toast(toast(t!("Copied the system specs.")), cx);
+                    })
+                    .log_err();
+            })
+            .detach();
+        });
     })
     .detach();
+}
+
+/// Crab's version and what it runs on, as a report states them.
+fn read_specs(window: &Window, cx: &App) -> Task<Option<String>> {
+    window.spawn(cx, async move |cx| {
+        // It may start a program and wait for it.
+        let version = cx
+            .background_spawn(async { client::os_info::os_version() })
+            .await;
+        let specs = cx
+            .update(|window, cx| SystemSpecs::new(window, cx, client::os_info::os_name(), version))
+            .log_err()?;
+        Some(specs.await.to_string())
+    })
 }
 
 struct ReportIssueModal {
@@ -97,19 +126,11 @@ impl ReportIssueModal {
                 }
             })
         });
-        let reading_specs = cx.spawn_in(window, async move |this, cx| {
-            let version = cx
-                .background_spawn(async { client::os_info::os_version() })
-                .await;
-            let Some(specs) = cx
-                .update(|window, cx| {
-                    SystemSpecs::new(window, cx, client::os_info::os_name(), version)
-                })
-                .log_err()
-            else {
+        let specs = read_specs(window, cx);
+        let reading_specs = cx.spawn(async move |this, cx| {
+            let Some(specs) = specs.await else {
                 return;
             };
-            let specs = specs.await.to_string();
             this.update(cx, |this, cx| {
                 this.specs = Some(specs.into());
                 cx.notify();
@@ -418,6 +439,16 @@ mod tests {
             .expect("it can be sent");
         assert_eq!(report.behavior, "It should save");
         assert!(report.specs.contains("Crab: v"), "{}", report.specs);
+    }
+
+    #[gpui::test]
+    async fn the_system_specs_are_copied(cx: &mut TestAppContext) {
+        let (_workspace, _modal, cx) = open(cx).await;
+        cx.dispatch_action(CopySystemSpecsIntoClipboard);
+        cx.run_until_parked();
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        let copied = copied.expect("they are copied");
+        assert!(copied.contains("Crab: v1.0.0"), "{copied}");
     }
 
     #[gpui::test]
