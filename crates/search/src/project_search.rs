@@ -595,10 +595,6 @@ impl ProjectSearch {
         self.search_state
     }
 
-    pub(crate) fn last_search_query_text(&self) -> Option<&str> {
-        self.last_search_query_text.as_deref()
-    }
-
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
         self.pending_search = None;
         self.match_ranges.clear();

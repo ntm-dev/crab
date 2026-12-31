@@ -146,8 +146,19 @@ pub struct SearchPanel {
     scroll_handle: UniformListScrollHandle,
     debounced_search: Option<Task<()>>,
     progress_delay: Option<Task<()>>,
+    /// What was last searched for, unless it was not valid.
+    searched: Option<SearchInputs>,
+    /// Replace All was chosen for `searched`, whose results are still coming in.
     pending_replace_all: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SearchInputs {
+    query: String,
+    included_files: String,
+    excluded_files: String,
+    options: SearchOptions,
 }
 
 struct FileResult {
@@ -278,6 +289,7 @@ impl SearchPanel {
                 scroll_handle: UniformListScrollHandle::new(),
                 debounced_search: None,
                 progress_delay: None,
+                searched: None,
                 pending_replace_all: false,
                 _subscriptions: subscriptions,
             }
@@ -395,11 +407,37 @@ impl SearchPanel {
         }));
     }
 
+    fn search_inputs(&self, cx: &App) -> SearchInputs {
+        let filter = |editor: &Entity<Editor>| {
+            self.filters_enabled
+                .then(|| editor.read(cx).text(cx))
+                .unwrap_or_default()
+        };
+        SearchInputs {
+            query: self.query_text(cx),
+            included_files: filter(&self.included_files_editor),
+            excluded_files: filter(&self.excluded_files_editor),
+            options: self.search_options,
+        }
+    }
+
     fn search(&mut self, mode: SearchMode, cx: &mut Context<Self>) {
-        self.debounced_search = None;
         self.dismissed.clear();
+        self.search_again(mode, cx);
+    }
+
+    /// Searches without bringing back what was dismissed from the results, unless the search is
+    /// for something else.
+    fn search_again(&mut self, mode: SearchMode, cx: &mut Context<Self>) {
+        let inputs = self.search_inputs(cx);
+        if self.searched.as_ref() != Some(&inputs) {
+            self.pending_replace_all = false;
+            self.dismissed.clear();
+        }
+        self.searched = None;
+        self.debounced_search = None;
         self.clear_match_highlights(cx);
-        if self.query_text(cx).is_empty() {
+        if inputs.query.is_empty() {
             self.error = None;
             self.pending_replace_all = false;
             self.search.update(cx, |search, cx| search.clear(cx));
@@ -409,6 +447,7 @@ impl SearchPanel {
         match self.build_query(cx) {
             Ok(query) => {
                 self.error = None;
+                self.searched = Some(inputs);
                 // Keeps the progress bar from flashing at each typed character.
                 self.progress_delay = matches!(mode, SearchMode::OnType).then(|| {
                     cx.spawn(async move |this, cx| {
@@ -456,7 +495,10 @@ impl SearchPanel {
         self.rebuild_results(cx);
         if self.pending_replace_all && self.search.read(cx).pending_search.is_none() {
             self.pending_replace_all = false;
-            self.replace_all(&ReplaceAll, window, cx);
+            // What was typed since is not what the user chose to replace.
+            if self.searched.as_ref() == Some(&self.search_inputs(cx)) {
+                self.replace_all(&ReplaceAll, window, cx);
+            }
         }
         cx.notify();
     }
@@ -527,11 +569,14 @@ impl SearchPanel {
         let mut file_depths = vec![0; self.files.len()];
         let mut order: Vec<usize> = (0..self.files.len()).collect();
         if self.view_as_tree {
+            // By folder name rather than by character: "src-tauri" sorts before "src/ui" as text,
+            // which would list "src" twice.
             order.sort_by(|a, b| {
-                self.files[*a]
-                    .directory
-                    .cmp(&self.files[*b].directory)
-                    .then_with(|| self.files[*a].file_name.cmp(&self.files[*b].file_name))
+                let (a, b) = (&self.files[*a], &self.files[*b]);
+                a.directory
+                    .split(['/', '\\'])
+                    .cmp(b.directory.split(['/', '\\']))
+                    .then_with(|| a.file_name.cmp(&b.file_name))
             });
         }
         let mut dir_info: HashMap<String, (bool, HashSet<String>)> = HashMap::default();
@@ -951,17 +996,20 @@ impl SearchPanel {
     }
 
     fn replace_all(&mut self, _: &ReplaceAll, window: &mut Window, cx: &mut Context<Self>) {
+        if self.searched.as_ref() != Some(&self.search_inputs(cx)) {
+            self.search(SearchMode::Manual, cx);
+            self.pending_replace_all = self.searched.is_some();
+            return;
+        }
         if self.search.read(cx).pending_search.is_some() {
             self.pending_replace_all = true;
             return;
         }
-        let query_text = self.query_text(cx);
-        if self.search.read(cx).last_search_query_text() != Some(query_text.as_str()) {
-            self.search(SearchMode::Manual, cx);
-            self.pending_replace_all = self.search.read(cx).pending_search.is_some();
-            return;
-        }
-        let match_ranges = self.search.read(cx).match_ranges.clone();
+        let match_ranges = self
+            .files
+            .iter()
+            .flat_map(|file| file.matches.iter().cloned())
+            .collect();
         self.replace_matches(match_ranges, window, cx);
     }
 
@@ -1094,12 +1142,40 @@ impl SearchPanel {
                 cx,
             );
         });
-        let save = self
-            .project
-            .update(cx, |project, cx| project.save_buffers(clean_buffers, cx));
+        let path_style = self.project.read(cx).path_style(cx);
+        let saves: Vec<_> = clean_buffers
+            .into_iter()
+            .map(|buffer| {
+                let path = buffer
+                    .read(cx)
+                    .file()
+                    .map(|file| file.path().display(path_style).into_owned())
+                    .unwrap_or_default();
+                let save = self
+                    .project
+                    .update(cx, |project, cx| project.save_buffer(buffer, cx));
+                (path, save)
+            })
+            .collect();
+        let workspace = self.workspace.clone();
         cx.spawn(async move |this, cx| {
-            save.await?;
-            this.update(cx, |this, cx| this.search(SearchMode::Refresh, cx))
+            let mut failures = Vec::new();
+            for (path, save) in saves {
+                if let Err(error) = save.await {
+                    failures.push(format!("{path}: {error:#}"));
+                }
+            }
+            if !failures.is_empty() {
+                let message = t!(
+                    "Replaced, but these files couldn't be saved:\n{files}",
+                    files = failures.join("\n")
+                );
+                log::error!("{message}");
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_error(message.to_string(), cx)
+                })?;
+            }
+            this.update(cx, |this, cx| this.search_again(SearchMode::Refresh, cx))
         })
         .detach_and_log_err(cx);
     }
@@ -2633,6 +2709,125 @@ mod tests {
                 0,
                 "replaced matches are gone after the refresh"
             );
+        });
+    }
+
+    async fn setup_replace(
+        cx: &mut TestAppContext,
+    ) -> (Arc<FakeFs>, Entity<SearchPanel>, VisualTestContext) {
+        let (fs, _, panel, mut cx) = setup(cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.replace_enabled = true;
+            panel.filters_enabled = true;
+            panel.search_options = SearchOptions::CASE_SENSITIVE;
+            for (editor, text) in [
+                (&panel.query_editor, "ONE"),
+                (&panel.replacement_editor, "UNO"),
+            ] {
+                editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+            }
+        });
+        cx.run_until_parked();
+        panel.update(&mut cx, |panel, cx| panel.search(SearchMode::Manual, cx));
+        (fs, panel, cx)
+    }
+
+    async fn files_with(text: &str, fs: &FakeFs) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        for (name, path) in [
+            ("one", path!("/dir/one.rs")),
+            ("two", path!("/dir/two.rs")),
+            ("three", path!("/dir/three.rs")),
+        ] {
+            if fs.load(path.as_ref()).await.unwrap().contains(text) {
+                found.push(name);
+            }
+        }
+        found
+    }
+
+    #[gpui::test]
+    async fn test_replacing_leaves_out_what_was_dismissed(cx: &mut TestAppContext) {
+        let (fs, panel, mut cx) = setup_replace(cx).await;
+        cx.run_until_parked();
+        let find = |panel: &SearchPanel, name: &str| {
+            file_names(panel).iter().position(|file| file == name).unwrap()
+        };
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.dismiss_file(find(panel, "two.rs"), cx);
+            panel.replace_file(find(panel, "one.rs"), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(files_with("UNO", &fs).await, ["one"]);
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(file_names(panel), ["three.rs"], "still dismissed");
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.replace_all(&ReplaceAll, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(files_with("UNO", &fs).await, ["one", "three"]);
+
+        panel.update(&mut cx, |panel, cx| panel.search(SearchMode::Manual, cx));
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| assert_eq!(file_names(panel), ["two.rs"]));
+    }
+
+    #[gpui::test]
+    async fn test_replace_all_does_not_follow_a_changed_query(cx: &mut TestAppContext) {
+        let (fs, panel, mut cx) = setup_replace(cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.replace_all(&ReplaceAll, window, cx);
+            assert!(panel.pending_replace_all, "the search is still running");
+            panel
+                .query_editor
+                .update(cx, |editor, cx| editor.set_text("const", window, cx));
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(files_with("UNO", &fs).await, [""; 0]);
+        panel.read_with(&cx, |panel, _| assert_eq!(panel.match_count(), 3));
+    }
+
+    #[gpui::test]
+    async fn test_replace_all_follows_changed_filters(cx: &mut TestAppContext) {
+        let (fs, panel, mut cx) = setup_replace(cx).await;
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .excluded_files_editor
+                .update(cx, |editor, cx| editor.set_text("two.rs", window, cx));
+            panel.replace_all(&ReplaceAll, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(files_with("UNO", &fs).await, ["one", "three"]);
+    }
+
+    #[gpui::test]
+    async fn test_each_folder_is_listed_once(cx: &mut TestAppContext) {
+        let (fs, _, panel, mut cx) = setup(cx).await;
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "src": { "a.rs": "ONE", "ui": { "b.rs": "ONE" } },
+                "src-tauri": { "c.rs": "ONE" },
+            }),
+        )
+        .await;
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.show_as_tree(true, cx);
+            panel
+                .query_editor
+                .update(cx, |editor, cx| editor.set_text("ONE", window, cx));
+            panel.search(SearchMode::Manual, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            let folders: Vec<_> = panel.dirs.iter().map(|dir| dir.key.as_str()).collect();
+            assert_eq!(folders, ["src", "src/ui", "src-tauri"]);
         });
     }
 }

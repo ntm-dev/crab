@@ -44,6 +44,7 @@
   "Replace Next Match": "Thay thế kết quả khớp tiếp theo",
   "Replace in project…": "Thay thế trong dự án…",
   "Replace with…": "Thay thế bằng…",
+  "Replaced, but these files couldn't be saved:\n{files}": "Đã thay thế, nhưng không lưu được các tệp này:\n{files}",
   "Save": "Lưu",
   "Search": "Tìm kiếm",
   "Search All Files": "Tìm trong tất cả tệp",
