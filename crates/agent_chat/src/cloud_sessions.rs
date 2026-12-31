@@ -109,16 +109,12 @@ pub(crate) fn listed(
         return Vec::new();
     }
     let prefs = store.list_prefs();
-    let here = store.running_outside(cx);
+    let here = store.web_ids_here(cx);
     let mut sessions: Vec<CloudSession> = store
         .cloud_sessions()
         .iter()
         .filter(|session| is_in(session, repositories, prefs))
-        .filter(|session| {
-            !here
-                .iter()
-                .any(|running| running.web_id.as_ref() == Some(&session.id))
-        })
+        .filter(|session| !here.contains(session.id.as_str()))
         .filter(|session| {
             prefs.admits(
                 KIND,

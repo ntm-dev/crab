@@ -4967,6 +4967,16 @@ impl AgentStore {
         }
     }
 
+    /// The ids on the web of what is listed as a chat on this computer, in Crab or outside it.
+    pub(crate) fn web_ids_here<'a>(&'a self, cx: &'a App) -> HashSet<&'a str> {
+        let outside = self.running_outside(cx).iter();
+        let own = self.live.values();
+        outside
+            .filter_map(|running| running.web_id.as_deref())
+            .chain(own.filter_map(|session| session.read(cx).remote_control.web_id()))
+            .collect()
+    }
+
     pub(crate) fn cloud_sessions(&self) -> &[CloudSession] {
         &self.cloud_sessions
     }
@@ -5920,6 +5930,37 @@ pub(crate) mod tests {
             assert_eq!(session.metadata().title, "from my phone");
             assert!(session.pending_questions().is_empty(), "answered elsewhere");
             assert!(session.rewind_points().is_empty(), "not a message of Crab's");
+        });
+
+        cx.update(|cx| {
+            let mut settings = AgentChatSettings::get_global(cx).clone();
+            settings.show_cloud_sessions = true;
+            settings.show_outside_sessions = false;
+            AgentChatSettings::override_global(settings, cx);
+        });
+        let on_the_web = |id: &str| CloudSession {
+            id: id.into(),
+            title: id.into(),
+            state: RunningState::Idle,
+            is_remote_control: true,
+            is_connected: true,
+            repository: None,
+            branch: None,
+            detail: None,
+            archived: false,
+            updated_at: 1,
+        };
+        store.update(cx, |store, cx| {
+            store.update_list_prefs(|prefs| prefs.all_projects = true, cx);
+            store.set_cloud_sessions(
+                vec![on_the_web("session_fake"), on_the_web("session_other")],
+                cx,
+            );
+            let listed: Vec<String> = crate::cloud_sessions::listed(store, &[], cx)
+                .into_iter()
+                .map(|session| session.id)
+                .collect();
+            assert_eq!(listed, ["session_other"], "Crab's own chat is listed already");
         });
 
         session.update(cx, |session, cx| session.stop(cx));
