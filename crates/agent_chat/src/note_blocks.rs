@@ -38,7 +38,8 @@ pub fn init(cx: &mut App) {
         .detach();
         cx.subscribe(&handle, |_, editor, event, cx| {
             if matches!(event, EditorEvent::Saved) {
-                refresh(&editor, cx);
+                // The editor is being updated while it hears its own events.
+                cx.defer(move |cx| refresh(&editor, cx));
             }
         })
         .detach();
@@ -119,4 +120,27 @@ fn show(
     cx.global_mut::<ShownNotes>()
         .0
         .insert(id, ids.into_iter().collect());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn saving_a_file_reloads_its_notes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+            init(cx);
+        });
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let buffer = cx.new(|cx| language::Buffer::local("hello", cx));
+            Editor::for_buffer(buffer, None, window, cx)
+        });
+        cx.run_until_parked();
+        editor.update(cx, |_, cx| cx.emit(EditorEvent::Saved));
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, cx| assert_eq!(editor.text(cx), "hello"));
+    }
 }
