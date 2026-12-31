@@ -219,7 +219,6 @@ dependencies = [
  "i18n",
  "libc",
  "log",
- "security-framework",
  "semver",
  "serde",
  "serde_json",

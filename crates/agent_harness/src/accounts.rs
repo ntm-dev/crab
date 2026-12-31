@@ -99,25 +99,7 @@ impl Keychain for SystemKeychain {
     }
 
     async fn write(&self, json: &str) -> Result<(), String> {
-        const UNANSWERED_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-        let service = self.service.clone();
-        let json = json.to_owned();
-        // In-process so the secret never appears in another process's arguments.
-        let write = tokio::task::spawn_blocking(move || {
-            security_framework::passwords::set_generic_password(
-                &service,
-                &crate::usage::keychain::account(),
-                json.as_bytes(),
-            )
-        });
-        match tokio::time::timeout(UNANSWERED_PROMPT_TIMEOUT, write).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(error))) => {
-                Err(t!("Keychain write failed: {error}", error = error).to_string())
-            }
-            Ok(Err(error)) => Err(t!("Keychain write failed: {error}", error = error).to_string()),
-            Err(_) => Err(t!("The macOS Keychain didn't answer in time").to_string()),
-        }
+        crate::usage::keychain::write_password(&self.service, json).await
     }
 }
 

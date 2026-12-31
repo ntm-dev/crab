@@ -186,17 +186,29 @@ async fn read_claude_credentials() -> Result<Option<Value>, String> {
 pub(crate) mod keychain {
     use super::*;
     use std::time::Duration;
+    use tokio::io::AsyncWriteExt as _;
 
-    // An unanswered Keychain consent dialog blocks `security` indefinitely.
-    const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
+    // An unanswered Keychain consent dialog blocks `security` indefinitely. The user may have to
+    // type a password into it.
+    const EXEC_TIMEOUT: Duration = Duration::from_secs(60);
+    /// `security -i` cuts longer lines in two.
+    const MAX_COMMAND_BYTES: usize = 4096;
 
-    async fn exec(args: &[&str]) -> (bool, String) {
+    fn security(args: &[&str]) -> tokio::process::Command {
         // Absolute path: a PATH-planted `security` must never see secrets.
-        let run = tokio::process::Command::new("/usr/bin/security")
+        let mut command = tokio::process::Command::new("/usr/bin/security");
+        command
             .args(args)
             .stdin(std::process::Stdio::null())
-            .output();
-        match tokio::time::timeout(EXEC_TIMEOUT, run).await {
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // Its dialog would stay, and the next ones would pile up on it.
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn exec(args: &[&str]) -> (bool, String) {
+        match tokio::time::timeout(EXEC_TIMEOUT, security(args).output()).await {
             Ok(Ok(out)) => (
                 out.status.success(),
                 String::from_utf8_lossy(&out.stdout).to_string(),
@@ -205,12 +217,64 @@ pub(crate) mod keychain {
         }
     }
 
-    pub(crate) fn account() -> String {
-        std::env::var("USER").unwrap_or_else(|_| "unknown".into())
-    }
-
     pub(crate) async fn item_exists(service: &str) -> bool {
         exec(&["find-generic-password", "-s", service]).await.0
+    }
+
+    /// The line that makes `security -i` store `secret`, or `None` when it would not fit in one.
+    pub(super) fn store_command(account: &str, service: &str, secret: &str) -> Option<String> {
+        let quoted = |text: &str| {
+            let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        };
+        let command = format!(
+            "add-generic-password -U -a {} -s {} -w {}",
+            quoted(account),
+            quoted(service),
+            quoted(secret)
+        );
+        let fits = command.len() < MAX_COMMAND_BYTES && !command.contains(['\n', '\r', '\0']);
+        fits.then(|| command + "\n")
+    }
+
+    /// Stores `secret` through `security`, as Claude Code does. macOS lets only the program that
+    /// made an item use it unasked: were Crab to write it, the user would be asked for each switch,
+    /// and again whenever Claude Code or [`read_credentials`] reads it.
+    pub(crate) async fn write_password(service: &str, secret: &str) -> Result<(), String> {
+        let account = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
+        let store = async {
+            let Some(line) = store_command(&account, service, secret) else {
+                // Other processes can see the arguments for a moment. Claude Code accepts that for
+                // a login this long too, as `security` takes it in no other way.
+                let args = [
+                    "add-generic-password",
+                    "-U",
+                    "-a",
+                    &account,
+                    "-s",
+                    service,
+                    "-w",
+                    secret,
+                ];
+                return security(&args).output().await;
+            };
+            let mut child = security(&["-i"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(line.as_bytes()).await?;
+            }
+            child.wait_with_output().await
+        };
+        let failed =
+            |error: String| t!("Keychain write failed: {error}", error = error).to_string();
+        match tokio::time::timeout(EXEC_TIMEOUT, store).await {
+            Ok(Ok(output)) if output.status.success() => Ok(()),
+            // What it printed can hold parts of the secret.
+            Ok(Ok(output)) => Err(failed(output.status.to_string())),
+            Ok(Err(error)) => Err(failed(error.to_string())),
+            Err(_) => Err(t!("The macOS Keychain didn't answer in time").to_string()),
+        }
     }
 
     pub(crate) async fn read_credentials(service: &str) -> Result<Option<Value>, String> {
@@ -382,6 +446,23 @@ mod tests {
             Some("Pro")
         );
         assert_eq!(claude_plan(Some("other"), None), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_login_is_stored_in_one_line_or_not_at_all() {
+        let store = |secret: &str| keychain::store_command("me", "Claude Code", secret);
+        assert_eq!(
+            store(r#"{"a":"b\"c"}"#).as_deref(),
+            Some(concat!(
+                r#"add-generic-password -U -a "me" -s "Claude Code" -w "{\"a\":\"b\\\"c\"}""#,
+                "\n"
+            ))
+        );
+        let around = store("").unwrap().len();
+        assert_eq!(store(&"x".repeat(4096 - around)).unwrap().len(), 4096);
+        assert_eq!(store(&"x".repeat(4097 - around)), None);
+        assert_eq!(store("two\nlines"), None);
     }
 
     #[test]
