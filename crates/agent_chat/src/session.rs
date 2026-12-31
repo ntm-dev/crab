@@ -5175,6 +5175,9 @@ impl AgentStore {
                 metadata.title = title_from(&running.title);
                 metadata.project_root = project_root.filter(|root| *root != metadata.cwd);
                 metadata.native_session_id = Some(running.id);
+                // Ending a session that had nothing left to do cut nothing off.
+                metadata.outcome =
+                    (running.state == RunningState::Idle).then_some(ChatOutcome::Completed);
                 let session =
                     this.insert_session(metadata, SavedTranscript::EntriesOnly(Vec::new()), cx);
                 session.update(cx, |session, cx| {

@@ -245,7 +245,7 @@ pub(crate) fn what_it_does(session: &AgentSession) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::tests::new_store;
+    use crate::session::{ChatOutcome, tests::new_store};
     use agent_harness::{AgentEvent, DoneStatus, ToolCall};
     use gpui::{AppContext as _, TestAppContext};
     use std::path::Path;
@@ -544,7 +544,21 @@ mod tests {
             store.add_outside(KIND, ended("/crab/outside"), Vec::new(), cx)
         });
         let taking = store.update(cx, |store, cx| store.take_over(&shown, None, cx));
-        taking.await.unwrap();
+        let taken = taking.await.unwrap();
+        let outcome = |chat: &Entity<AgentSession>, cx: &mut TestAppContext| {
+            chat.read_with(cx, |chat, _| chat.metadata().outcome)
+        };
+        assert_eq!(outcome(&taken, cx), Some(ChatOutcome::Completed));
+        let shown = store.update(cx, |store, cx| {
+            let working = RunningSession {
+                state: RunningState::Working,
+                ..ended("/crab/outside")
+            };
+            store.add_outside(KIND, working, Vec::new(), cx)
+        });
+        let taking = store.update(cx, |store, cx| store.take_over(&shown, None, cx));
+        let taken = taking.await.unwrap();
+        assert_eq!(outcome(&taken, cx), None);
         let again = vec![running(RunningState::Idle), ended("/app")];
         store.update(cx, |store, cx| store.set_running(KIND, again, cx));
         assert_eq!(listed(cx), ["native"], "it is a chat of Crab now");
