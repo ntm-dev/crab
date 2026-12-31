@@ -174,6 +174,7 @@
   "View Release Notes Locally": "Xem ghi chú phát hành trong ứng dụng",
   "Window": "Cửa sổ",
   "Crab Repository": "Kho lưu trữ Crab",
+  "Report an Issue…": "Báo lỗi…",
   "Crab is running from a temporary location. Move it to Applications to finish installing it.": "Crab đang chạy từ một vị trí tạm thời. Hãy chuyển Crab vào thư mục Applications để hoàn tất cài đặt.",
   "Crab uses {graphics_api} for rendering and requires a compatible GPU.\n\nCurrently you are using a software emulated GPU ({device_name}) which\nwill result in awful performance.\n\nFor troubleshooting see: {docs_url}\nSet ZED_ALLOW_EMULATED_GPU=1 env var to permanently override.": "Crab dùng {graphics_api} để kết xuất và cần một GPU tương thích.\n\nHiện bạn đang dùng GPU giả lập bằng phần mềm ({device_name}),\nhiệu năng sẽ rất kém.\n\nXem hướng dẫn khắc phục tại: {docs_url}\nĐặt biến môi trường ZED_ALLOW_EMULATED_GPU=1 để bỏ qua vĩnh viễn.",
   "Crab will reopen when installation is complete.": "Crab sẽ mở lại khi cài đặt hoàn tất.",

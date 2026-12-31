@@ -363,6 +363,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         url: "https://github.com/ntm-dev/crab".into(),
                     },
                 ),
+                MenuItem::action(t!("Report an Issue…"), feedback::ReportIssue),
             ]
             .into_iter()
             .chain(

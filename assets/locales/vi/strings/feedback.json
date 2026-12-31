@@ -1,0 +1,21 @@
+{
+  "1. Open…\n2. Click…": "1. Mở…\n2. Bấm…",
+  "Cancel": "Hủy",
+  "Create Issue": "Tạo issue",
+  "Created issue #{number} as {account}": "Đã tạo issue #{number} bằng tài khoản {account}",
+  "Creating Issue…": "Đang tạo issue…",
+  "GitHub did not confirm the issue, but may have created it: {error}. Look for it on GitHub before you try again.": "GitHub chưa xác nhận issue nhưng có thể đã tạo: {error}. Hãy tìm trên GitHub trước khi thử lại.",
+  "GitHub refused the issue: {error}": "GitHub từ chối issue: {error}",
+  "No GitHub account on this computer can create the issue, so it is opened in the browser. What you wrote is copied too, to paste if GitHub did not fill it in.": "Trên máy này không có tài khoản GitHub nào tạo được issue, nên Crab đã mở trình duyệt. Nội dung bạn viết cũng đã được sao chép, để dán vào nếu GitHub chưa điền sẵn.",
+  "Open": "Mở",
+  "Open in Browser": "Mở trong trình duyệt",
+  "Report an Issue": "Báo lỗi",
+  "Sent along": "Gửi kèm",
+  "Steps to reproduce (optional)": "Các bước gây ra lỗi (không bắt buộc)",
+  "The issue is opened in the browser. What you wrote is copied too, to paste if GitHub did not fill it in.": "Đã mở issue trong trình duyệt. Nội dung bạn viết cũng đã được sao chép, để dán vào nếu GitHub chưa điền sẵn.",
+  "The issue is public, on github.com/{repository}, and is created by the GitHub account saved on this computer. Leave out passwords, keys and anything private.": "Issue được đăng công khai trên github.com/{repository}, bằng tài khoản GitHub đã lưu trên máy này. Đừng ghi mật khẩu, khóa hay thông tin riêng tư.",
+  "The problem in a few words": "Tóm tắt lỗi trong vài từ",
+  "Title": "Tiêu đề",
+  "What Crab did, and what it should have done": "Crab đã làm gì, và đáng lẽ phải làm gì",
+  "What happened, and what you expected": "Chuyện gì đã xảy ra, và bạn mong đợi điều gì"
+}

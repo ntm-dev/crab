@@ -1022,6 +1022,19 @@
     },
   },
   {
+    "context": "ReportIssueModal > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "ctrl-enter": "menu::SecondaryConfirm",
+    },
+  },
+  {
+    "context": "ReportIssueModal > Editor && mode == auto_height",
+    "bindings": {
+      "enter": "editor::Newline",
+    },
+  },
+  {
     "context": "ConfigureContextServerModal > Editor",
     "bindings": {
       "escape": "menu::Cancel",

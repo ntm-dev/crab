@@ -162,6 +162,10 @@
     "description": "Tải lại tất cả tiện ích mở rộng đã cài đặt.",
     "name": "Tải lại tiện ích mở rộng"
   },
+  "crab::ReportIssue": {
+    "description": "Báo một lỗi của Crab thành issue trên GitHub.",
+    "name": "Báo lỗi"
+  },
   "crab::ResetAllZoom": {
     "description": "Đặt lại mọi mức thu phóng (cỡ chữ giao diện và trình soạn thảo, gồm cả trong bảng tác tử) về mặc định.",
     "name": "Đặt lại mọi mức thu phóng"
