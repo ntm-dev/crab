@@ -26,7 +26,7 @@ use crate::{
     RunRequest, SkillRef, SlashCommand, SteeringMode, UserInputAnswer, UserInputQuestion,
 };
 
-use crate::process::{Child, ChildStdin, Command, Stdio};
+use crate::process::{Child, ChildStdin, Command, Stdio, new_command};
 use crate::{Harness, HarnessError, RunControls, shutdown_child};
 use catalog::{apply_ultrathink, to_effort};
 use normalize::Normalizer;
@@ -173,7 +173,7 @@ impl ClaudeHarness {
         request: &RunRequest,
         discovered: Option<&[crate::Model]>,
     ) -> Command {
-        let mut cmd = Command::new(exe);
+        let mut cmd = new_command(exe);
         crate::compose_child_path(&mut cmd, exe);
         cmd.args([
             "--print",
@@ -267,7 +267,7 @@ impl ClaudeHarness {
         cwd: Option<&std::path::Path>,
     ) -> Result<Value, HarnessError> {
         let exe = self.resolve_executable()?;
-        let mut cmd = Command::new(&exe);
+        let mut cmd = new_command(&exe);
         cmd.current_dir(cwd.map_or_else(crate::executable::scratch_dir, std::path::Path::to_path_buf));
         crate::compose_child_path(&mut cmd, &exe);
         cmd.args([

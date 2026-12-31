@@ -14,7 +14,7 @@ use super::v2::{
     normalize_v2_frame_with_session_models,
 };
 use crate::HarnessError;
-use crate::process::{Child, Command, Stdio};
+use crate::process::{Child, Stdio, new_command};
 
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How many messages of a saved chat 2.x is asked for at once.
@@ -215,7 +215,7 @@ impl Server {
             HarnessError::Protocol("no free localhost port for opencode serve".into())
         })?;
         let password = uuid::Uuid::new_v4().to_string();
-        let mut command = Command::new(executable);
+        let mut command = new_command(executable);
         command
             .arg("serve")
             .arg("--port")
