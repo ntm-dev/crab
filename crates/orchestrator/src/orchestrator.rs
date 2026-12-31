@@ -753,6 +753,10 @@ pub struct Run {
     /// The added tasks whose result the coordinator was given.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub reported: BTreeSet<String>,
+    /// Started by its schedule and not by the user. Runs saved before this field existed do not
+    /// say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scheduled: bool,
 }
 
 /// Ends the latest try of `state` if it is still open.
@@ -830,6 +834,7 @@ impl Run {
             note: None,
             added_by: BTreeMap::new(),
             reported: BTreeSet::new(),
+            scheduled: false,
         };
         run.set_start_times();
         Ok(run)

@@ -7,7 +7,7 @@ use crate::{
     chat_view::ChatView,
     cloud_sessions, outside_sessions,
     session::{
-        AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ChatStatusFilter, ForkWorktree,
+        AgentSession, AgentStore, ChatGrouping, ChatListPrefs, ChatOutcome, ForkWorktree,
         SessionSummary,
     },
     session_worktree::{
@@ -51,11 +51,12 @@ use workspace::{
     notifications::NotificationId,
 };
 
+mod chat_list;
 mod saved_messages;
 
+use chat_list::{Environment, Folder, ListGroup, ListedChat, Listing, Source};
+
 const AGENT_PANEL_KEY: &str = "AgentPanel";
-const OUTSIDE_KEY: &str = "outside";
-const CLOUD_KEY: &str = "cloud";
 
 const SPACE_SM: f32 = 8.0;
 const LIST_GAP: f32 = 2.0;
@@ -976,6 +977,8 @@ pub struct AgentPanel {
     hovered_row: Option<SharedString>,
     list_scroll: ScrollHandle,
     showing_saved: bool,
+    /// The keys of the groups whose chats are all shown though lists are kept short.
+    lists_in_full: HashSet<String>,
     /// Changed-file count per chat worktree; `None` when git could not report it.
     changed_files: HashMap<PathBuf, Option<usize>>,
     /// Chats that were running at the last store update; a chat that stops has probably changed files.
@@ -1075,6 +1078,7 @@ impl AgentPanel {
                     hovered_row: None,
                     list_scroll: ScrollHandle::new(),
                     showing_saved: false,
+                    lists_in_full: HashSet::default(),
                     changed_files: HashMap::default(),
                     was_working: HashSet::default(),
                 };
@@ -1758,31 +1762,19 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn filter_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn options_menu(&self, cx: &Context<Self>) -> impl IntoElement {
         let store = self.store.clone();
-        PopoverMenu::new("agent-panel-filter")
+        PopoverMenu::new("agent-panel-options")
             .trigger(
                 HeaderButton::new(
-                    "agent-panel-filter-trigger",
-                    IconName::Filter,
-                    t!("Filter Chats"),
+                    "agent-panel-options-trigger",
+                    IconName::Ellipsis,
+                    t!("Options"),
                 )
                 .in_use(self.store.read(cx).list_prefs().is_filtering()),
             )
             .anchor(gpui::Anchor::TopRight)
-            .menu(move |window, cx| Some(build_filter_menu(store.clone(), window, cx)))
-    }
-
-    fn options_menu(&self) -> impl IntoElement {
-        let store = self.store.clone();
-        PopoverMenu::new("agent-panel-options")
-            .trigger(HeaderButton::new(
-                "agent-panel-options-trigger",
-                IconName::Ellipsis,
-                t!("Options"),
-            ))
-            .anchor(gpui::Anchor::TopRight)
-            .menu(move |window, cx| Some(build_options_menu(store.clone(), window, cx)))
+            .menu(move |window, cx| Some(chat_list::build_list_menu(store.clone(), window, cx)))
     }
 
     fn new_chat_menu(&self) -> impl IntoElement {
@@ -1887,7 +1879,7 @@ impl AgentPanel {
                         ),
                     )
                     .when(!self.showing_saved, |this| {
-                        this.child(self.filter_menu(cx)).child(self.options_menu())
+                        this.child(self.options_menu(cx))
                     })
                     .child(self.new_chat_menu()),
             )
@@ -2356,123 +2348,38 @@ impl AgentPanel {
             .into_any_element()
     }
 
-    fn matches_search(session: &SessionSummary, query: &str) -> bool {
-        if query.is_empty() {
-            return true;
-        }
-        let project = session
-            .project_root
-            .file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        session.title.to_lowercase().contains(query)
-            || project.contains(query)
-            || session
-                .branch
-                .as_ref()
-                .is_some_and(|branch| branch.to_lowercase().contains(query))
+    /// The session outside Crab that is read along in the chat in front.
+    fn active_outside_id(&self, cx: &App) -> Option<String> {
+        let workspace = self.workspace.upgrade()?;
+        let workspace = workspace.read(cx);
+        let view = workspace
+            .active_item(cx)
+            .and_then(|item| item.downcast::<ChatView>())
+            .or_else(|| crate::chat_panel::visible_chat(workspace, cx))?;
+        Some(view.read(cx).session().read(cx).outside()?.id.clone())
     }
 
-    fn outside_sessions(&self, cx: &App) -> Vec<RunningSession> {
-        let query = self.search.read(cx).text(cx).trim().to_lowercase();
-        let mut sessions = self
-            .store
-            .read(cx)
-            .outside_sessions_in(&chat_roots(&self.project, cx), cx);
-        sessions.retain(|session| query.is_empty() || session.title.to_lowercase().contains(&query));
-        sessions
-    }
-
-    /// The sessions running outside Crab, under a heading of their own and each with a dashed
-    /// border and a terminal, so none is taken for a chat of Crab.
-    fn render_outside_sessions(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let sessions = self.outside_sessions(cx);
-        let shown = self.workspace.upgrade().and_then(|workspace| {
-            let workspace = workspace.read(cx);
-            let view = workspace
-                .active_item(cx)
-                .and_then(|item| item.downcast::<ChatView>())
-                .or_else(|| crate::chat_panel::visible_chat(workspace, cx))?;
-            Some(view.read(cx).session().read(cx).outside()?.id.clone())
-        });
-        self.render_elsewhere(OUTSIDE_KEY, t!("Running outside"), sessions, cx, |session| {
-            let selected = shown.as_ref() == Some(&session.id);
-            self.render_outside_session(session, selected, cx)
-        })
-    }
-
-    /// The owners and names of the project's repositories.
-    fn repositories(&self, cx: &App) -> Vec<(String, String)> {
+    /// The folders, owners and names of the project's repositories.
+    fn repositories(&self, cx: &App) -> Vec<(PathBuf, (String, String))> {
         self.project
             .read(cx)
             .repositories(cx)
             .values()
             .filter_map(|repository| {
-                cloud_sessions::repository_of(repository.read(cx).remote_origin_url.as_deref()?)
+                let repository = repository.read(cx);
+                let named = cloud_sessions::repository_of(repository.remote_origin_url.as_deref()?)?;
+                Some((repository.work_directory_abs_path.to_path_buf(), named))
             })
             .collect()
     }
 
-    fn render_cloud_sessions(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let query = self.search.read(cx).text(cx).trim().to_lowercase();
-        let mut sessions =
-            cloud_sessions::listed(self.store.read(cx), &self.repositories(cx), cx);
-        sessions.retain(|session| {
-            query.is_empty()
-                || session.title.to_lowercase().contains(&query)
-                || session
-                    .branch
-                    .as_ref()
-                    .is_some_and(|branch| branch.to_lowercase().contains(&query))
-        });
-        self.render_elsewhere(CLOUD_KEY, t!("On claude.ai"), sessions, cx, |session| {
-            self.render_cloud_session(session, cx)
-        })
-    }
-
-    /// A section of sessions that are not Crab's; `None` when there are none.
-    fn render_elsewhere<T>(
-        &self,
-        key: &'static str,
-        label: SharedString,
-        sessions: Vec<T>,
-        cx: &Context<Self>,
-        render: impl Fn(T) -> AnyElement,
-    ) -> Option<AnyElement> {
-        if sessions.is_empty() {
-            return None;
-        }
-        let collapsed = self
-            .store
-            .read(cx)
-            .list_prefs()
-            .collapsed_sections
-            .iter()
-            .any(|collapsed| collapsed == key);
-        let label = disclosure_label(&label, collapsed, sessions.len());
-        let header = self.section_header(key.into(), label, collapsed, cx);
-        let rows = sessions.into_iter().filter(|_| !collapsed).map(render);
-        Some(
-            v_flex()
-                .debug_selector(move || format!("agent-{key}-sessions"))
-                .w_full()
-                .pt(px(SECTION_GAP))
-                .child(header)
-                .child(
-                    v_flex()
-                        .w_full()
-                        .pt(px(DISCLOSURE_BODY_INSET))
-                        .gap(px(SPACE_SM / 2.))
-                        .children(rows),
-                )
-                .into_any_element(),
-        )
-    }
-
+    /// Sessions running outside Crab have a dashed border and a terminal, so none is taken for a
+    /// chat of Crab.
     fn render_outside_session(
         &self,
         session: RunningSession,
         selected: bool,
+        compact: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let folder = project_name(&session.cwd);
@@ -2490,7 +2397,7 @@ impl AgentPanel {
                 state: &session.state,
                 idle: t!("Idle"),
                 is_remote: session.web_id.is_some(),
-                subline: format!("{place} · {folder}"),
+                subline: (!compact).then(|| format!("{place} · {folder}")),
                 selected,
             },
             cx,
@@ -2519,7 +2426,12 @@ impl AgentPanel {
         .into_any_element()
     }
 
-    fn render_cloud_session(&self, session: CloudSession, cx: &Context<Self>) -> AnyElement {
+    fn render_cloud_session(
+        &self,
+        session: CloudSession,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let mut subline = cloud_sessions::place(&session).to_string();
         let repository = session.repository.as_ref().map(|(_, name)| name);
         for part in repository.into_iter().chain(&session.branch) {
@@ -2544,7 +2456,7 @@ impl AgentPanel {
                 state: &session.state,
                 idle,
                 is_remote: session.is_remote_control && session.is_connected,
-                subline,
+                subline: (!compact).then_some(subline),
                 selected: false,
             },
             cx,
@@ -2572,11 +2484,11 @@ impl AgentPanel {
         let store = self.store.read(cx);
         let prefs = store.list_prefs().clone();
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
-        let searching = !query.is_empty() || prefs.is_filtering();
-        let sessions: Vec<SessionSummary> = store
-            .listed_sessions_in(&roots, cx)
+        let now = chrono::Local::now();
+        let own = store.listed_sessions_in(&roots, cx);
+        let is_empty = own.is_empty();
+        let mut chats: Vec<ListedChat> = own
             .into_iter()
-            .filter(|session| Self::matches_search(session, &query))
             .filter(|session| {
                 prefs.admits(
                     session.kind,
@@ -2585,74 +2497,106 @@ impl AgentPanel {
                     session.archived,
                 )
             })
+            .map(ListedChat::own)
             .collect();
-        let layout = layout_list(&sessions, &prefs, searching);
-        let rendered_rows: HashSet<String> = layout
-            .active
-            .iter()
-            .flat_map(|group| group.rows.iter().map(|row| row.session.id.clone()))
-            .collect();
+        let outside = store.outside_sessions_in(&roots, cx).into_iter();
+        chats.extend(outside.map(|session| ListedChat {
+            folder: Folder::Path(
+                outside_sessions::root_of(&session, &roots).unwrap_or_else(|| session.cwd.clone()),
+            ),
+            source: Source::Outside(session),
+        }));
+        let mut environments = vec![Environment::Local, Environment::Worktree];
+        if AgentChatSettings::get_global(cx).show_outside_sessions {
+            environments.push(Environment::Outside);
+        }
+        if cloud_sessions::are_shown(cx) {
+            environments.push(Environment::Web);
+            let repositories = self.repositories(cx);
+            let names: Vec<_> = repositories.iter().map(|(_, name)| name.clone()).collect();
+            let cloud = cloud_sessions::listed(store, &names, cx).into_iter();
+            chats.extend(cloud.map(|session| ListedChat {
+                folder: chat_list::cloud_folder(&session, &repositories, &roots),
+                source: Source::Cloud(session),
+            }));
+        }
+        chats.retain(|chat| {
+            chat.matches(&query) && chat.is_recent(prefs.last_activity, now.timestamp())
+        });
+        chat_list::sort_chats(&mut chats, &prefs, now.timestamp());
+
         let row_context = RowContext {
-            now: OffsetDateTime::now_utc().unix_timestamp(),
+            now: now.timestamp(),
             compact: prefs.compact_rows,
-            active_id: self.active_chat_id(cx),
+            active_id: self.active_chat_id(cx).or_else(|| self.active_outside_id(cx)),
         };
-        let active = layout
-            .active
-            .into_iter()
-            .enumerate()
-            .map(|(index, group)| self.render_group(group, index > 0, &row_context, cx))
-            .collect();
+        let groups = chat_list::layout_list(
+            &chats,
+            &Listing {
+                prefs: &prefs,
+                searching: !query.is_empty() || prefs.is_picking(),
+                active_id: row_context.active_id.as_deref(),
+                in_full: &self.lists_in_full,
+                now,
+                roots: &roots,
+                environments: &environments,
+            },
+        );
+        let rows = || groups.iter().flat_map(|group| &group.rows);
+        let has_own = chats.iter().any(|chat| matches!(chat.source, Source::Own(_)));
         ChatList {
-            active,
-            searching,
-            rendered_rows,
+            rendered_rows: rows().map(|row| row.chat.id().to_string()).collect(),
+            is_empty: is_empty && chats.is_empty(),
+            // Beside groups of other sessions it is said that Crab has none.
+            has_none: chats.is_empty() || (!has_own && prefs.group_by == ChatGrouping::None),
+            is_narrowed: !query.is_empty() || prefs.is_filtering(),
+            groups: groups
+                .iter()
+                .enumerate()
+                .map(|(index, group)| self.render_group(group, index > 0, &row_context, cx))
+                .collect(),
         }
     }
 
     fn render_group(
         &self,
-        group: ListGroup,
+        group: &ListGroup,
         follows_group: bool,
         row_context: &RowContext,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let collapsed = group.collapsed;
-        let (key, label, top_gap): (SharedString, SharedString, bool) = match &group.kind {
-            GroupKind::Pinned => (
-                PINNED_KEY.into(),
-                disclosure_label(&t!("Pinned"), collapsed, group.total),
-                false,
-            ),
-            GroupKind::Project(project) => (
-                project_key(project).into(),
-                disclosure_label(&project_name(project), collapsed, group.total),
-                true,
-            ),
-            GroupKind::Chats => (
-                CHATS_KEY.into(),
-                disclosure_label(&t!("Chats"), collapsed, group.total),
-                follows_group,
-            ),
-        };
-        let header = self.section_header(key.clone(), label, collapsed, cx);
-        let body: Vec<AnyElement> = group
-            .rows
-            .iter()
-            .map(|row| {
-                let selected = row_context.active_id.as_deref() == Some(row.session.id.as_str());
-                self.render_session(
-                    row.session.clone(),
+        let key = SharedString::from(group.kind.key());
+        let label = disclosure_label(&group.kind.label(), group.collapsed, group.total);
+        let header = self.section_header(key.clone(), label, group.collapsed, cx);
+        let compact = row_context.compact;
+        let mut has_borders = false;
+        let mut body: Vec<AnyElement> = Vec::new();
+        for row in &group.rows {
+            let selected = row_context.active_id.as_deref() == Some(row.chat.id());
+            body.push(match &row.chat.source {
+                Source::Own(session) => self.render_session(
+                    session.clone(),
                     row.nested,
                     row_context.now,
-                    row_context.compact,
+                    compact,
                     selected,
                     cx,
-                )
-            })
-            .collect();
+                ),
+                Source::Outside(session) => {
+                    has_borders = true;
+                    self.render_outside_session(session.clone(), selected, compact, cx)
+                }
+                Source::Cloud(session) => {
+                    has_borders = true;
+                    self.render_cloud_session(session.clone(), compact, cx)
+                }
+            });
+        }
+        body.extend(group.hidden.map(|hidden| self.render_more(key.clone(), hidden, cx)));
+        let gap = if has_borders { SPACE_SM / 2. } else { LIST_GAP };
         let section = v_flex()
             .id(SharedString::from(format!("{key}-section")))
+            .debug_selector(move || format!("agent-{key}-sessions"))
             .w_full()
             .rounded(px(8.))
             .child(header)
@@ -2661,14 +2605,44 @@ impl AgentPanel {
                     v_flex()
                         .w_full()
                         .pt(px(DISCLOSURE_BODY_INSET))
-                        .gap(px(LIST_GAP))
+                        .gap(px(gap))
                         .children(body),
                 )
             });
         div()
             .w_full()
-            .when(top_gap, |this| this.pt(px(SECTION_GAP)))
+            .when(follows_group, |this| this.pt(px(SECTION_GAP)))
             .child(section)
+            .into_any_element()
+    }
+
+    /// Below a long group: shows the `hidden` chats that are left out of it, or leaves them out
+    /// again.
+    fn render_more(&self, key: SharedString, hidden: usize, cx: &Context<Self>) -> AnyElement {
+        let label = if hidden > 0 {
+            t!("Show {count} more", count = hidden)
+        } else {
+            t!("Show less")
+        };
+        div()
+            .id(SharedString::from(format!("{key}-more")))
+            .debug_selector({
+                let key = key.clone();
+                move || format!("{key}-more")
+            })
+            .px(px(SPACE_SM))
+            .py(px(4.))
+            .text_size(ui(12.))
+            .text_color(cx.theme().colors().text_muted)
+            .cursor_pointer()
+            .hover(|style| style.text_color(accent(cx)))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.lists_in_full.remove(key.as_ref()) {
+                    this.lists_in_full.insert(key.to_string());
+                }
+                cx.notify();
+            }))
             .into_any_element()
     }
 }
@@ -2713,7 +2687,7 @@ struct ElsewhereRow<'a> {
     /// What is said of its state while it does nothing.
     idle: SharedString,
     is_remote: bool,
-    subline: String,
+    subline: Option<String>,
     selected: bool,
 }
 
@@ -2776,20 +2750,24 @@ fn elsewhere_row(row: ElsewhereRow, cx: &App) -> gpui::Stateful<gpui::Div> {
                         .child(state),
                 ),
         )
-        .child(
+        .children(row.subline.map(|subline| {
             div()
                 .text_size(ui(12.))
                 .line_height(ui(16.))
                 .text_color(colors.text_muted.opacity(0.7))
                 .truncate()
-                .child(row.subline),
-        )
+                .child(subline)
+        }))
 }
 
 struct ChatList {
-    active: Vec<AnyElement>,
-    searching: bool,
+    groups: Vec<AnyElement>,
     rendered_rows: HashSet<String>,
+    /// There is no chat at all, however the list is set.
+    is_empty: bool,
+    has_none: bool,
+    /// A search or a filter leaves chats out.
+    is_narrowed: bool,
 }
 
 struct RowContext {
@@ -2798,129 +2776,8 @@ struct RowContext {
     active_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum GroupKind {
-    Pinned,
-    Project(PathBuf),
-    Chats,
-}
-
-struct ListGroup<'a> {
-    kind: GroupKind,
-    total: usize,
-    collapsed: bool,
-    rows: Vec<ListRow<'a>>,
-}
-
-struct ListRow<'a> {
-    session: &'a SessionSummary,
-    nested: bool,
-}
-
-struct ListLayout<'a> {
-    active: Vec<ListGroup<'a>>,
-}
-
 fn needs_attention(session: &SessionSummary) -> bool {
     session.working || session.needs_input || session.unseen
-}
-
-fn layout_list<'a>(
-    sessions: &'a [SessionSummary],
-    prefs: &ChatListPrefs,
-    searching: bool,
-) -> ListLayout<'a> {
-    let is_collapsed = |key: &str| prefs.collapsed_sections.iter().any(|id| id == key);
-    let children_of = |parent: &SessionSummary| -> Vec<&'a SessionSummary> {
-        sessions
-            .iter()
-            .filter(|session| {
-                session.side_chat && session.parent_id.as_deref() == Some(parent.id.as_str())
-            })
-            .collect()
-    };
-    let is_top_level = |session: &SessionSummary| {
-        !(session.side_chat
-            && session
-                .parent_id
-                .as_ref()
-                .is_some_and(|parent| sessions.iter().any(|other| other.id == *parent)))
-    };
-    let group = |kind: GroupKind, members: &[&'a SessionSummary], collapsed: bool| {
-        let collapsed = collapsed && !searching;
-        let mut rows = Vec::new();
-        for &session in members {
-            let mut children = children_of(session);
-            if collapsed {
-                children.retain(|child| needs_attention(child));
-                if !needs_attention(session) && children.is_empty() {
-                    continue;
-                }
-            }
-            rows.push(ListRow {
-                session,
-                nested: false,
-            });
-            rows.extend(children.into_iter().map(|session| ListRow {
-                session,
-                nested: true,
-            }));
-        }
-        ListGroup {
-            kind,
-            total: members.len(),
-            collapsed,
-            rows,
-        }
-    };
-    let live: Vec<&SessionSummary> = sessions
-        .iter()
-        .filter(|session| is_top_level(session))
-        .collect();
-    let mut active = Vec::new();
-    let pinned: Vec<&SessionSummary> = live
-        .iter()
-        .copied()
-        .filter(|session| session.pinned)
-        .collect();
-    if !pinned.is_empty() {
-        active.push(group(GroupKind::Pinned, &pinned, is_collapsed(PINNED_KEY)));
-    }
-    let rest: Vec<&SessionSummary> = live
-        .iter()
-        .copied()
-        .filter(|session| !session.pinned)
-        .collect();
-    if prefs.group_by_project && !rest.is_empty() {
-        let mut projects: Vec<&Path> = Vec::new();
-        for session in &rest {
-            if !projects.contains(&session.project_root.as_path()) {
-                projects.push(&session.project_root);
-            }
-        }
-        for project in projects {
-            let members: Vec<&SessionSummary> = rest
-                .iter()
-                .copied()
-                .filter(|session| session.project_root == project)
-                .collect();
-            active.push(group(
-                GroupKind::Project(project.to_path_buf()),
-                &members,
-                is_collapsed(&project_key(project)),
-            ));
-        }
-    } else if !rest.is_empty() {
-        active.push(group(GroupKind::Chats, &rest, is_collapsed(CHATS_KEY)));
-    }
-    ListLayout { active }
-}
-
-const PINNED_KEY: &str = "agent-pinned";
-const CHATS_KEY: &str = "agent-chats";
-
-fn project_key(project: &Path) -> String {
-    format!("agent-project:{}", project.to_string_lossy())
 }
 
 fn disclosure_label(label: &str, collapsed: bool, count: usize) -> SharedString {
@@ -2977,16 +2834,19 @@ pub(crate) fn format_time_ago(then: i64, now: i64) -> String {
     t!("{count}y", count = days / 365).to_string()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Groups by status are listed in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum RowStatus {
-    Working,
     Input,
+    Working,
     Failed,
     Done,
     Idle,
 }
 
 impl RowStatus {
+    const ALL: [Self; 5] = [Self::Input, Self::Working, Self::Failed, Self::Done, Self::Idle];
+
     fn of(session: &SessionSummary) -> Self {
         if session.needs_input {
             Self::Input
@@ -3318,117 +3178,50 @@ impl RenderOnce for HeaderButton {
     }
 }
 
-/// What the chat list shows, for its options button and a right click beside the chats.
-fn build_options_menu(
-    store: Entity<AgentStore>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<ContextMenu> {
+/// Adds whether sessions outside Crab and in the cloud are listed.
+fn elsewhere_choices(menu: ContextMenu, store: Entity<AgentStore>, cx: &App) -> ContextMenu {
     let settings = AgentChatSettings::get_global(cx);
     let shown = settings.show_outside_sessions;
     let shows_cloud = settings.show_cloud_sessions;
     let has_cloud = settings.agents().contains(&AgentKind::Claude);
-    ContextMenu::build(window, cx, move |menu, _, _| {
+    menu.toggleable_entry(
+        t!("Show Sessions Outside Crab"),
+        shown,
+        IconPosition::Start,
+        None,
+        {
+            let store = store.clone();
+            move |_, cx| {
+                settings::update_settings_file(<dyn Fs>::global(cx), cx, move |content, _| {
+                    content
+                        .agent_chat
+                        .get_or_insert_default()
+                        .show_outside_sessions = Some(!shown);
+                });
+                if !shown {
+                    outside_sessions::refresh_all(&store, cx);
+                }
+            }
+        },
+    )
+    .when(has_cloud, |menu| {
         menu.toggleable_entry(
-            t!("Show Sessions Outside Crab"),
-            shown,
+            t!("Show Cloud Sessions"),
+            shows_cloud,
             IconPosition::Start,
             None,
-            {
-                let store = store.clone();
-                move |_, cx| {
-                    settings::update_settings_file(<dyn Fs>::global(cx), cx, move |content, _| {
-                        content
-                            .agent_chat
-                            .get_or_insert_default()
-                            .show_outside_sessions = Some(!shown);
-                    });
-                    if !shown {
-                        outside_sessions::refresh_all(&store, cx);
-                    }
+            move |_, cx| {
+                settings::update_settings_file(<dyn Fs>::global(cx), cx, move |content, _| {
+                    content
+                        .agent_chat
+                        .get_or_insert_default()
+                        .show_cloud_sessions = Some(!shows_cloud);
+                });
+                if !shows_cloud {
+                    cloud_sessions::refresh(&store, cx).detach_and_log_err(cx);
                 }
             },
         )
-        .when(has_cloud, |menu| {
-            menu.toggleable_entry(
-                t!("Show Cloud Sessions"),
-                shows_cloud,
-                IconPosition::Start,
-                None,
-                move |_, cx| {
-                    settings::update_settings_file(<dyn Fs>::global(cx), cx, move |content, _| {
-                        content
-                            .agent_chat
-                            .get_or_insert_default()
-                            .show_cloud_sessions = Some(!shows_cloud);
-                    });
-                    if !shows_cloud {
-                        cloud_sessions::refresh(&store, cx).detach_and_log_err(cx);
-                    }
-                },
-            )
-        })
-    })
-}
-
-fn build_filter_menu(
-    store: Entity<AgentStore>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<ContextMenu> {
-    let prefs = store.read(cx).list_prefs().clone();
-    let agents = AgentChatSettings::get_global(cx).agents().to_vec();
-    ContextMenu::build(window, cx, move |menu, _, _| {
-        let choice = |menu: ContextMenu,
-                      label: SharedString,
-                      chosen: bool,
-                      change: Box<dyn Fn(&mut ChatListPrefs)>| {
-            let store = store.clone();
-            menu.toggleable_entry(label, chosen, IconPosition::Start, None, move |_, cx| {
-                store.update(cx, |store, cx| store.update_list_prefs(&change, cx))
-            })
-        };
-        let mut menu = menu.header(t!("Status"));
-        for (label, status) in [
-            (t!("All"), ChatStatusFilter::All),
-            (t!("Working"), ChatStatusFilter::Working),
-            (t!("Needs input"), ChatStatusFilter::NeedsInput),
-            (t!("Archived"), ChatStatusFilter::Archived),
-        ] {
-            menu = choice(
-                menu,
-                label,
-                prefs.status_filter == status,
-                Box::new(move |prefs| prefs.status_filter = status),
-            );
-        }
-        if agents.len() > 1 {
-            menu = menu.separator().header(t!("Agent"));
-            menu = choice(
-                menu,
-                t!("All Agents"),
-                prefs.agent_filter.is_none(),
-                Box::new(|prefs| prefs.agent_filter = None),
-            );
-            for kind in agents {
-                menu = choice(
-                    menu,
-                    kind.label().into(),
-                    prefs.agent_filter == Some(kind),
-                    Box::new(move |prefs| prefs.agent_filter = Some(kind)),
-                );
-            }
-        }
-        menu = menu.separator().header(t!("Project"));
-        for (label, all_projects) in [(t!("This Project"), false), (t!("All Projects"), true)] {
-            menu = choice(
-                menu,
-                label,
-                prefs.all_projects == all_projects,
-                Box::new(move |prefs| prefs.all_projects = all_projects),
-            );
-        }
-        menu
     })
 }
 
@@ -3464,57 +3257,38 @@ impl Render for AgentPanel {
         {
             self.hovered_row = None;
         }
-        let has_any = !self
-            .store
-            .read(cx)
-            .listed_sessions_in(&chat_roots(&self.project, cx), cx)
-            .is_empty();
-        let outside = self.render_outside_sessions(cx);
-        let cloud = self.render_cloud_sessions(cx);
         let is_filtering = self.store.read(cx).list_prefs().is_filtering();
-        let has_any = has_any || outside.is_some() || cloud.is_some() || is_filtering;
         let body: AnyElement = if self.showing_saved {
             self.render_saved_messages(cx)
-        } else if has_any {
-            let active: Option<AnyElement> = if list.active.is_empty() {
-                Some(
-                    div()
-                        .px(px(SPACE_SM))
-                        .pb(px(SPACE_SM))
-                        .text_size(ui(12.))
-                        .text_color(text_faint(cx))
-                        .child(if list.searching {
-                            t!("No matching chats")
-                        } else {
-                            t!("No chats yet")
-                        })
-                        .when(is_filtering, |this| {
-                            this.child(
-                                div()
-                                    .id("agent-clear-filters")
-                                    .debug_selector(|| "agent-clear-filters".into())
-                                    .pt(px(4.))
-                                    .text_color(accent(cx))
-                                    .cursor_pointer()
-                                    .child(t!("Clear Filters"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.update(cx, |store, cx| {
-                                            store.update_list_prefs(ChatListPrefs::clear_filters, cx)
-                                        })
-                                    })),
-                            )
-                        })
-                        .into_any_element(),
-                )
-            } else {
-                Some(
-                    v_flex()
-                        .gap(px(LIST_GAP))
-                        .pb(px(SPACE_SM))
-                        .children(list.active)
-                        .into_any_element(),
-                )
-            };
+        } else if !list.is_empty || is_filtering {
+            let none = list.has_none.then(|| {
+                div()
+                    .px(px(SPACE_SM))
+                    .pb(px(SPACE_SM))
+                    .text_size(ui(12.))
+                    .text_color(text_faint(cx))
+                    .child(if list.is_narrowed {
+                        t!("No matching chats")
+                    } else {
+                        t!("No chats yet")
+                    })
+                    .when(is_filtering, |this| {
+                        this.child(
+                            div()
+                                .id("agent-clear-filters")
+                                .debug_selector(|| "agent-clear-filters".into())
+                                .pt(px(4.))
+                                .text_color(accent(cx))
+                                .cursor_pointer()
+                                .child(t!("Clear Filters"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| {
+                                        store.update_list_prefs(ChatListPrefs::clear_filters, cx)
+                                    })
+                                })),
+                        )
+                    })
+            });
             faded_list(
                 &self.list_scroll,
                 v_flex()
@@ -3524,9 +3298,13 @@ impl Render for AgentPanel {
                     .track_scroll(&self.list_scroll)
                     .px(px(SPACE_SM))
                     .pt(px(LIST_PAD_TOP))
-                    .children(active)
-                    .children(outside)
-                    .children(cloud),
+                    .children(none)
+                    .child(
+                        v_flex()
+                            .gap(px(LIST_GAP))
+                            .pb(px(SPACE_SM))
+                            .children(list.groups),
+                    ),
             )
             .into_any_element()
         } else {
@@ -3548,7 +3326,8 @@ impl Render for AgentPanel {
                         this.on_mouse_down(
                             MouseButton::Right,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                let menu = build_options_menu(this.store.clone(), window, cx);
+                                let menu =
+                                    chat_list::build_list_menu(this.store.clone(), window, cx);
                                 this.show_menu(menu, event.position, window, cx);
                             }),
                         )
@@ -3633,6 +3412,72 @@ impl Panel for AgentPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::ChatStatusFilter;
+
+    #[gpui::test]
+    async fn several_things_to_show_are_chosen_in_one_go(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::session::tests::new_global_store(directory.path(), cx);
+        let menu_store = store.clone();
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            struct Host(Entity<ContextMenu>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.0.clone()
+                }
+            }
+            let menu = chat_list::build_list_menu(menu_store, window, cx);
+            window.focus(&menu.focus_handle(cx), cx);
+            Host(menu)
+        });
+        let menu = menu.read_with(cx, |host, _| host.0.clone());
+        let dismissed = std::rc::Rc::new(Cell::new(false));
+        cx.update(|_, cx| {
+            let dismissed = dismissed.clone();
+            cx.subscribe(&menu, move |_, _: &DismissEvent, _| dismissed.set(true))
+                .detach();
+        });
+        menu.update_in(cx, |menu, window, cx| {
+            // From the cloud sessions over those outside, View Archived and View All to Show.
+            menu.select_last(window, cx);
+            for _ in 0..4 {
+                menu.select_previous(&menu::SelectPrevious, window, cx);
+            }
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        // The submenu is drawn, and focused, once the place of its item is known: a frame later.
+        cx.run_until_parked();
+        menu.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Metadata").is_some());
+        // Metadata is chosen twice, then each of the others once.
+        cx.dispatch_action(menu::Confirm);
+        cx.dispatch_action(menu::Confirm);
+        for _ in 0..3 {
+            cx.dispatch_action(menu::SelectNext);
+            cx.dispatch_action(menu::Confirm);
+        }
+        store.read_with(cx, |store, _| {
+            let prefs = store.list_prefs();
+            assert!(prefs.show_scheduled && prefs.show_empty_groups && prefs.shorten_lists);
+            assert!(!prefs.compact_rows);
+        });
+        assert!(!dismissed.get());
+        menu.update_in(cx, |menu, window, cx| {
+            menu.select_last(window, cx);
+            for _ in 0..2 {
+                menu.select_previous(&menu::SelectPrevious, window, cx);
+            }
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        assert!(dismissed.get());
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.list_prefs().status_filter, ChatStatusFilter::Archived)
+        });
+    }
 
     #[gpui::test]
     async fn a_session_outside_is_listed_and_opens_in_one_tab(cx: &mut gpui::TestAppContext) {
@@ -3795,7 +3640,9 @@ mod tests {
             panel.row_menu.as_ref().expect("the menu is open").menu.clone()
         });
         menu.update_in(cx, |menu, window, cx| {
-            menu.select_first(&menu::SelectFirst, window, cx);
+            // The cloud sessions come last, after those outside.
+            menu.select_last(window, cx);
+            menu.select_previous(&menu::SelectPrevious, window, cx);
             menu.confirm(&menu::Confirm, window, cx);
         });
         cx.run_until_parked();
@@ -3841,91 +3688,6 @@ mod tests {
         for (elapsed, expected) in cases {
             assert_eq!(format_time_ago(0, elapsed), expected, "elapsed {elapsed}s");
         }
-    }
-
-    fn session(id: &str, project: &str) -> SessionSummary {
-        SessionSummary {
-            id: id.to_string(),
-            kind: AgentKind::Claude,
-            title: SharedString::from(id.to_string()),
-            created_at: 0,
-            updated_at: 0,
-            working: false,
-            needs_input: false,
-            pinned: false,
-            parent_id: None,
-            side_chat: false,
-            outcome: None,
-            unseen: false,
-            project_root: PathBuf::from(project),
-            branch: None,
-            worktree: None,
-            native_session_id: None,
-            workflow: false,
-            archived: false,
-            busy: false,
-            has_agent: false,
-            in_terminal: false,
-            web_id: None,
-        }
-    }
-
-    fn row_ids(group: &ListGroup) -> Vec<String> {
-        group
-            .rows
-            .iter()
-            .map(|row| row.session.id.clone())
-            .collect()
-    }
-
-    #[test]
-    fn collapsed_group_keeps_rows_that_need_attention() {
-        let working = SessionSummary {
-            working: true,
-            ..session("working", "/a")
-        };
-        let waiting = SessionSummary {
-            needs_input: true,
-            ..session("waiting", "/a")
-        };
-        let unseen = SessionSummary {
-            unseen: true,
-            ..session("unseen", "/a")
-        };
-        let sessions = vec![working, session("idle", "/a"), waiting, unseen];
-        let prefs = ChatListPrefs {
-            collapsed_sections: vec![CHATS_KEY.to_string()],
-            ..ChatListPrefs::default()
-        };
-
-        let layout = layout_list(&sessions, &prefs, false);
-        let [chats] = layout.active.as_slice() else {
-            panic!("expected only the Chats group");
-        };
-        assert_eq!(chats.kind, GroupKind::Chats);
-        assert!(chats.collapsed);
-        assert_eq!(chats.total, 4);
-        assert_eq!(row_ids(chats), ["working", "waiting", "unseen"]);
-
-        let layout = layout_list(&sessions, &prefs, true);
-        let [chats] = layout.active.as_slice() else {
-            panic!("expected only the Chats group");
-        };
-        assert!(!chats.collapsed);
-        assert_eq!(row_ids(chats), ["working", "idle", "waiting", "unseen"]);
-    }
-
-    #[test]
-    fn search_hides_the_chats_group_without_matches() {
-        let prefs = ChatListPrefs::default();
-        let sessions = vec![session("loose", "/a")];
-
-        let matching = layout_list(&sessions, &prefs, true);
-        let kinds: Vec<&GroupKind> = matching.active.iter().map(|group| &group.kind).collect();
-        assert_eq!(kinds, [&GroupKind::Chats]);
-
-        let no_match = layout_list(&[], &prefs, true);
-        assert!(no_match.active.is_empty());
     }
 
     #[test]

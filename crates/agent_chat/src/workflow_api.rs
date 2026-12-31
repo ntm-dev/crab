@@ -66,6 +66,14 @@ impl RunHandle {
         matches!(self.0, StatusSource::Live(_))
     }
 
+    /// Marks the run, which has just started, as started by its schedule: so are the chats of its
+    /// tasks then.
+    pub fn set_scheduled(&self, cx: &mut App) {
+        if let StatusSource::Live(driver) = &self.0 {
+            driver.update(cx, |driver, cx| driver.set_scheduled(cx));
+        }
+    }
+
     /// Sets what the user wrote about the run and saves it: in the run being carried out, or in
     /// this copy of a saved run and its file.
     pub fn set_note(&mut self, note: Option<String>, cx: &mut App) {

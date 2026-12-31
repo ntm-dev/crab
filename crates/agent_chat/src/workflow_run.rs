@@ -1554,6 +1554,11 @@ impl Driver {
         self.save(cx);
     }
 
+    pub(crate) fn set_scheduled(&mut self, cx: &mut Context<Self>) {
+        self.run.scheduled = true;
+        self.save(cx);
+    }
+
     /// Ends the run at the user's request: the running agents are stopped and nothing more
     /// starts (see [`Run::stop`]).
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
@@ -2108,8 +2113,15 @@ impl Driver {
         cx: &mut Context<Self>,
     ) {
         if let Ok((session, _)) = &created {
+            let scheduled = self.run.scheduled;
             session.update(cx, |session, cx| {
-                session.update_metadata(|metadata| metadata.workflow = true, cx)
+                session.update_metadata(
+                    |metadata| {
+                        metadata.workflow = true;
+                        metadata.scheduled = scheduled;
+                    },
+                    cx,
+                )
             });
         }
         // The run was stopped while the chat was being made: it never gets the prompt.

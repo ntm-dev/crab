@@ -148,7 +148,7 @@ fn start(
         }
         starter
             .start(workspace, &diagram, workflow.clone(), window, cx)
-            .map(drop)
+            .map(|run| run.set_scheduled(cx))
             .ok_or_else(|| {
                 agent_chat::why_not_run(&workflow, cx)
                     .unwrap_or_else(|| t!("it was refused").to_string())

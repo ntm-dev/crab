@@ -261,6 +261,9 @@ pub struct SessionMetadata {
     /// Made to carry out a workflow's task: opened from its diagram, not listed among the chats.
     #[serde(default)]
     pub workflow: bool,
+    /// The run of that workflow was started by its schedule. Such chats can be listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scheduled: bool,
     /// The git directory to make the chat's worktree from again: Crab removed it once its task
     /// was over (see [`crate::workflow_worktrees`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,6 +309,7 @@ impl SessionMetadata {
             dropped_prompt: None,
             planning: false,
             workflow: false,
+            scheduled: false,
             removed_worktree: None,
             holds_later_work: false,
             agent_session_removed: false,
@@ -3345,6 +3349,7 @@ pub struct SessionSummary {
     pub worktree: Option<PathBuf>,
     pub native_session_id: Option<String>,
     pub workflow: bool,
+    pub scheduled: bool,
     pub archived: bool,
     /// The agent does something, or is about to.
     pub busy: bool,
@@ -3370,6 +3375,45 @@ pub enum ChatSort {
     #[default]
     Updated,
     Created,
+    Name,
+}
+
+/// What the chats of one group in the list have in common.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatGrouping {
+    #[default]
+    None,
+    Date,
+    Status,
+    Folder,
+    Environment,
+}
+
+/// How long ago something may have happened last in the chats that are listed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatActivity {
+    OneDay,
+    TwoDays,
+    ThreeDays,
+    SevenDays,
+    ThirtyDays,
+    #[default]
+    All,
+}
+
+impl ChatActivity {
+    pub(crate) fn days(self) -> Option<i64> {
+        match self {
+            Self::OneDay => Some(1),
+            Self::TwoDays => Some(2),
+            Self::ThreeDays => Some(3),
+            Self::SevenDays => Some(7),
+            Self::ThirtyDays => Some(30),
+            Self::All => None,
+        }
+    }
 }
 
 /// Which chats the list shows, by what they do.
@@ -3388,9 +3432,20 @@ pub enum ChatStatusFilter {
 #[serde(default)]
 pub struct ChatListPrefs {
     pub all_projects: bool,
-    pub group_by_project: bool,
+    pub group_by: ChatGrouping,
+    /// Written before chats could be grouped by more than their project.
+    #[serde(rename = "group_by_project", skip_serializing)]
+    pub(crate) legacy_group_by_project: bool,
     pub sort: ChatSort,
+    pub ascending: bool,
+    pub last_activity: ChatActivity,
+    /// Rows have no line for the branch or the place, and no word for what the chat does.
     pub compact_rows: bool,
+    /// The chats of workflows started by their schedule are listed too.
+    pub show_scheduled: bool,
+    pub show_empty_groups: bool,
+    /// Long groups show only their first chats until the user asks for the others.
+    pub shorten_lists: bool,
     pub collapsed_sections: Vec<String>,
     pub favorite_models: Vec<String>,
     pub status_filter: ChatStatusFilter,
@@ -3415,12 +3470,27 @@ pub struct SavedMessage {
 impl ChatListPrefs {
     /// Whether some chats are left out because of a filter.
     pub(crate) fn is_filtering(&self) -> bool {
+        self.is_picking() || self.last_activity != ChatActivity::All
+    }
+
+    /// Whether the user looks for chats of one status or agent, which opens collapsed groups.
+    pub(crate) fn is_picking(&self) -> bool {
         self.status_filter != ChatStatusFilter::All || self.agent_filter.is_some()
     }
 
     pub(crate) fn clear_filters(&mut self) {
         self.status_filter = ChatStatusFilter::All;
         self.agent_filter = None;
+        self.last_activity = ChatActivity::All;
+    }
+
+    /// These settings as they are now called.
+    fn upgraded(mut self) -> Self {
+        if std::mem::take(&mut self.legacy_group_by_project) && self.group_by == ChatGrouping::None
+        {
+            self.group_by = ChatGrouping::Folder;
+        }
+        self
     }
 
     pub(crate) fn admits(
@@ -3974,7 +4044,7 @@ impl AgentStore {
                     }
                     if let Some(mut list_prefs) = list_prefs {
                         let legacy = std::mem::take(&mut list_prefs.legacy_saved_messages);
-                        this.list_prefs = list_prefs;
+                        this.list_prefs = list_prefs.upgraded();
                         if saved_messages.is_none() && !legacy.is_empty() {
                             this.update_saved_messages(|saved| *saved = legacy, cx);
                             this.update_list_prefs(|_| {}, cx);
@@ -4591,8 +4661,7 @@ impl AgentStore {
 
     pub fn sessions_in(&self, roots: &[PathBuf], cx: &App) -> Vec<SessionSummary> {
         let all_projects = self.list_prefs.all_projects;
-        let mut summaries: Vec<SessionSummary> = self
-            .sessions
+        self.sessions
             .iter()
             .filter(|metadata| all_projects || metadata.is_in(roots))
             .map(|metadata| {
@@ -4616,6 +4685,7 @@ impl AgentStore {
                         .then(|| metadata.cwd.clone()),
                     native_session_id: metadata.native_session_id.clone(),
                     workflow: metadata.workflow,
+                    scheduled: metadata.scheduled,
                     archived: metadata.archived_at.is_some(),
                     busy: live.is_some_and(|session| session.is_busy()),
                     has_agent: live.is_some_and(|session| session.has_agent()),
@@ -4631,17 +4701,15 @@ impl AgentStore {
                         }),
                 }
             })
-            .collect();
-        if self.list_prefs.sort == ChatSort::Created {
-            summaries.sort_by_key(|summary| std::cmp::Reverse(summary.created_at));
-        }
-        summaries
+            .collect()
     }
 
-    /// [`Self::sessions_in`] without the chats that carry out workflow tasks.
+    /// [`Self::sessions_in`] without the chats that carry out workflow tasks, except those of
+    /// scheduled workflows if the user wants to see them.
     pub fn listed_sessions_in(&self, roots: &[PathBuf], cx: &App) -> Vec<SessionSummary> {
+        let shows_scheduled = self.list_prefs.show_scheduled;
         let mut summaries = self.sessions_in(roots, cx);
-        summaries.retain(|summary| !summary.workflow);
+        summaries.retain(|summary| !summary.workflow || (shows_scheduled && summary.scheduled));
         summaries
     }
 
@@ -8106,6 +8174,16 @@ done
         }))
         .expect("old list settings load");
         assert!(prefs.compact_rows);
+        assert_eq!(prefs.upgraded().group_by, ChatGrouping::None);
+        let prefs: ChatListPrefs =
+            serde_json::from_value(serde_json::json!({ "group_by_project": true }))
+                .expect("old list settings load");
+        let mut prefs = prefs.upgraded();
+        assert_eq!(prefs.group_by, ChatGrouping::Folder);
+        prefs.group_by = ChatGrouping::None;
+        let saved = serde_json::to_value(&prefs).expect("they are saved");
+        let prefs: ChatListPrefs = serde_json::from_value(saved).expect("they load");
+        assert_eq!(prefs.upgraded().group_by, ChatGrouping::None);
     }
 
     #[gpui::test]
@@ -8607,20 +8685,34 @@ done
             })
         };
         let own = session_id(&create(cx), cx);
-        let task = create(cx);
-        task.update(cx, |session, cx| {
-            session.update_metadata(|metadata| metadata.workflow = true, cx)
-        });
+        let mut task = |scheduled: bool| {
+            let task = create(cx);
+            task.update(cx, |session, cx| {
+                session.update_metadata(
+                    |metadata| {
+                        metadata.workflow = true;
+                        metadata.scheduled = scheduled;
+                    },
+                    cx,
+                )
+            });
+            session_id(&task, cx)
+        };
+        task(false);
+        let scheduled = task(true);
         cx.run_until_parked();
-        let listed: Vec<String> = store.read_with(cx, |store, cx| {
-            assert_eq!(store.sessions_in(&roots, cx).len(), 2);
-            store
-                .listed_sessions_in(&roots, cx)
-                .into_iter()
-                .map(|summary| summary.id)
-                .collect()
+        let listed = |cx: &mut TestAppContext| -> HashSet<String> {
+            store.read_with(cx, |store, cx| {
+                assert_eq!(store.sessions_in(&roots, cx).len(), 3);
+                let listed = store.listed_sessions_in(&roots, cx).into_iter();
+                listed.map(|summary| summary.id).collect()
+            })
+        };
+        assert_eq!(listed(cx), HashSet::from_iter([own.clone()]));
+        store.update(cx, |store, cx| {
+            store.update_list_prefs(|prefs| prefs.show_scheduled = true, cx)
         });
-        assert_eq!(listed, [own]);
+        assert_eq!(listed(cx), HashSet::from_iter([own, scheduled]));
     }
 
     #[test]

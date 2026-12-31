@@ -20,7 +20,7 @@ const LIST_INTERVAL: Duration = Duration::from_secs(60);
 /// The agent that has such sessions.
 const KIND: AgentKind = AgentKind::Claude;
 
-fn are_shown(cx: &App) -> bool {
+pub(crate) fn are_shown(cx: &App) -> bool {
     let settings = AgentChatSettings::get_global(cx);
     settings.enabled && settings.show_cloud_sessions && settings.agents().contains(&KIND)
 }

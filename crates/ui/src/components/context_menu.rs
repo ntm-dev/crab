@@ -1329,7 +1329,7 @@ impl ContextMenu {
             );
 
             let mut menu = ContextMenu {
-                builder: None,
+                builder: Some(builder.clone()),
                 items: Default::default(),
                 focus_handle,
                 action_context: None,
@@ -2458,6 +2458,9 @@ impl Render for ContextMenu {
                         open_submenu.flip_left,
                     ))
                 } else {
+                    // This frame measures where the submenu goes. Nothing else may cause the next
+                    // one, as when the mouse is still.
+                    window.request_animation_frame();
                     None
                 }
             }
