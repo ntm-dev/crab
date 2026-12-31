@@ -237,9 +237,16 @@ impl TerminalPanel {
             return false;
         };
         panel.update(cx, |panel, cx| {
-            panel.show_output(channel, &text, window, cx)
+            panel.show_output(channel, &text, window, cx);
+            window.focus(&panel.activation_focus_handle(cx), cx);
         });
         true
+    }
+
+    fn show_terminal_tab(&mut self, cx: &mut Context<Self>) {
+        self.unhide_tab(PanelTab::Terminal, cx);
+        self.active_tab = PanelTab::Terminal;
+        cx.notify();
     }
 
     pub fn show_output(
@@ -1139,13 +1146,14 @@ impl TerminalPanel {
     }
 
     fn activate_terminal_view(
-        &self,
+        &mut self,
         pane: &Entity<Pane>,
         item_index: usize,
         focus: bool,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) {
+        self.show_terminal_tab(cx);
         pane.update(cx, |pane, cx| {
             pane.activate_item(item_index, true, focus, window, cx)
         })
@@ -1229,6 +1237,11 @@ impl TerminalPanel {
 
                 let take_focus = reveal_strategy == RevealStrategy::Always
                     && !workspace.has_active_modal(window, cx);
+                if reveal_strategy != RevealStrategy::Never {
+                    terminal_panel
+                        .update(cx, |panel, cx| panel.show_terminal_tab(cx))
+                        .log_err();
+                }
                 match reveal_strategy {
                     RevealStrategy::Always if take_focus => {
                         workspace.focus_panel::<Self>(window, cx);
@@ -1289,6 +1302,11 @@ impl TerminalPanel {
 
                     let take_focus = reveal_strategy == RevealStrategy::Always
                         && !workspace.has_active_modal(window, cx);
+                    if reveal_strategy != RevealStrategy::Never {
+                        terminal_panel
+                            .update(cx, |panel, cx| panel.show_terminal_tab(cx))
+                            .log_err();
+                    }
                     match reveal_strategy {
                         RevealStrategy::Always if take_focus => {
                             workspace.focus_panel::<Self>(window, cx);
@@ -1674,6 +1692,7 @@ pub fn show_terminal(
         Some((pane.clone(), index))
     });
     if let Some((pane, index)) = place {
+        panel.update(cx, |panel, cx| panel.show_terminal_tab(cx));
         workspace.reveal_panel::<TerminalPanel>(window, cx);
         pane.update(cx, |pane, cx| {
             pane.activate_item(index, true, true, window, cx)
@@ -2982,7 +3001,33 @@ impl TerminalPanel {
             PanelTab::Terminal | PanelTab::Ports | PanelTab::DebugConsole => {}
         }
         self.active_tab = tab;
+        window.focus(&self.activation_focus_handle(cx), cx);
+        if tab == PanelTab::Terminal {
+            self.start_first_terminal(window, cx);
+        }
         cx.notify();
+    }
+
+    /// Starts a terminal if the Terminal tab is in view without one.
+    fn start_first_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active || self.restoring || !self.has_no_terminals(cx) {
+            return;
+        }
+        cx.defer_in(window, |this, window, cx| {
+            // Another tab may have been chosen with what opened the panel.
+            if this.active_tab != PanelTab::Terminal {
+                return;
+            }
+            let Ok(kind) = this
+                .workspace
+                .update(cx, |workspace, cx| default_working_directory(workspace, cx))
+            else {
+                return;
+            };
+
+            this.add_terminal_shell(false, kind, RevealStrategy::Always, window, cx)
+                .detach_and_log_err(cx)
+        })
     }
 
     pub(crate) fn is_showing_output(&self) -> bool {
@@ -3022,8 +3067,10 @@ impl TerminalPanel {
     ) {
         self.unhide_tab(PanelTab::Output, cx);
         self.active_tab = PanelTab::Output;
-        self.ensure_output_view(window, cx)
-            .update(cx, |view, cx| view.run(command, window, cx));
+        let view = self.ensure_output_view(window, cx);
+        // Before it runs, as it may open something that takes the focus.
+        window.focus(&view.focus_handle(cx), cx);
+        view.update(cx, |view, cx| view.run(command, window, cx));
         cx.notify();
     }
 
@@ -3940,8 +3987,15 @@ impl Focusable for TerminalPanel {
 }
 
 impl Panel for TerminalPanel {
+    /// Never the terminal behind another tab: what is typed would run there unseen.
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
-        self.active_pane.focus_handle(cx)
+        let shown = match self.active_tab {
+            PanelTab::Terminal => Some(self.active_pane.focus_handle(cx)),
+            PanelTab::Output => self.output_view.as_ref().map(|view| view.focus_handle(cx)),
+            PanelTab::Problems => self.problems_view.as_ref().map(|view| view.focus_handle(cx)),
+            PanelTab::Ports | PanelTab::DebugConsole => None,
+        };
+        shown.unwrap_or_else(|| self.focus_handle.clone())
     }
 
     fn position(&self, _window: &Window, cx: &App) -> DockPosition {
@@ -4010,20 +4064,9 @@ impl Panel for TerminalPanel {
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         let old_active = self.active;
         self.active = active;
-        if !active || old_active == active || self.restoring || !self.has_no_terminals(cx) {
-            return;
+        if active && !old_active {
+            self.start_first_terminal(window, cx);
         }
-        cx.defer_in(window, |this, window, cx| {
-            let Ok(kind) = this
-                .workspace
-                .update(cx, |workspace, cx| default_working_directory(workspace, cx))
-            else {
-                return;
-            };
-
-            this.add_terminal_shell(false, kind, RevealStrategy::Always, window, cx)
-                .detach_and_log_err(cx)
-        })
     }
 
     fn icon_label(&self, _window: &Window, cx: &App) -> Option<String> {
@@ -4216,6 +4259,13 @@ pub(crate) mod tests {
         cx.simulate_click(tab.center(), Modifiers::none());
         cx.run_until_parked();
         assert!(panel.read_with(cx, |panel, _| panel.is_showing_output()));
+        let output_is_focused = |cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                let view = panel.output_view.clone().expect("it was shown");
+                view.focus_handle(cx).contains_focused(window, cx)
+            })
+        };
+        assert!(output_is_focused(cx));
         let has_editor_tabs = |cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, cx| workspace.items(cx).next().is_some())
         };
@@ -4249,6 +4299,46 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         assert!(panel.read_with(cx, |panel, _| panel.is_showing_output()));
+        assert!(output_is_focused(cx), "not the terminal behind it");
+    }
+
+    #[gpui::test]
+    async fn a_new_terminal_is_not_left_behind_the_output_tab(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        cx.dispatch_action(output_view::ToggleOutputAutoScroll);
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert!(panel.is_showing_output());
+            assert!(panel.has_no_terminals(cx), "nobody asked for a terminal");
+        });
+
+        for (strategy, shows_terminal) in [
+            (RevealStrategy::Never, false),
+            (RevealStrategy::NoFocus, true),
+            (RevealStrategy::Always, true),
+        ] {
+            panel.update(cx, |panel, _| panel.active_tab = PanelTab::Output);
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    panel.add_terminal_shell(false, None, strategy, window, cx)
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                panel.read_with(cx, |panel, _| panel.active_tab == PanelTab::Terminal),
+                shows_terminal
+            );
+        }
     }
 
     #[cfg(unix)]

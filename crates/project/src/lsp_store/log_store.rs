@@ -139,6 +139,8 @@ pub struct LanguageServerState {
     pub worktree_id: Option<WorktreeId>,
     server: Option<Weak<LanguageServer>>,
     log_messages: VecDeque<LogMessage>,
+    /// How many log messages there were, with those that made room for newer ones.
+    log_message_count: u64,
     trace_messages: VecDeque<TraceMessage>,
     pub rpc_state: Option<LanguageServerRpcState>,
     pub trace_level: TraceValue,
@@ -678,6 +680,7 @@ impl LogStore {
                     server: server.as_ref().map(Arc::downgrade),
                     rpc_state: None,
                     log_messages: VecDeque::with_capacity(MAX_STORED_LOG_ENTRIES),
+                    log_message_count: 0,
                     trace_messages: VecDeque::with_capacity(MAX_STORED_LOG_ENTRIES),
                     trace_level: TraceValue::Off,
                     log_level: MessageType::LOG,
@@ -731,6 +734,9 @@ impl LogStore {
         let store_logs = !self.on_headless_host;
         let language_server_state = self.get_language_server_state(key)?;
 
+        if store_logs {
+            language_server_state.log_message_count += 1;
+        }
         let log_lines = &mut language_server_state.log_messages;
         let message = message.trim_end().to_string();
         if !store_logs {
@@ -895,6 +901,11 @@ impl LogStore {
 
     pub fn server_logs(&self, key: &LanguageServerLogKey) -> Option<&VecDeque<LogMessage>> {
         Some(&self.language_servers.get(key)?.log_messages)
+    }
+
+    /// How many messages the server logged so far. [`Self::server_logs`] has the last of them.
+    pub fn server_log_count(&self, key: &LanguageServerLogKey) -> Option<u64> {
+        Some(self.language_servers.get(key)?.log_message_count)
     }
 
     pub fn server_trace(&self, key: &LanguageServerLogKey) -> Option<&VecDeque<TraceMessage>> {

@@ -256,15 +256,16 @@ pub(crate) struct OutputView {
     active: Channel,
     // A restored channel that does not exist yet, such as a language server still starting.
     pending_channel: Option<String>,
-    app_lines: VecDeque<(log::Level, String)>,
+    app_lines: VecDeque<(u64, log::Level, String)>,
     next_app_sequence: u64,
     next_git_sequence: u64,
     cleared_git_sequence: u64,
     named: Vec<(SharedString, String)>,
     imported: Vec<(PathBuf, String)>,
     compounds: Vec<Vec<Channel>>,
-    // Lines hidden by "Clear" for channels whose content is owned elsewhere.
-    cleared: Vec<(Channel, usize)>,
+    // How far "Clear" hides channels whose content is owned elsewhere. These are positions rather
+    // than numbers of lines, as old lines are dropped and levels filtered out in the meantime.
+    cleared: Vec<(Channel, Vec<u64>)>,
     servers_with_default_level: HashSet<LanguageServerLogKey>,
     hidden_levels: HashSet<log::Level>,
     auto_scroll: bool,
@@ -469,7 +470,7 @@ impl OutputView {
         };
         self.next_app_sequence = last.sequence + 1;
         self.app_lines
-            .extend(lines.into_iter().map(|line| (line.level, line.text)));
+            .extend(lines.into_iter().map(|line| (line.sequence, line.level, line.text)));
         // Trimmed in batches, because dropping the oldest line forces the whole buffer to be
         // replaced, which loses the scroll position.
         if self.app_lines.len() > MAX_CHANNEL_LINES + MAX_CHANNEL_LINES / 5 {
@@ -588,17 +589,51 @@ impl OutputView {
         }
     }
 
+    /// Where what comes next in `channel` starts, for each channel it is made of.
+    fn end_positions(&self, channel: &Channel, cx: &App) -> Vec<u64> {
+        match channel {
+            Channel::App => vec![self.next_app_sequence],
+            Channel::Git => vec![git::command_log::next_sequence()],
+            Channel::Server(key) => vec![
+                cx.try_global::<GlobalLogStore>()
+                    .and_then(|store| store.0.read(cx).server_log_count(key))
+                    .unwrap_or(0),
+            ],
+            // Nothing is added to these.
+            Channel::Named(_) | Channel::Imported(_) => vec![u64::MAX],
+            Channel::Compound(members) => members
+                .iter()
+                .flat_map(|member| self.end_positions(member, cx))
+                .collect(),
+        }
+    }
+
     fn lines(&self, channel: &Channel, cx: &App) -> Vec<Line> {
-        let mut lines = match channel {
+        self.lines_from(channel, 0, cx)
+    }
+
+    /// The lines of `channel` at `start` and after that "Clear" did not hide.
+    fn lines_from(&self, channel: &Channel, start: u64, cx: &App) -> Vec<Line> {
+        let cleared = self
+            .cleared
+            .iter()
+            .find(|(cleared, _)| cleared == channel)
+            .map_or(&[][..], |(_, positions)| positions);
+        let start = match channel {
+            Channel::Compound(_) => start,
+            _ => start.max(cleared.first().copied().unwrap_or(0)),
+        };
+        match channel {
             Channel::App => self
                 .app_lines
                 .iter()
-                .map(|(level, text)| Line {
+                .filter(|(sequence, _, _)| *sequence >= start)
+                .map(|(_, level, text)| Line {
                     level: Some(*level),
                     text: text.clone(),
                 })
                 .collect(),
-            Channel::Git => git::command_log::lines_since(self.cleared_git_sequence)
+            Channel::Git => git::command_log::lines_since(start.max(self.cleared_git_sequence))
                 .into_iter()
                 .map(|line| {
                     let time = chrono::DateTime::<chrono::Local>::from(line.time)
@@ -628,10 +663,16 @@ impl OutputView {
                 .and_then(|store| {
                     let store = store.0.read(cx);
                     let minimum = store.language_servers.get(key)?.log_level;
+                    let messages = store.server_logs(key)?;
+                    let dropped = store
+                        .server_log_count(key)?
+                        .saturating_sub(messages.len() as u64);
+                    let hidden = usize::try_from(start.saturating_sub(dropped))
+                        .unwrap_or(usize::MAX);
                     Some(
-                        store
-                            .server_logs(key)?
+                        messages
                             .iter()
+                            .skip(hidden)
                             .filter(|message| message.should_include(minimum))
                             .map(|message| Line {
                                 level: Some(level_from_message_type(message.message_type())),
@@ -641,6 +682,7 @@ impl OutputView {
                     )
                 })
                 .unwrap_or_default(),
+            Channel::Imported(_) if start > 0 => Vec::new(),
             Channel::Imported(path) => {
                 let mut level = None;
                 self.imported
@@ -672,10 +714,12 @@ impl OutputView {
             Channel::Compound(members) => {
                 let mut merged = members
                     .iter()
-                    .flat_map(|member| {
+                    .enumerate()
+                    .flat_map(|(index, member)| {
                         let prefix = self.label(member, cx);
                         let mut timestamp = String::new();
-                        self.lines(member, cx).into_iter().map(move |line| {
+                        let start = cleared.get(index).copied().unwrap_or(0);
+                        self.lines_from(member, start, cx).into_iter().map(move |line| {
                             if line.text.starts_with(|first: char| first.is_ascii_digit()) {
                                 timestamp = line
                                     .text
@@ -692,11 +736,7 @@ impl OutputView {
                 merged.sort_by(|(left, _), (right, _)| left.cmp(right));
                 merged.into_iter().map(|(_, line)| line).collect::<Vec<_>>()
             }
-        };
-        if let Some((_, count)) = self.cleared.iter().find(|(cleared, _)| cleared == channel) {
-            lines.drain(..(*count).min(lines.len()));
         }
-        lines
     }
 
     fn channel_text(&self, channel: &Channel, cx: &App) -> String {
@@ -718,10 +758,13 @@ impl OutputView {
         let is_new_query = query != self.highlighted_query;
         self.highlighted_query = query;
         let mut text = String::new();
+        // Named channels have no levels, nor the menu to show hidden ones again.
+        let has_levels = !matches!(self.active, Channel::Named(_));
         for line in self.lines(&self.active, cx) {
-            let level_hidden = line
-                .level
-                .is_some_and(|level| self.hidden_levels.contains(&level));
+            let level_hidden = has_levels
+                && line
+                    .level
+                    .is_some_and(|level| self.hidden_levels.contains(&level));
             if level_hidden || !filter.matches(&line.text) {
                 continue;
             }
@@ -795,8 +838,8 @@ impl OutputView {
             }
             channel => {
                 self.cleared.retain(|(cleared, _)| *cleared != channel);
-                let count = self.lines(&channel, cx).len();
-                self.cleared.push((channel, count));
+                let positions = self.end_positions(&channel, cx);
+                self.cleared.push((channel, positions));
             }
         }
         self.refresh(window, cx);
@@ -1036,7 +1079,12 @@ impl OutputView {
                 this.update_in(cx, |this, window, cx| {
                     this.imported.retain(|(imported, _)| *imported != path);
                     this.imported.push((path.clone(), content));
-                    this.activate(Channel::Imported(path), window, cx);
+                    let channel = Channel::Imported(path);
+                    this.cleared.retain(|(cleared, _)| match cleared {
+                        Channel::Compound(members) => !members.contains(&channel),
+                        cleared => *cleared != channel,
+                    });
+                    this.activate(channel, window, cx);
                 })?;
             }
             anyhow::Ok(())
@@ -1049,6 +1097,8 @@ impl OutputView {
             .retain(|(path, _)| !channels.contains(&Channel::Imported(path.clone())));
         self.compounds
             .retain(|members| !channels.contains(&Channel::Compound(members.clone())));
+        self.cleared
+            .retain(|(cleared, _)| !channels.contains(cleared));
         if channels.contains(&self.active) {
             self.activate(Channel::App, window, cx);
         }
@@ -1367,6 +1417,12 @@ impl OutputView {
     }
 }
 
+impl Focusable for OutputView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
 impl Render for OutputView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
@@ -1548,6 +1604,59 @@ mod tests {
         assert_eq!(shown(cx), "");
         append("again", cx);
         assert_eq!(shown(cx), "again\n\n");
+
+        view.update_in(cx, |view, window, cx| {
+            view.hidden_levels.insert(log::Level::Info);
+            view.refresh(window, cx);
+        });
+        assert_eq!(shown(cx), "again\n\n", "it has no levels to hide");
+    }
+
+    #[gpui::test]
+    async fn clearing_a_server_log_only_hides_what_was_there(cx: &mut TestAppContext) {
+        use project::lsp_store::log_store::{self, LanguageServerKind};
+
+        crate::terminal_panel::tests::init_test(cx);
+        let store = cx.update(|cx| log_store::init(false, cx));
+        let files = FakeFs::new(cx.executor());
+        let project = Project::test(files.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().downgrade());
+        let kind = LanguageServerKind::Local { project: project.downgrade() };
+        let view = multi_workspace.update_in(cx, |_, window, cx| {
+            cx.new(|cx| OutputView::new(workspace, project, files, None, window, cx))
+        });
+        let id = lsp::LanguageServerId(0);
+        let key = LanguageServerLogKey::new(kind.clone(), id);
+        store.update(cx, |store, cx| {
+            store.add_language_server(kind, id, None, None, None, cx);
+        });
+        let log = |range: Range<usize>, level: MessageType, cx: &mut VisualTestContext| {
+            store.update(cx, |store, cx| {
+                for index in range {
+                    store.add_language_server_log(&key, level, &format!("line {index}"), cx);
+                }
+            });
+        };
+        let server = Channel::Server(key.clone());
+        let compound = Channel::Compound(vec![Channel::Imported("none".into()), server.clone()]);
+        for (round, channel) in [server, compound].into_iter().enumerate() {
+            // More than is kept, with some that a stricter level leaves out.
+            let start = round * 10_000;
+            log(start..start + 3000, MessageType::LOG, cx);
+            let shown = view.update_in(cx, |view, window, cx| {
+                view.activate(channel.clone(), window, cx);
+                view.clear(window, cx);
+                view.lines(&channel, cx).len()
+            });
+            assert_eq!(shown, 0);
+            view.update(cx, |view, cx| view.set_server_level(&key, log::Level::Warn, cx));
+            log(start + 3000..start + 3002, MessageType::WARNING, cx);
+            let shown = view.read_with(cx, |view, cx| view.lines(&channel, cx).len());
+            assert_eq!(shown, 2);
+            view.update(cx, |view, cx| view.set_server_level(&key, log::Level::Debug, cx));
+        }
     }
 
     #[test]
