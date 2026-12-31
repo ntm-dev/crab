@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::BufRead as _;
+use std::io::{BufRead as _, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
@@ -7,7 +7,9 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use super::normalize::{decode_tool_use, handed_back, model_reported, plan_text};
-use crate::{AgentEvent, DoneStatus, ExternalSession, HarnessError, proto::tool_output_text};
+use crate::{
+    AgentEvent, DoneStatus, ExternalSession, HarnessError, RunningState, proto::tool_output_text,
+};
 
 const TITLE_LIMIT: usize = 120;
 
@@ -471,6 +473,121 @@ pub(crate) fn stamp(session_file: &Path) -> Option<(SystemTime, u64)> {
     Some(stamp)
 }
 
+/// How much of a chat file is read for what it says at its start or its end.
+const EDGE_BYTES: u64 = 1 << 18;
+
+/// The chat that a process in chat `session_id` of `cwd` is in now, if it was cleared since
+/// `since`: that begins a new chat, which says what it came from.
+pub(crate) fn cleared_into(
+    config_dir: &Path,
+    cwd: &Path,
+    session_id: &str,
+    since: SystemTime,
+) -> String {
+    let mut came_from: Vec<(SystemTime, String, Vec<String>)> =
+        std::fs::read_dir(project_dir(config_dir, cwd))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let modified = entry.metadata().ok()?.modified().ok()?;
+                if modified < since || path.extension()? != "jsonl" {
+                    return None;
+                }
+                let id = path.file_stem()?.to_str()?.to_owned();
+                Some((modified, id, cleared_from(&path)))
+            })
+            .collect();
+    came_from.sort_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
+    let mut current = session_id.to_owned();
+    let mut seen = HashSet::from([current.clone()]);
+    while let Some((_, next, _)) = came_from
+        .iter()
+        .find(|(_, _, sources)| sources.contains(&current))
+    {
+        if !seen.insert(next.clone()) {
+            break;
+        }
+        current = next.clone();
+    }
+    current
+}
+
+fn cleared_from(path: &Path) -> Vec<String> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    std::io::BufReader::new(file.take(EDGE_BYTES))
+        .split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_slice::<Value>(&line).ok())
+        .take_while(|record| !is_conversation(record, Speaker::Main))
+        .find(|record| record.get("type").and_then(Value::as_str) == Some("derived-from"))
+        .and_then(|record| {
+            let sources = record.get("sessions")?.as_array()?;
+            Some(
+                sources
+                    .iter()
+                    .filter(|source| source.get("via").and_then(Value::as_str) == Some("clear"))
+                    .filter_map(|source| source.get("id")?.as_str().map(str::to_owned))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// What the chat saved in `path` was doing when it was last written, or `None` when that was before
+/// `since`. In doubt it is at work, as ending it would then cut something off.
+pub(crate) fn state_since(path: &Path, since: SystemTime) -> Option<RunningState> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if metadata.modified().ok()? <= since {
+        return None;
+    }
+    file.seek(SeekFrom::Start(metadata.len().saturating_sub(EDGE_BYTES)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let is_idle = tail
+        .rsplit(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|record| is_conversation(record, Speaker::Main))
+        .find_map(|record| ended_turn(&record));
+    Some(if is_idle == Some(true) {
+        RunningState::Idle
+    } else {
+        RunningState::Working
+    })
+}
+
+/// Whether nothing goes on after `record`; `None` when it does not tell.
+fn ended_turn(record: &Value) -> Option<bool> {
+    let field = |pointer: &str| record.pointer(pointer).and_then(Value::as_str);
+    match field("/type")? {
+        "system" => {
+            matches!(field("/subtype")?, "turn_duration" | "local_command").then_some(true)
+        }
+        "assistant" => Some(field("/message/stop_reason") == Some("end_turn")),
+        "user" if record.get("isMeta").and_then(Value::as_bool) != Some(true) => {
+            let content = record.pointer("/message/content")?;
+            let texts = content.as_str().into_iter().chain(
+                content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|block| block.get("text")?.as_str()),
+            );
+            Some(
+                texts
+                    .into_iter()
+                    .any(|text| text.starts_with("[Request interrupted")),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn clip_title(text: &str) -> String {
     let line = text
         .lines()
@@ -747,6 +864,53 @@ mod tests {
 
     fn assistant(uuid: &str, parent: &str, content: Value) -> Value {
         json!({"type": "assistant", "uuid": uuid, "parentUuid": parent, "message": {"role": "assistant", "content": content}})
+    }
+
+    #[test]
+    fn a_cleared_chat_is_followed_to_the_last_one() {
+        let config = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/app");
+        let from = |id: &str, via: &str| json!({"type": "derived-from", "sessions": [{"id": id, "via": via}]});
+        write_session(config.path(), cwd, "one", &[user("a", None, json!("Hi"))]);
+        write_session(config.path(), cwd, "two", &[json!({"type": "mode"}), from("one", "clear")]);
+        write_session(config.path(), cwd, "three", &[from("two", "clear")]);
+        write_session(config.path(), cwd, "fork", &[from("three", "fork")]);
+        let into = |id, since| cleared_into(config.path(), cwd, id, since);
+        assert_eq!(into("one", SystemTime::UNIX_EPOCH), "three");
+        assert_eq!(into("other", SystemTime::UNIX_EPOCH), "other");
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(into("one", later), "one");
+    }
+
+    #[test]
+    fn the_end_of_a_chat_tells_whether_it_is_at_work() {
+        let config = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/app");
+        let path = session_file(config.path(), cwd, "one").unwrap();
+        let state = |records: &[Value]| {
+            write_session(config.path(), cwd, "one", records);
+            state_since(&path, SystemTime::UNIX_EPOCH).unwrap()
+        };
+        let asked = user("a", None, json!("Hi"));
+        let ended = json!({"type": "system", "subtype": "turn_duration"});
+        let summary = json!({"type": "system", "subtype": "away_summary"});
+        let interrupted =
+            json!([{"type": "text", "text": "[Request interrupted by user for tool use]"}]);
+        assert_eq!(state(std::slice::from_ref(&asked)), RunningState::Working);
+        assert_eq!(
+            state(&[asked.clone(), assistant("b", "a", json!([]))]),
+            RunningState::Working
+        );
+        assert_eq!(
+            state(&[asked.clone(), ended, summary, json!({"type": "mode"})]),
+            RunningState::Idle
+        );
+        assert_eq!(
+            state(&[asked, user("c", Some("a"), interrupted)]),
+            RunningState::Idle
+        );
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(state_since(&path, later), None);
     }
 
     #[test]

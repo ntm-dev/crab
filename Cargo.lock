@@ -224,6 +224,7 @@ dependencies = [
  "serde_json",
  "serde_json_lenient",
  "sha2 0.10.9",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.17",
  "tokio",

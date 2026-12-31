@@ -835,8 +835,8 @@ impl Harness for ClaudeHarness {
     }
 
     async fn running_sessions(&self) -> Result<Vec<crate::RunningSession>, HarnessError> {
-        let sessions = running::list(&self.resolve_executable()?).await?;
         let config_dir = self.config_dir();
+        let sessions = running::list(&self.resolve_executable()?, &config_dir).await?;
         let titles = self.titles.clone();
         // One nobody wrote to yet has no title, and nothing to read. So do the ones other tools
         // start for a moment without keeping a chat.
@@ -847,7 +847,10 @@ impl Harness for ClaudeHarness {
                 .filter_map(|session| {
                     let path = history::session_file(&config_dir, &session.cwd, &session.id)?;
                     let title = titles.title(&path)?;
-                    let web_id = web_ids.remove(&session.id);
+                    let web_id = session
+                        .web_id
+                        .clone()
+                        .or_else(|| web_ids.remove(&session.id));
                     Some(crate::RunningSession {
                         title,
                         web_id,
@@ -861,7 +864,7 @@ impl Harness for ClaudeHarness {
     }
 
     async fn end_running_session(&self, session_id: &str) -> Result<(), HarnessError> {
-        running::end(&self.resolve_executable()?, session_id).await
+        running::end(&self.resolve_executable()?, &self.config_dir(), session_id).await
     }
 
     async fn cloud_sessions(&self) -> Result<Vec<crate::CloudSession>, HarnessError> {

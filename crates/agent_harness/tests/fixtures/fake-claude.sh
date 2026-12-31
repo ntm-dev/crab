@@ -9,7 +9,7 @@
 
 # One session goes on outside, and nothing can end it.
 if [ "$1 $2" = "agents --json" ]; then
-  echo '[{"id":"stays","sessionId":"stays","kind":"background","cwd":"/crab/outside","status":"busy"}]'
+  echo '[{"pid":1,"id":"stays","sessionId":"stays","kind":"background","cwd":"/crab/outside","status":"busy"}]'
   exit 0
 fi
 
