@@ -1,4 +1,5 @@
 pub mod blame;
+pub mod command_log;
 pub mod commit;
 mod hosting_provider;
 mod remote;

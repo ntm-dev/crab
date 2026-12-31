@@ -383,6 +383,8 @@ pub(crate) struct SerializedTerminalPanel {
     pub hidden_tabs: Option<Vec<PanelTab>>,
     #[serde(default)]
     pub show_tab_icons: bool,
+    #[serde(default)]
+    pub active_output_channel: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -4537,6 +4537,12 @@ impl GitBinary {
     {
         let mut command = self.build_command(args);
         let output = command.output().await?;
+        if !output.status.success() {
+            crate::command_log::record(
+                log::Level::Error,
+                String::from_utf8_lossy(&output.stderr).trim_end(),
+            );
+        }
         anyhow::ensure!(
             output.status.success(),
             GitBinaryCommandError {
@@ -4576,6 +4582,7 @@ impl GitBinary {
         // directly after the subcommand: callers end their revisions with `--`,
         // and anything after that separator is read as a pathspec rather than as
         // an option.
+        let args_for_log = args;
         let mut args = args.iter();
         if let Some(subcommand) = args.next() {
             let is_diff = subcommand.as_ref() == "diff";
@@ -4585,6 +4592,13 @@ impl GitBinary {
             }
             command.args(args);
         }
+
+        let logged_arguments = args_for_log
+            .iter()
+            .map(|argument| crate::command_log::redact(&argument.as_ref().to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        crate::command_log::record(log::Level::Info, format!("> git {logged_arguments}"));
 
         if let Some(index_file_path) = self.index_file_path.as_ref() {
             command.env("GIT_INDEX_FILE", index_file_path);
@@ -4603,6 +4617,19 @@ struct GitBinaryCommandError {
 }
 
 async fn run_git_command(
+    env: Arc<HashMap<String, String>>,
+    ask_pass: AskPassDelegate,
+    command: util::command::Command,
+    executor: BackgroundExecutor,
+) -> Result<RemoteCommandOutput> {
+    let result = run_git_remote_command(env, ask_pass, command, executor).await;
+    if let Err(error) = &result {
+        crate::command_log::record(log::Level::Error, format!("{error:#}"));
+    }
+    result
+}
+
+async fn run_git_remote_command(
     env: Arc<HashMap<String, String>>,
     ask_pass: AskPassDelegate,
     mut command: util::command::Command,

@@ -1,0 +1,50 @@
+{
+  "output::AddCompoundLog": {
+    "description": "Gộp nhiều kênh thành một.",
+    "name": "Thêm log gộp"
+  },
+  "output::ClearOutput": {
+    "description": "Xóa nội dung kênh output đang xem.",
+    "name": "Xóa output"
+  },
+  "output::ExportLogs": {
+    "description": "Lưu nhiều kênh output vào một thư mục.",
+    "name": "Xuất log"
+  },
+  "output::ImportLog": {
+    "description": "Nhập tệp log thành kênh output.",
+    "name": "Nhập log"
+  },
+  "output::OpenLogChannel": {
+    "description": "Chọn một log để mở trong trình soạn thảo.",
+    "name": "Mở log"
+  },
+  "output::OpenOutputInEditor": {
+    "description": "Mở kênh output đang xem trong trình soạn thảo.",
+    "name": "Mở output trong trình soạn thảo"
+  },
+  "output::OpenOutputInNewWindow": {
+    "description": "Mở kênh output đang xem trong cửa sổ mới.",
+    "name": "Mở output trong cửa sổ mới"
+  },
+  "output::RemoveOutput": {
+    "description": "Bỏ các kênh đã nhập và kênh gộp.",
+    "name": "Bỏ kênh output"
+  },
+  "output::SaveOutputAs": {
+    "description": "Lưu kênh output đang xem ra tệp.",
+    "name": "Lưu output thành"
+  },
+  "output::ShowLogs": {
+    "description": "Chọn một log để xem trong tab Output.",
+    "name": "Hiện log"
+  },
+  "output::ShowOutputChannels": {
+    "description": "Chọn kênh output để xem.",
+    "name": "Hiện các kênh output"
+  },
+  "output::ToggleOutputAutoScroll": {
+    "description": "Bật/tắt tự cuộn tới output mới nhất.",
+    "name": "Bật/tắt tự động cuộn output"
+  }
+}

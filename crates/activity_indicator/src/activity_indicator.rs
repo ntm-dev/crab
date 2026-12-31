@@ -241,7 +241,13 @@ impl ActivityIndicator {
 
         cx.subscribe_in(&this, window, move |workspace, _, event, window, cx| match event {
             Event::ShowOutput { text } => {
-                if !TerminalPanel::show_in_output_tab(workspace, text.clone(), window, cx) {
+                if !TerminalPanel::show_in_output_tab(
+                    workspace,
+                    t!("Language Servers"),
+                    text.clone(),
+                    window,
+                    cx,
+                ) {
                     window.dispatch_action(Box::new(workspace::OpenLog), cx);
                 }
             }
@@ -272,7 +278,13 @@ impl ActivityIndicator {
                     });
                     workspace.update_in(cx, |workspace, window, cx| {
                         let text = buffer.read(cx).text();
-                        if TerminalPanel::show_in_output_tab(workspace, text, window, cx) {
+                        if TerminalPanel::show_in_output_tab(
+                            workspace,
+                            t!("Language Servers"),
+                            text,
+                            window,
+                            cx,
+                        ) {
                             return;
                         }
                         workspace.add_item_to_active_pane(

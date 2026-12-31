@@ -19,8 +19,13 @@ pub fn open_output(
     let plain_text = terminal::strip_ansi_text(output.as_bytes());
 
     let text = format!("git {operation}\n\n{plain_text}");
-    if terminal_view::terminal_panel::TerminalPanel::show_in_output_tab(workspace, text, window, cx)
-    {
+    if terminal_view::terminal_panel::TerminalPanel::show_in_output_tab(
+        workspace,
+        "Git".into(),
+        text,
+        window,
+        cx,
+    ) {
         return;
     }
 

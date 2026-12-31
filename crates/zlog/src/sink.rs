@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs,
     io::{self, Write},
     path::PathBuf,
@@ -112,6 +113,60 @@ static LEVEL_ANSI_COLORS: [&str; 6] = [
     ANSI_MAGENTA, // Trace: Magenta
 ];
 
+const RECENT_LINES_MAX: usize = 5000;
+
+// Kept in memory because the log file is not written when stdout is a terminal.
+static RECENT_LINES: Mutex<(u64, VecDeque<RecentLine>)> = Mutex::new((0, VecDeque::new()));
+
+#[derive(Clone)]
+pub struct RecentLine {
+    pub sequence: u64,
+    pub level: log::Level,
+    pub text: String,
+}
+
+fn remember(record: &Record) {
+    let text = format!(
+        "{} {} {} {}",
+        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z"),
+        LEVEL_OUTPUT_STRINGS[record.level as usize],
+        SourceFmt {
+            scope: record.scope,
+            module_path: record.module_path,
+            line: record.line,
+            ansi: false,
+        },
+        record.message
+    );
+    let mut recent = RECENT_LINES.lock().unwrap_or_else(|handle| {
+        RECENT_LINES.clear_poison();
+        handle.into_inner()
+    });
+    let sequence = recent.0;
+    recent.0 += 1;
+    if recent.1.len() == RECENT_LINES_MAX {
+        recent.1.pop_front();
+    }
+    recent.1.push_back(RecentLine {
+        sequence,
+        level: record.level,
+        text,
+    });
+}
+
+pub fn recent_lines_since(sequence: u64) -> Vec<RecentLine> {
+    let recent = RECENT_LINES.lock().unwrap_or_else(|handle| {
+        RECENT_LINES.clear_poison();
+        handle.into_inner()
+    });
+    recent
+        .1
+        .iter()
+        .skip_while(|line| line.sequence < sequence)
+        .cloned()
+        .collect()
+}
+
 // PERF: batching
 pub fn submit(mut record: Record) {
     if record.module_path.is_none_or(|p| !p.ends_with(".rs")) {
@@ -151,6 +206,7 @@ pub fn submit(mut record: Record) {
             record.message
         );
     }
+    remember(&record);
     let mut file_guard = ENABLED_SINKS_FILE.lock().unwrap_or_else(|handle| {
         ENABLED_SINKS_FILE.clear_poison();
         handle.into_inner()
