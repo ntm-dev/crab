@@ -27,6 +27,15 @@ pub fn is_light(cx: &mut App) -> bool {
     cx.theme().appearance.is_light()
 }
 
+/// The background of the search fields and of the commit message field.
+pub fn input_background(cx: &App) -> gpui::Hsla {
+    if cx.theme().appearance.is_light() {
+        cx.theme().colors().editor_background
+    } else {
+        gpui::rgb(0x3c3c3c).into()
+    }
+}
+
 pub fn buffer_text_style(cx: &App) -> gpui::TextStyle {
     let settings = theme::theme_settings(cx);
     let buffer_font = settings.buffer_font(cx);

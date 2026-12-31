@@ -1360,6 +1360,7 @@ dependencies = [
 name = "call_hierarchy"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "crab_actions",
  "editor",
  "futures",

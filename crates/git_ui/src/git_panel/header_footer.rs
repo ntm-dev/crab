@@ -461,7 +461,7 @@ impl GitPanel {
                             } else {
                                 cx.theme().colors().border
                             })
-                            .bg(gpui::rgb(0x3c3c3c))
+                            .bg(ui::utils::input_background(cx))
                             .min_h_8()
                             .py_0p5()
                             .px_2()

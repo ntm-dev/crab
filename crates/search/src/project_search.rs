@@ -3065,10 +3065,14 @@ impl Render for ProjectSearchBar {
         let input_width = SearchInputWidth::calc_width(container_width);
 
         let input_base_styles = |panel: InputPanel| {
-            input_base_styles(search.border_color_for(panel, window, cx), |div| match panel {
-                InputPanel::Query | InputPanel::Replacement => div.w(input_width),
-                InputPanel::Include | InputPanel::Exclude => div.flex_grow_1(),
-            })
+            input_base_styles(
+                search.border_color_for(panel, window, cx),
+                ui::utils::input_background(cx),
+                |div| match panel {
+                    InputPanel::Query | InputPanel::Replacement => div.w(input_width),
+                    InputPanel::Include | InputPanel::Exclude => div.flex_grow_1(),
+                },
+            )
         };
         let theme_colors = cx.theme().colors();
         let project_search = search.entity.read(cx);

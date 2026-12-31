@@ -85,13 +85,11 @@ pub async fn fetch_calls(
     project: &Entity<Project>,
     mode: CallHierarchyMode,
     cx: &mut AsyncWindowContext,
-) -> Vec<Call> {
+) -> anyhow::Result<Vec<Call>> {
     let raw_calls = match mode {
         CallHierarchyMode::Incoming => {
             let task = project.update(cx, |project, cx| project.incoming_calls(item.clone(), cx));
-            task.await
-                .log_err()
-                .flatten()
+            task.await?
                 .unwrap_or_default()
                 .into_iter()
                 .map(|call| (call.from, call.from_ranges))
@@ -99,9 +97,7 @@ pub async fn fetch_calls(
         }
         CallHierarchyMode::Outgoing => {
             let task = project.update(cx, |project, cx| project.outgoing_calls(item.clone(), cx));
-            task.await
-                .log_err()
-                .flatten()
+            task.await?
                 .unwrap_or_default()
                 .into_iter()
                 .map(|call| (call.to, call.from_ranges))
@@ -151,7 +147,7 @@ pub async fn fetch_calls(
         });
     })
     .ok();
-    calls
+    Ok(calls)
 }
 
 pub fn init(cx: &mut App) {
@@ -344,6 +340,7 @@ pub struct CallHierarchyDelegate {
     editor: Entity<Editor>,
     mode: CallHierarchyMode,
     state: FetchState,
+    error: Option<SharedString>,
     fetch_task: Option<Task<()>>,
     root_item: Option<CallHierarchyItem>,
     root_stack: Vec<CallHierarchyItem>,
@@ -374,6 +371,7 @@ impl CallHierarchyDelegate {
             editor,
             mode,
             state: FetchState::Loading,
+            error: None,
             fetch_task: None,
             root_item: None,
             root_stack: Vec::new(),
@@ -454,7 +452,9 @@ impl CallHierarchyDelegate {
         cx: &mut Context<Picker<Self>>,
     ) {
         self.state = FetchState::Loading;
+        self.error = None;
         self.calls.clear();
+        self.candidates = Arc::default();
         self.matches.clear();
         self.selected_index = 0;
         cx.notify();
@@ -574,7 +574,9 @@ impl PickerDelegate for CallHierarchyDelegate {
             FetchState::Loading => t!("Fetching call hierarchy…"),
             FetchState::NoSymbol => t!("No callable symbol under the cursor"),
             FetchState::Loaded => {
-                if self.calls.is_empty() {
+                if let Some(error) = &self.error {
+                    t!("Couldn't fetch the calls: {error}", error = error)
+                } else if self.calls.is_empty() {
                     match self.mode {
                         CallHierarchyMode::Incoming => t!("No incoming calls found"),
                         CallHierarchyMode::Outgoing => t!("No outgoing calls found"),
@@ -946,7 +948,13 @@ async fn load_and_apply_calls(
     }) else {
         return;
     };
-    let mut calls = fetch_calls(&root_item, &project, mode, cx).await;
+    let (mut calls, error) = match fetch_calls(&root_item, &project, mode, cx).await {
+        Ok(calls) => (calls, None),
+        Err(error) => {
+            log::error!("failed to fetch calls: {error:#}");
+            (Vec::new(), Some(SharedString::from(format!("{error:#}"))))
+        }
+    };
     picker
         .update_in(cx, |picker, window, cx| {
             let row_insets = (DynamicSpacing::Base04.rems(cx).to_pixels(window.rem_size())
@@ -979,6 +987,7 @@ async fn load_and_apply_calls(
                 call.display.needs_tooltip = signature_width.max(path_width) > available_width;
             }
             picker.delegate.state = FetchState::Loaded;
+            picker.delegate.error = error;
             picker.delegate.calls = calls;
             picker.delegate.candidates = Arc::new(
                 picker
@@ -1002,6 +1011,10 @@ async fn load_and_apply_calls(
                 picker.set_selected_index(restored_index, None, true, window, cx);
             }
             picker.refresh_placeholder(window, cx);
+            // What was typed while the calls were on their way still filters them.
+            if !picker.query(cx).is_empty() {
+                picker.refresh(window, cx);
+            }
             cx.notify();
         })
         .ok();
@@ -1770,6 +1783,40 @@ mod tests {
         assert_eq!(
             match_count_after, 2,
             "Filter 'bar' should match 2 entries (bar, baz)"
+        );
+
+        let reload = |cx: &mut VisualTestContext| {
+            modal.update_in(cx, |view, window, cx| {
+                view.picker.update(cx, |picker, cx| {
+                    let root = picker.delegate.root_item.clone().expect("a root");
+                    picker.delegate.load_calls(root, None, window, cx);
+                })
+            });
+            cx.executor().run_until_parked();
+        };
+        modal.update_in(cx, |view, window, cx| {
+            view.picker
+                .update(cx, |picker, cx| picker.set_query("bar", window, cx))
+        });
+        reload(cx);
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            assert_eq!(delegate.calls.len(), 4);
+            assert_eq!(delegate.matches.len(), 2, "still filtered once loaded");
+        });
+
+        fake_server.set_request_handler::<lsp::request::CallHierarchyOutgoingCalls, _, _>(
+            |_, _| async { Err(anyhow::anyhow!("out of memory")) },
+        );
+        reload(cx);
+        let text = modal.update_in(cx, |view, window, cx| {
+            view.picker.update(cx, |picker, cx| {
+                picker.delegate.no_matches_text(window, cx)
+            })
+        });
+        assert!(
+            text.is_some_and(|text| text.contains("out of memory")),
+            "a failure is not shown as no calls"
         );
     }
 

@@ -228,8 +228,9 @@ impl Render for BufferSearchBar {
         let container_width = window.viewport_size().width;
         let input_width = SearchInputWidth::calc_width(container_width);
 
+        let background = ui::utils::input_background(cx);
         let input_base_styles =
-            |border_color| input_base_styles(border_color, |div| div.w(input_width));
+            |border_color| input_base_styles(border_color, background, |div| div.w(input_width));
 
         let input_style = if find_in_results {
             filter_search_results_input(query_border, |div| div.w(input_width), cx)

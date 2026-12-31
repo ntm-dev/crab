@@ -1,5 +1,6 @@
 {
   "Back": "Quay lại",
+  "Couldn't fetch the calls: {error}": "Không thể lấy các lời gọi: {error}",
   "Fetching call hierarchy…": "Đang lấy phân cấp lời gọi…",
   "No callable symbol under the cursor": "Không có ký hiệu có thể gọi tại con trỏ",
   "No incoming calls found": "Không tìm thấy lời gọi đến",

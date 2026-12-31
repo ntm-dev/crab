@@ -9,7 +9,6 @@ use gpui::{Context, Div, ElementId, SharedString, Stateful, Task, Window};
 use i18n::t;
 use orchestrator::TaskResult;
 use ui::{LoadingBar, Tooltip, prelude::*};
-use util::ResultExt as _;
 
 /// The height of a row of the list.
 const ROW_HEIGHT: f32 = 22.;
@@ -81,7 +80,9 @@ impl DiagramView {
             self.running.changed_files.insert(commit.clone(), None);
             let reading = agent_chat::task_changed_files(&result, cx);
             cx.spawn(async move |this, cx| {
-                let files = reading.await.log_err().unwrap_or_default();
+                let files = reading
+                    .await
+                    .map_err(|error| SharedString::from(format!("{error:#}")));
                 this.update(cx, |this, cx| {
                     this.running.changed_files.insert(commit, Some(files));
                     cx.notify();
@@ -162,7 +163,10 @@ impl DiagramView {
                 run.states
                     .get(&task.id)
                     .and_then(|state| state.result.as_ref())
-                    .and_then(|result| self.running.changed_files.get(&result.commit)?.as_ref())
+                    .and_then(|result| {
+                        let files = self.running.changed_files.get(&result.commit)?.as_ref()?;
+                        files.as_ref().ok()
+                    })
                     .is_some_and(|files| files.iter().any(|file| file.path == path))
             })
             .map(|task| self.task_title(&task.id, cx))
@@ -259,6 +263,7 @@ impl DiagramView {
         let changed = |task: &str| -> Option<Vec<&str>> {
             let result = run.states.get(task)?.result.as_ref()?;
             let files = self.running.changed_files.get(&result.commit)?.as_ref()?;
+            let files = files.as_ref().ok()?;
             Some(files.iter().map(|file| file.path.as_str()).collect())
         };
         run.file_clashes(id, changed)
@@ -318,17 +323,23 @@ impl DiagramView {
             )
             .children(
                 files
-                    .and_then(Option::as_ref)
+                    .and_then(|files| files.as_ref()?.as_ref().ok())
                     .map(|files| chrome::count_badge(files.len(), cx)),
             );
         let body: Vec<AnyElement> = match files {
-            Some(Some(files)) if files.is_empty() => vec![
+            Some(Some(Err(error))) => vec![
+                Label::new(t!("Couldn't read the files changed: {error}", error = error))
+                    .size(LabelSize::Small)
+                    .color(Color::Error)
+                    .into_any_element(),
+            ],
+            Some(Some(Ok(files))) if files.is_empty() => vec![
                 Label::new(t!("No files changed"))
                     .size(LabelSize::Small)
                     .color(Color::Muted)
                     .into_any_element(),
             ],
-            Some(Some(files)) => files
+            Some(Some(Ok(files))) => files
                 .iter()
                 .enumerate()
                 .map(|(index, file)| {
@@ -485,7 +496,7 @@ mod tests {
             ] {
                 view.running.changed_files.insert(
                     format!("commit-{id}"),
-                    Some(paths.into_iter().map(file).collect()),
+                    Some(Ok(paths.into_iter().map(file).collect())),
                 );
             }
         });
@@ -641,7 +652,7 @@ mod tests {
             // As if read: the result has no repository to read them from.
             view.running.changed_files.insert(
                 "after".into(),
-                Some(vec![
+                Some(Ok(vec![
                     ChangedFile {
                         path: "PLAN.md".into(),
                         status: FileStatus::Modified,
@@ -654,7 +665,7 @@ mod tests {
                         added: None,
                         removed: None,
                     },
-                ]),
+                ])),
             );
             view.select(Some(crate::Selection::Node("plan".into())), cx);
         });

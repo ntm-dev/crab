@@ -182,7 +182,10 @@ pub(crate) struct Running {
     pub(crate) followed: Vec<String>,
     /// The files each finished task changed, by its result's commit; `None` while being read
     /// (see [`crate::changed_files`]).
-    pub(crate) changed_files: collections::HashMap<String, Option<Vec<agent_chat::ChangedFile>>>,
+    pub(crate) changed_files: collections::HashMap<
+        String,
+        Option<Result<Vec<agent_chat::ChangedFile>, gpui::SharedString>>,
+    >,
     /// The files the whole run changed, for the results drawer.
     pub(crate) run_files: Option<crate::changed_files::RunFiles>,
     /// The result shown in the inspector, as markdown, once it is read (see [`crate::history`]).

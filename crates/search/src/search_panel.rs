@@ -1357,7 +1357,7 @@ impl SearchPanel {
             .border_1()
             .border_color(border_color)
             .rounded(px(4.))
-            .bg(gpui::rgb(0x3c3c3c))
+            .bg(ui::utils::input_background(cx))
             .cursor_text()
             .on_click(move |_, window, cx| window.focus(&focus_handle, cx))
             .child(

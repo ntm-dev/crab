@@ -69,7 +69,11 @@ pub(super) fn render_action_button(
     })
 }
 
-pub(crate) fn input_base_styles(border_color: Hsla, map: impl FnOnce(Div) -> Div) -> Div {
+pub(crate) fn input_base_styles(
+    border_color: Hsla,
+    background: Hsla,
+    map: impl FnOnce(Div) -> Div,
+) -> Div {
     h_flex()
         .map(map)
         .min_w_32()
@@ -78,7 +82,7 @@ pub(crate) fn input_base_styles(border_color: Hsla, map: impl FnOnce(Div) -> Div
         .pr_1()
         .border_1()
         .border_color(border_color)
-        .bg(gpui::rgb(0x3c3c3c))
+        .bg(background)
         .rounded_md()
 }
 pub(crate) fn filter_search_results_input(
@@ -86,7 +90,7 @@ pub(crate) fn filter_search_results_input(
     map: impl FnOnce(Div) -> Div,
     cx: &App,
 ) -> Div {
-    input_base_styles(border_color, map).pl_0().child(
+    input_base_styles(border_color, ui::utils::input_background(cx), map).pl_0().child(
         h_flex()
             .mr_2()
             .px_2()
