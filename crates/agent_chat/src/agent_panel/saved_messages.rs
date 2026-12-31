@@ -39,10 +39,11 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let task = self
-            .store
-            .update(cx, |store, cx| store.open_session(&message.chat_id, cx));
         let workspace = self.workspace.clone();
+        let task = self.store.update(cx, |store, cx| {
+            let opening = store.open_session(&message.chat_id, cx);
+            store.show_waiting(opening, Some(workspace.entity_id()), cx)
+        });
         cx.spawn_in(window, async move |_, cx| {
             let session = task.await?;
             workspace.update_in(cx, |workspace, window, cx| {

@@ -133,7 +133,11 @@ pub(crate) fn open_own(
     cx: &mut Context<Workspace>,
 ) {
     let store = store_for(workspace, cx);
-    let opening = store.update(cx, |store, cx| store.open_session(id, cx));
+    let workspace_id = cx.entity_id();
+    let opening = store.update(cx, |store, cx| {
+        let opening = store.open_session(id, cx);
+        store.show_waiting(opening, Some(workspace_id), cx)
+    });
     cx.spawn_in(window, async move |workspace, cx| {
         let went_on = async {
             let session = opening.await?;

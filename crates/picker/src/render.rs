@@ -20,7 +20,7 @@ use crate::{persistence, preview};
 use gpui::Action as _;
 use gpui::Focusable as _;
 use std::sync::Arc;
-use ui::{Divider, Tooltip, prelude::*};
+use ui::{Divider, LoadingBar, Tooltip, prelude::*};
 use ui_input::ErasedEditor;
 
 pub mod window_controls;
@@ -116,6 +116,25 @@ impl<D: PickerDelegate> Render for Picker<D> {
 }
 
 impl<D: PickerDelegate> Picker<D> {
+    fn render_search_bar(
+        &self,
+        editor: &Arc<dyn ErasedEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let is_loading = self.pending_update_matches.is_some() || self.delegate.is_loading(cx);
+        let editor_position = self.delegate.editor_position();
+        self.render_editor(editor, window, cx)
+            .relative()
+            .when(is_loading, |this| {
+                let bar = LoadingBar::new("picker-loading").delayed();
+                this.child(match editor_position {
+                    PickerEditorPosition::Start => bar,
+                    PickerEditorPosition::End => bar.at_top(),
+                })
+            })
+    }
+
     fn render_editor(
         &self,
         editor: &Arc<dyn ErasedEditor>,
@@ -238,7 +257,7 @@ impl<D: PickerDelegate> Picker<D> {
                 Head::Editor(editor) => {
                     if editor_position == PickerEditorPosition::Start {
                         let editor = editor.clone();
-                        Some(self.render_editor(&editor, window, cx))
+                        Some(self.render_search_bar(&editor, window, cx))
                     } else {
                         None
                     }
@@ -299,7 +318,7 @@ impl<D: PickerDelegate> Picker<D> {
                 Head::Editor(editor) => {
                     if editor_position == PickerEditorPosition::End {
                         let editor = editor.clone();
-                        Some(self.render_editor(&editor, window, cx))
+                        Some(self.render_search_bar(&editor, window, cx))
                     } else {
                         None
                     }

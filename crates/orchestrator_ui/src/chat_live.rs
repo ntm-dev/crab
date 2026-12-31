@@ -35,7 +35,7 @@ use i18n::t;
 use language::LanguageRegistry;
 use orchestrator::{Diagram, Edge, Node};
 use std::{cell::Cell, rc::Rc, sync::Arc};
-use ui::prelude::*;
+use ui::{LoadingBar, prelude::*};
 use util::truncate_and_trailoff;
 use workspace::{
     ItemNavHistory, Workspace, WorkspaceId,
@@ -904,8 +904,12 @@ impl Render for ChatLiveView {
                 t!("The chat was deleted, so what it did is gone too.")
             };
             return root
+                .relative()
                 .items_center()
                 .justify_center()
+                .when(feed.is_reading(), |this| {
+                    this.child(LoadingBar::new("chat-live-loading").delayed().at_top())
+                })
                 .child(Label::new(message).color(Color::Muted));
         }
         let sidebar = self.render_sidebar(&palette, window, cx);

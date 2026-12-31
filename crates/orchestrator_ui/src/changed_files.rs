@@ -8,7 +8,7 @@ use agent_chat::{ChangedFile, FileStatus};
 use gpui::{Context, Div, ElementId, SharedString, Stateful, Task, Window};
 use i18n::t;
 use orchestrator::TaskResult;
-use ui::{Tooltip, prelude::*};
+use ui::{LoadingBar, Tooltip, prelude::*};
 use util::ResultExt as _;
 
 /// The height of a row of the list.
@@ -189,7 +189,14 @@ impl DiagramView {
             .as_ref()
             .and_then(|read| read.files.as_ref())
         {
-            None => return message(t!("Loading…"), Color::Muted),
+            None => {
+                return div()
+                    .relative()
+                    .size_full()
+                    .child(message(t!("Loading…"), Color::Muted))
+                    .child(LoadingBar::new("run-files-loading").delayed().at_top())
+                    .into_any_element();
+            }
             Some(Err(error)) => {
                 return message(
                     t!("Couldn't read the files changed: {error}", error = error),

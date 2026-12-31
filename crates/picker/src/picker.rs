@@ -343,6 +343,12 @@ pub trait PickerDelegate: Sized + 'static {
         false
     }
 
+    /// Whether the delegate waits for something to list, other than the task that
+    /// [`Self::update_matches`] returned. A bar runs under the search bar meanwhile.
+    fn is_loading(&self, _cx: &App) -> bool {
+        false
+    }
+
     /// An optional control rendered at the trailing edge of the search bar, e.g.
     /// a filter toggle. Returning `Some` is the easy way to add such a control;
     /// for full control over the search bar, override [`Self::render_editor`].
@@ -1656,6 +1662,8 @@ mod tests {
         supports_multi_select: bool,
         selected_items: Vec<usize>,
         multi_confirmed: Rc<Cell<Option<Vec<usize>>>>,
+        is_loading: bool,
+        matching: Option<Task<()>>,
     }
 
     impl TestDelegate {
@@ -1667,6 +1675,8 @@ mod tests {
                 supports_multi_select: false,
                 selected_items: Vec::new(),
                 multi_confirmed: Rc::new(Cell::new(None)),
+                is_loading: false,
+                matching: None,
             }
         }
 
@@ -1719,7 +1729,11 @@ mod tests {
             _window: &mut Window,
             _cx: &mut Context<Picker<Self>>,
         ) -> Task<()> {
-            Task::ready(())
+            self.matching.take().unwrap_or_else(|| Task::ready(()))
+        }
+
+        fn is_loading(&self, _cx: &App) -> bool {
+            self.is_loading
         }
 
         fn confirm(
@@ -1795,6 +1809,43 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
         });
+    }
+
+    #[gpui::test]
+    async fn test_a_bar_shows_while_matches_are_awaited(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            Picker::uniform_list(TestDelegate::new(vec![true]), window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("loading-bar").is_none());
+
+        for reduce_motion in [false, true] {
+            cx.update(|_, cx| cx.set_reduce_motion(reduce_motion));
+            picker.update_in(cx, |picker, window, cx| {
+                let timer = cx.background_executor().timer(Duration::from_secs(1));
+                picker.delegate.matching = Some(cx.background_spawn(timer));
+                picker.refresh(window, cx);
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("loading-bar").is_none(), "held back at first");
+            cx.executor().advance_clock(Duration::from_millis(400));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("loading-bar").is_some());
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("loading-bar").is_none());
+        }
+
+        picker.update(cx, |picker, cx| {
+            picker.delegate.is_loading = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("loading-bar").is_some());
     }
 
     #[gpui::test]

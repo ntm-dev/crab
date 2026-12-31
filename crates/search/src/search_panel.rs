@@ -18,11 +18,10 @@ use editor::{
 };
 use fs::Fs;
 use gpui::{
-    Action, Animation, AnimationExt as _, AnyElement, App, AsyncWindowContext, ClickEvent, Context,
-    Entity, EventEmitter, FocusHandle, Focusable, Global, HighlightStyle, IntoElement,
-    KeyContext, ParentElement, Pixels, Render, ScrollStrategy, SharedString, StrikethroughStyle,
-    Styled, StyledText, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, div,
-    px, relative, uniform_list,
+    Action, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, Global, HighlightStyle, IntoElement, KeyContext, ParentElement, Pixels,
+    Render, ScrollStrategy, SharedString, StrikethroughStyle, Styled, StyledText, Subscription,
+    Task, UniformListScrollHandle, WeakEntity, Window, actions, div, px, uniform_list,
 };
 use i18n::{n, t};
 use language::{Buffer, BufferId, BufferSnapshot, Point};
@@ -32,7 +31,8 @@ use settings::{DockSide, IntoGpui, RegisterSetting, Settings, SettingsStore};
 use std::{ops::Range, sync::Arc, time::Duration};
 use text::ToPoint as _;
 use ui::{
-    Disclosure, Icon, IconButton, IconButtonShape, IconName, Label, ListItem, Tooltip, prelude::*,
+    Disclosure, Icon, IconButton, IconButtonShape, IconName, Label, ListItem, LoadingBar, Tooltip,
+    prelude::*,
 };
 use util::{
     ResultExt as _,
@@ -79,8 +79,6 @@ const RESULTS_VIEW_KEY: &str = "search_panel_results_view";
 const TREE_VIEW: &str = "tree";
 const LIST_VIEW: &str = "list";
 const PROGRESS_DELAY: Duration = Duration::from_millis(300);
-const PROGRESS_DURATION: Duration = Duration::from_secs(4);
-const PROGRESS_BIT_WIDTH: f32 = 0.02;
 const LEFT_CONTEXT_CHARS: usize = 24;
 const RIGHT_CONTEXT_CHARS: usize = 160;
 const INDENT_STEP: Pixels = px(22.);
@@ -1469,24 +1467,8 @@ impl SearchPanel {
     }
 
     fn render_progress(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        let color = cx.theme().colors().text_accent;
-        self.shows_progress(cx).then(|| {
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .w_full()
-                .h(px(2.))
-                .overflow_hidden()
-                .child(div().absolute().top_0().h_full().bg(color).with_animation(
-                    "search-panel-progress",
-                    Animation::new(PROGRESS_DURATION).repeat(),
-                    |bit, delta| {
-                        let width = PROGRESS_BIT_WIDTH * (3. - 2. * (2. * delta - 1.).abs());
-                        bit.left(relative(delta * (1. - width))).w(relative(width))
-                    },
-                ))
-        })
+        self.shows_progress(cx)
+            .then(|| LoadingBar::new("search-panel-progress"))
     }
 
     fn render_summary(&self, cx: &Context<Self>) -> Option<impl IntoElement> {

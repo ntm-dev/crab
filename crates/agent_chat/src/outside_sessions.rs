@@ -84,7 +84,10 @@ pub(crate) fn refresh(
 pub(crate) fn refresh_all(store: &Entity<AgentStore>, cx: &mut App) {
     for kind in KINDS {
         if AgentChatSettings::get_global(cx).agents().contains(&kind) {
-            refresh(store, kind, cx).detach_and_log_err(cx);
+            let refreshing = refresh(store, kind, cx);
+            store
+                .update(cx, |store, cx| store.show_waiting(refreshing, None, cx))
+                .detach_and_log_err(cx);
         }
     }
 }

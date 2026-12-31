@@ -336,6 +336,9 @@ impl ChatView {
                     cx,
                 );
                 let workspace = this.workspace.clone();
+                let forking = this.store.update(cx, |store, cx| {
+                    store.show_waiting(forking, Some(workspace.entity_id()), cx)
+                });
                 cx.spawn_in(window, async move |_, cx| {
                     match forking.await {
                         Ok(session) => {

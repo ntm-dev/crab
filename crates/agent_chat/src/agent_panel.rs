@@ -43,7 +43,9 @@ use std::{
     time::Duration,
 };
 use time::OffsetDateTime;
-use ui::{Clickable, ContextMenu, IconName, PopoverMenu, Toggleable, Tooltip, prelude::*};
+use ui::{
+    Clickable, ContextMenu, IconName, LoadingBar, PopoverMenu, Toggleable, Tooltip, prelude::*,
+};
 use util::ResultExt as _;
 use workspace::{
     SaveIntent, SplitDirection, Toast, Workspace,
@@ -217,7 +219,10 @@ fn new_chat_in_worktree(
     }
     let project = workspace.project().clone();
     let store = store_for(workspace, cx);
-    let creating = create_session_in_worktree(project, store, kind, cx);
+    let creating = create_session_in_worktree(project, store.clone(), kind, cx);
+    let creating = store.update(cx, |store, cx| {
+        store.show_waiting(creating, Some(workspace_id), cx)
+    });
     cx.spawn_in(window, async move |workspace, cx| {
         let result = creating.await;
         cx.update(|_, cx| finish_creating_worktree_chat(workspace_id, cx))?;
@@ -929,6 +934,10 @@ fn open_outside(
     } else {
         outside_sessions::follow(&store, running, cx)
     };
+    let workspace_id = cx.entity_id();
+    let opening = store.update(cx, |store, cx| {
+        store.show_waiting(opening, Some(workspace_id), cx)
+    });
     cx.spawn_in(window, async move |workspace, cx| {
         let opened = opening.await;
         workspace
@@ -1089,10 +1098,11 @@ impl AgentPanel {
     }
 
     fn open_session(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self
-            .store
-            .update(cx, |store, cx| store.open_session(&id, cx));
         let workspace = self.workspace.clone();
+        let task = self.store.update(cx, |store, cx| {
+            let opening = store.open_session(&id, cx);
+            store.show_waiting(opening, Some(workspace.entity_id()), cx)
+        });
         cx.spawn_in(window, async move |_, cx| {
             let session = task.await?;
             workspace.update_in(cx, |workspace, window, cx| {
@@ -1103,10 +1113,11 @@ impl AgentPanel {
     }
 
     fn fork(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self
-            .store
-            .update(cx, |store, cx| store.fork_session(&id, false, cx));
         let workspace = self.workspace.clone();
+        let task = self.store.update(cx, |store, cx| {
+            let forking = store.fork_session(&id, false, cx);
+            store.show_waiting(forking, Some(workspace.entity_id()), cx)
+        });
         cx.spawn_in(window, async move |_, cx| {
             let session = task.await?;
             workspace.update_in(cx, |workspace, window, cx| {
@@ -1120,6 +1131,9 @@ impl AgentPanel {
         let task =
             fork_session_in_worktree(self.project.clone(), self.store.clone(), id.to_string(), cx);
         let workspace = self.workspace.clone();
+        let task = self.store.update(cx, |store, cx| {
+            store.show_waiting(task, Some(workspace.entity_id()), cx)
+        });
         cx.spawn_in(window, async move |_, cx| {
             match task.await {
                 Ok(session) => workspace.update_in(cx, |workspace, window, cx| {
@@ -1896,6 +1910,10 @@ impl AgentPanel {
                         .child(div().flex_1().min_w_0().child(self.search.clone())),
                 ),
             )
+            .relative()
+            .when(self.store.read(cx).is_waiting(self.workspace.entity_id()), |this| {
+                this.child(LoadingBar::new("agent-panel-loading").delayed())
+            })
     }
 
     fn render_empty_state(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1937,7 +1955,11 @@ impl AgentPanel {
                     .pb(px(SPACE_SM))
                     .text_size(ui(12.))
                     .text_color(text_faint(cx))
-                    .child(t!("No chats in this project yet.")),
+                    .child(if self.store.read(cx).is_loading_chats() {
+                        t!("Loading chats…")
+                    } else {
+                        t!("No chats in this project yet.")
+                    }),
             )
             .child(
                 v_flex().gap(px(LIST_GAP)).children(
@@ -3218,7 +3240,10 @@ fn elsewhere_choices(menu: ContextMenu, store: Entity<AgentStore>, cx: &App) -> 
                         .show_cloud_sessions = Some(!shows_cloud);
                 });
                 if !shows_cloud {
-                    cloud_sessions::refresh(&store, cx).detach_and_log_err(cx);
+                    let refreshing = cloud_sessions::refresh(&store, cx);
+                    store
+                        .update(cx, |store, cx| store.show_waiting(refreshing, None, cx))
+                        .detach_and_log_err(cx);
                 }
             },
         )
@@ -3510,6 +3535,29 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("agent-outside-sessions").is_none());
+
+        assert!(cx.debug_bounds("loading-bar").is_none());
+        let elsewhere = store.entity_id();
+        for (shown_in, shows) in [
+            (Some(workspace.entity_id()), true),
+            (None, true),
+            (Some(elsewhere), false),
+        ] {
+            let (finish, finished) = futures::channel::oneshot::channel::<()>();
+            let waiting = store.update(cx, |store, cx| {
+                let task = cx.spawn(async move |_, _| finished.await);
+                store.show_waiting(task, shown_in, cx)
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("loading-bar").is_none(), "held back at first");
+            cx.executor().advance_clock(std::time::Duration::from_millis(400));
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("loading-bar").is_some(), shows);
+            finish.send(()).unwrap();
+            waiting.await.unwrap();
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("loading-bar").is_none());
+        }
 
         let running = RunningSession {
             id: "ended".into(),

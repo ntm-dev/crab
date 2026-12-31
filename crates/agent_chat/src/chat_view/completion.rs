@@ -819,10 +819,11 @@ impl ChatView {
 
     fn fork_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.session.read(cx).metadata().id.clone();
-        let forking = self
-            .store
-            .update(cx, |store, cx| store.fork_session(&id, false, cx));
         let workspace = self.workspace.clone();
+        let forking = self.store.update(cx, |store, cx| {
+            let forking = store.fork_session(&id, false, cx);
+            store.show_waiting(forking, Some(workspace.entity_id()), cx)
+        });
         cx.spawn_in(window, async move |this, cx| match forking.await {
             Ok(session) => {
                 workspace

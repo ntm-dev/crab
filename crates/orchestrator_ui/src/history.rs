@@ -24,7 +24,7 @@ use i18n::t;
 use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use orchestrator::{Diagram, Run, Status};
 use std::time::SystemTime;
-use ui::{ListItem, Tooltip, WithScrollbar, prelude::*};
+use ui::{ListItem, LoadingBar, Tooltip, WithScrollbar, prelude::*};
 use util::ResultExt as _;
 
 /// The width of the list's scrollbar track (a 6 px thumb and 4 px around it), kept free of rows.
@@ -514,7 +514,11 @@ impl DiagramView {
         };
         v_flex()
             .debug_selector(|| "diagram-history".into())
+            .relative()
             .size_full()
+            .when(self.running.drawer.runs.is_none(), |this| {
+                this.child(LoadingBar::new("diagram-history-loading").delayed().at_top())
+            })
             .child(
                 h_flex()
                     .flex_none()

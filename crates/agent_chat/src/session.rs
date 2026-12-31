@@ -12,8 +12,8 @@ use futures::{
     future::{BoxFuture, Shared},
 };
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString, Task, TaskExt as _,
-    WeakEntity,
+    App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global, SharedString, Task,
+    TaskExt as _, WeakEntity,
 };
 use i18n::{n, t};
 use language::LanguageRegistry;
@@ -3679,6 +3679,10 @@ pub struct AgentStore {
     save_defaults_task: Task<()>,
     load_task: Option<Shared<Task<()>>>,
     loading_failed: bool,
+    is_loading_chats: bool,
+    /// What the user waits for, and the workspace that is so in unless it is in all of them (see
+    /// [`Self::show_waiting`]). The task holds the other end.
+    waiting: Vec<(Option<EntityId>, Weak<()>)>,
     clean_up_turn: Arc<futures::lock::Mutex<()>>,
     agent_updates: HashMap<AgentKind, AgentUpdate>,
     idle_sleep_guard: Option<Task<()>>,
@@ -3966,6 +3970,8 @@ impl AgentStore {
             save_defaults_task: Task::ready(()),
             load_task: None,
             loading_failed: false,
+            is_loading_chats: false,
+            waiting: Vec::new(),
             clean_up_turn: Arc::default(),
             agent_updates: HashMap::default(),
             idle_sleep_guard: None,
@@ -4005,10 +4011,43 @@ impl AgentStore {
         });
     }
 
+    pub(crate) fn is_loading_chats(&self) -> bool {
+        self.is_loading_chats
+    }
+
+    /// Whether the chat list of `workspace` shows that something is being waited for.
+    pub(crate) fn is_waiting(&self, workspace: EntityId) -> bool {
+        self.is_loading_chats
+            || self.waiting.iter().any(|(shown_in, task)| {
+                task.strong_count() > 0 && shown_in.is_none_or(|shown_in| shown_in == workspace)
+            })
+    }
+
+    /// Has the chat list show that something is being waited for until `task` ends or is dropped,
+    /// in every workspace unless one is given.
+    pub(crate) fn show_waiting<T: 'static>(
+        &mut self,
+        task: Task<T>,
+        workspace: Option<EntityId>,
+        cx: &mut Context<Self>,
+    ) -> Task<T> {
+        let waiting = Rc::new(());
+        self.waiting.retain(|(_, task)| task.strong_count() > 0);
+        self.waiting.push((workspace, Rc::downgrade(&waiting)));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            drop(waiting);
+            this.update(cx, |_, cx| cx.notify()).ok();
+            result
+        })
+    }
+
     fn load_saved_chats(&mut self, cx: &mut Context<Self>) {
         if self.load_task.is_some() {
             return;
         }
+        self.is_loading_chats = true;
         let load = cx.spawn({
             let directory = self.directory.clone();
             async move |this, cx| {
@@ -4037,6 +4076,7 @@ impl AgentStore {
                     .await;
                 let sessions = sessions.log_err();
                 this.update(cx, |this, cx| {
+                    this.is_loading_chats = false;
                     this.loading_failed = sessions.is_none();
                     let sessions = sessions.unwrap_or_default();
                     if let Some(defaults) = defaults {

@@ -40,8 +40,16 @@ pub(crate) fn watch(store: &Entity<AgentStore>, cx: &mut App) {
             if !wanted || asked.is_some_and(|asked| asked.elapsed() < LIST_INTERVAL) {
                 continue;
             }
-            asked = Some(Instant::now());
-            match cx.update(|cx| refresh(&store, cx)).await {
+            let is_first = asked.replace(Instant::now()).is_none();
+            let refreshing = cx.update(|cx| {
+                let refreshing = refresh(&store, cx);
+                if is_first {
+                    store.update(cx, |store, cx| store.show_waiting(refreshing, None, cx))
+                } else {
+                    refreshing
+                }
+            });
+            match refreshing.await {
                 Ok(()) => failed = false,
                 // Signed out, offline, or an older version of the agent: it is logged once.
                 Err(error) if !failed => {

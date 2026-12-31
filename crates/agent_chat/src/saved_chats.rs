@@ -184,6 +184,10 @@ impl PickerDelegate for SavedChatDelegate {
             .into()
     }
 
+    fn is_loading(&self, _cx: &App) -> bool {
+        self.pending > 0
+    }
+
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
         Some(if self.pending > 0 {
             t!("Loading chats…")
@@ -230,10 +234,11 @@ impl PickerDelegate for SavedChatDelegate {
         else {
             return;
         };
-        let opening = self.store.update(cx, |store, cx| {
-            store.continue_external(chat.kind, chat.root, None, chat.session, cx)
-        });
         let workspace = self.workspace.clone();
+        let opening = self.store.update(cx, |store, cx| {
+            let opening = store.continue_external(chat.kind, chat.root, None, chat.session, cx);
+            store.show_waiting(opening, Some(workspace.entity_id()), cx)
+        });
         window
             .spawn(cx, async move |cx| match opening.await {
                 Ok(session) => workspace

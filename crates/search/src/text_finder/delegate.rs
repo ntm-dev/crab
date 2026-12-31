@@ -81,6 +81,8 @@ pub struct Delegate {
     /// Kept around for switching to project search
     pub(crate) active_query: Option<SearchQuery>,
     pub(crate) imported_from_project_search: bool,
+    /// Matches of the project search this was opened from are still coming in.
+    is_importing: bool,
     /// When `is_ready` there is not a search in progress
     pub(crate) in_progress_search: InProgressSearch,
     pub(crate) unique_files: HashSet<ProjectPath>,
@@ -268,23 +270,31 @@ impl Delegate {
             Arc::clone(&self.text_finder_turning_into_project_search);
         let project_search_view = self.project_search_view.clone();
         let ongoing = self.in_progress_search.take_disconnected();
+        self.is_importing = true;
 
         self.in_progress_search = InProgressSearch::Connected(cx.spawn(async move |cx| {
             stream_plunder_to_picker(project_search_view, cancel_flag.clone(), picker.clone(), cx)
                 .await;
 
+            let mut rest = None;
             if let Some(results_stream) = ongoing {
-                return stream_results_to_picker(
+                rest = stream_results_to_picker(
                     cancel_flag,
                     text_finder_turning_into_project_search,
-                    picker,
+                    picker.clone(),
                     results_stream,
                     ImportedMatches::Yes,
                     cx,
                 )
                 .await;
             }
-            None
+            picker
+                .update(cx, |picker, cx| {
+                    picker.delegate.is_importing = false;
+                    cx.notify();
+                })
+                .ok();
+            rest
         }));
     }
 
@@ -327,6 +337,7 @@ impl Delegate {
                 search_options,
                 active_query,
                 imported_from_project_search,
+                is_importing: false,
                 in_progress_search,
                 unique_files: HashSet::default(),
                 max_line_number: 0,
@@ -734,6 +745,10 @@ impl PickerDelegate for Delegate {
         t!("Search all files…").as_str().into()
     }
 
+    fn is_loading(&self, _cx: &App) -> bool {
+        self.is_importing
+    }
+
     fn searchbar_trailer(
         &self,
         _window: &mut Window,
@@ -878,6 +893,7 @@ impl PickerDelegate for Delegate {
             if query.is_empty() && imported_from_project_search {
                 return Task::ready(());
             }
+            self.is_importing = false;
             self.matches.clear();
             self.entries.clear();
             self.unique_files.clear();
@@ -893,6 +909,7 @@ impl PickerDelegate for Delegate {
         // Remember the exact query we are running so that a later switch to the
         // project search hands over a query consistent with the results.
         self.active_query = Some(search_query.clone());
+        self.is_importing = false;
 
         let search_results = self.project_search_view.update(cx, |ps, cx| {
             ps.entity.update(cx, |pr, cx| {

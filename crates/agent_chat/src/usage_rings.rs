@@ -16,7 +16,7 @@ use gpui::{
 use i18n::{t, tc};
 use settings::{ContextTokens, Settings as _, SettingsStore};
 use theme::ActiveTheme as _;
-use ui::{WithScrollbar as _, prelude::*};
+use ui::{LoadingBar, WithScrollbar as _, prelude::*};
 use util::{ResultExt as _, paths::PathExt as _};
 
 const USAGE_WARNING: f32 = 0.75;
@@ -828,9 +828,6 @@ impl Render for ContextCard {
             .gap(px(4.))
             .text_size(ui(12.))
             .child(summary)
-            .when(self.loading, |this| {
-                this.child(div().text_color(muted).child(t!("Loading…")))
-            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(div().text_color(muted).child(error))
             })
@@ -849,6 +846,9 @@ impl Render for ContextCard {
                 div()
                     .relative()
                     .child(body)
+                    .when(self.loading, |this| {
+                        this.child(LoadingBar::new("context-card-loading").delayed().at_top())
+                    })
                     .vertical_scrollbar_for(&self.scroll, window, cx),
             )
     }
@@ -936,12 +936,8 @@ impl Render for UsageCard {
                         )
                     })
                     .when(loading && usage.is_none(), |this| {
-                        this.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(colors.text_muted)
-                                .child(t!("Loading…")),
-                        )
+                        this.relative()
+                            .child(LoadingBar::new("usage-card-loading").delayed().at_top())
                     }),
             )
             .children(self.render_accounts(cx).unwrap_or_default())
@@ -1168,6 +1164,28 @@ mod tests {
         cx.simulate_click(outside, gpui::Modifiers::none());
         cx.run_until_parked();
         assert!(!card.is_deployed(), "clicking elsewhere closes the card");
+    }
+
+    #[gpui::test]
+    fn context_card_shows_a_bar_while_it_loads(cx: &mut TestAppContext) {
+        cx.update(workspace::AppState::test);
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let load = |cx: &mut App| {
+                let timer = cx.background_executor().timer(std::time::Duration::from_secs(1));
+                cx.background_spawn(async move {
+                    timer.await;
+                    Ok(Some(breakdown()))
+                })
+            };
+            ContextCard::new(None, true, load, cx)
+        });
+        cx.executor().advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("loading-bar").is_some());
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("loading-bar").is_none());
+        assert!(cx.debug_bounds("context-skills").is_some());
     }
 
     #[test]

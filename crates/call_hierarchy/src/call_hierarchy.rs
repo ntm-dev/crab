@@ -565,6 +565,10 @@ impl PickerDelegate for CallHierarchyDelegate {
         self.selected_index
     }
 
+    fn is_loading(&self, _cx: &App) -> bool {
+        self.state == FetchState::Loading
+    }
+
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
         Some(match self.state {
             FetchState::Loading => t!("Fetching call hierarchy…"),

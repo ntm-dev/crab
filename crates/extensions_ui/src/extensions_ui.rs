@@ -30,8 +30,9 @@ use settings::Settings;
 use strum::IntoEnumIterator as _;
 use theme_settings::ThemeSettings;
 use ui::{
-    Banner, ContextMenu, ListItem, ListItemSpacing, ScrollableHandle, ToggleButtonGroup,
-    ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple, WithScrollbar, prelude::*,
+    Banner, ContextMenu, ListItem, ListItemSpacing, LoadingBar, ScrollableHandle,
+    ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple,
+    WithScrollbar, prelude::*,
 };
 use util::ResultExt;
 use workspace::{
@@ -1370,6 +1371,15 @@ impl Render for ExtensionsPage {
                             }),
                     ),
             )
+            // The row above scrolls sideways, and would take the bar along.
+            .when(self.is_fetching_extensions, |this| {
+                this.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(LoadingBar::new("extensions-loading").delayed()),
+                )
+            })
             .child(self.render_feature_upsells(cx))
             .child(v_flex().px_4().size_full().overflow_y_hidden().map(|this| {
                 let mut count = self.filtered_remote_extension_indices.len();
