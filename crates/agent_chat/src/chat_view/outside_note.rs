@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, AsyncWindowContext, Context, PromptButton, PromptLevel, WeakEntity, Window, px,
 };
 use i18n::t;
-use ui::prelude::*;
+use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::item::ItemEvent;
 
@@ -257,11 +257,14 @@ impl ChatView {
                                     .debug_selector(|| "agent-outside-show-terminal".into())
                                     .ml_auto()
                                     .child(
-                                        Button::new(
+                                        // The note starts with a terminal icon already.
+                                        IconButton::new(
                                             "agent-outside-show-terminal",
-                                            t!("Show Terminal"),
+                                            IconName::ArrowUpRight,
                                         )
-                                        .label_size(LabelSize::Small)
+                                        .icon_size(IconSize::Small)
+                                        .aria_label(t!("Show Terminal"))
+                                        .tooltip(Tooltip::text(t!("Show Terminal")))
                                         .on_click(move |_, window, cx| {
                                             show_terminal(&workspace, &terminal, window, cx)
                                         }),
